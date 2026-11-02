@@ -88,6 +88,8 @@ impl AccessMode {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Exact imported provider binding; never silently fall back to a new chat.
+    pub external_session: Option<crate::session_discovery::Binding>,
     /// Native remote control invocation, never saved as provider configuration.
     #[serde(skip)]
     pub remote_action: Option<serde_json::Value>,

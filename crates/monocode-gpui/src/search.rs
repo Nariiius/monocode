@@ -37,9 +37,11 @@ pub(crate) struct Sources {
     pub logos: HashMap<String, String>,
     pub classic: bool,
     pub panel: bool,
+    pub discover_external: bool,
 }
 pub(crate) struct SearchView {
     pub(crate) input: Entity<Input>,
+    discover_external: bool,
     cwd: String,
     store: Database,
     summaries: Vec<Session>,
@@ -56,6 +58,9 @@ pub(crate) struct SearchView {
     query: String,
     hits: Vec<Hit>,
     remote: Vec<Hit>,
+    external: Vec<Hit>,
+    external_loading: bool,
+    external_indexing: bool,
     local: Vec<Hit>,
     live_task: Option<Task<()>>,
     live_revision: u64,
@@ -120,6 +125,7 @@ impl SearchView {
         })
         .detach();
         let mut view = Self {
+            discover_external: sources.discover_external,
             input,
             cwd,
             store,
@@ -136,6 +142,9 @@ impl SearchView {
             query: String::new(),
             hits: vec![],
             remote: vec![],
+            external: vec![],
+            external_loading: false,
+            external_indexing: false,
             local: vec![],
             live_task: None,
             live_revision: 0,
@@ -156,6 +165,8 @@ impl SearchView {
         if view.panel {
             view.hits = view.suggestions();
         }
+        view.start_external_index(cx);
+        view.start_external(cx);
         view
     }
     pub(crate) fn set_classic(&mut self, classic: bool, cx: &mut Context<Self>) {
@@ -247,18 +258,25 @@ impl SearchView {
         }));
     }
     fn rank(&mut self, cx: &mut Context<Self>) {
-        self.hits = if self.query.is_empty() {
-            if self.panel {
+        self.hits = if self.scope == Scope::External {
+            self.external.clone()
+        } else if self.query.is_empty() {
+            let mut hits = if self.panel {
                 self.suggestions()
             } else {
                 vec![]
+            };
+            if self.scope.sessions() {
+                hits.extend(self.external.clone());
             }
+            hits
         } else {
             search::grouped(
                 search::titles(&self.summaries, &self.query)
                     .into_iter()
                     .chain(self.local.clone())
                     .chain(self.remote.clone())
+                    .chain(self.external.clone())
                     .chain(search::filenames(&self.files, &self.query, &self.recent))
                     .chain(self.content.clone())
                     .chain(search::projects(&self.projects, &self.query)),
@@ -279,15 +297,15 @@ impl SearchView {
         self.local.clear();
         self.remote.clear();
         self.content.clear();
+        self.external.clear();
+        self.external_loading = false;
         self.error = None;
         self.truncated = (false, false);
-        self.sessions_loading = !self.query.is_empty() && self.scope.sessions();
+        self.sessions_loading =
+            !self.query.is_empty() && self.scope.sessions() && self.scope != Scope::External;
         self.files_loading = !self.query.is_empty() && self.scope.files();
         self.rank(cx);
         self.scroll.set_offset(point(px(0.), px(0.)));
-        if self.query.is_empty() {
-            return;
-        }
         self.debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(200))
@@ -296,7 +314,8 @@ impl SearchView {
         }));
     }
     fn start(&mut self, cx: &mut Context<Self>) {
-        if self.scope.sessions() {
+        self.start_external(cx);
+        if self.scope.sessions() && self.scope != Scope::External && !self.query.is_empty() {
             let store = self.store.clone();
             let query = self.query.clone();
             let flag = self.cancel.clone();
@@ -345,7 +364,7 @@ impl SearchView {
             })
             .detach();
         }
-        if self.scope.files() {
+        if self.scope.files() && !self.query.is_empty() {
             let cwd = self.cwd.clone();
             let query = self.query.clone();
             let flag = self.cancel.clone();
@@ -386,6 +405,149 @@ impl SearchView {
             })
             .detach();
         }
+    }
+    fn start_external_index(&mut self, cx: &mut Context<Self>) {
+        if !self.discover_external {
+            return;
+        }
+        self.external_indexing = true;
+        let store = self.store.clone();
+        let flag = self.listing_cancel.clone();
+        let work = cx.background_executor().spawn(async move {
+            let (sources, path) = {
+                let db = locked(&store)?;
+                (
+                    monocode_core::session_discovery::default_sources(&db)?,
+                    db.discovery_data_dir().join("session-search.sqlite3"),
+                )
+            };
+            if sources.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut library = monocode_core::session_discovery::Library::open(&path)?;
+            Ok::<_, String>(library.refresh(&sources, &flag).errors)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.external_indexing = false;
+                match result {
+                    Ok(errors) if !errors.is_empty() => {
+                        this.error = Some(format!(
+                            "Some agent histories could not be read: {}",
+                            errors.into_iter().take(3).collect::<Vec<_>>().join("; ")
+                        ))
+                    }
+                    Err(e) => this.error = Some(format!("Agent history: {e}")),
+                    _ => (),
+                }
+                this.start_external(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        // Queries remain independent of indexing and show committed batches.
+        // Typing cancels only the query, never restarts a large source scan.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.external_indexing {
+                            this.start_external(cx);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    fn start_external(&mut self, cx: &mut Context<Self>) {
+        if !self.scope.sessions() || !self.discover_external {
+            return;
+        }
+        let store = self.store.clone();
+        let query = self.query.clone();
+        let flag = self.cancel.clone();
+        let check = flag.clone();
+        self.external_loading = true;
+        let work = cx.background_executor().spawn(async move {
+            let (path, origins) = {
+                let db = locked(&store)?;
+                let origins = db
+                    .sessions()?
+                    .iter()
+                    .filter_map(|s| {
+                        db.setting(&format!("external-origin:{}", s.id))
+                            .ok()
+                            .flatten()
+                            .map(|key| (key, s.id))
+                    })
+                    .collect::<std::collections::HashMap<_, _>>();
+                (
+                    db.discovery_data_dir().join("session-search.sqlite3"),
+                    origins,
+                )
+            };
+            let library = monocode_core::session_discovery::Library::open(&path)?;
+            let chats = library.search(&query, 100, &flag)?;
+            let hits = chats
+                .into_iter()
+                .map(|c| {
+                    let body = search::snippet(&c.body(), &query);
+                    let provider = c.binding.source.harness.clone();
+                    Hit {
+                        id: origins
+                            .get(&c.key)
+                            .map(|id| format!("conversation:{id}"))
+                            .unwrap_or_else(|| format!("external:{}", c.key)),
+                        title: c.title.clone(),
+                        meta: format!(
+                            "{} · {} · {}{}",
+                            c.binding.source.label,
+                            c.cwd,
+                            body,
+                            if c.resumable { "" } else { " · Preview only" }
+                        ),
+                        provider,
+                        highlights: search::literal_ranges(&c.title, &query),
+                        score: 1000 + search::recency(c.updated_at),
+                        updated_at: c.updated_at,
+                        target: Target::External(Box::new(c)),
+                    }
+                })
+                .collect::<Vec<_>>();
+            Ok::<_, String>((hits, Vec::<String>::new()))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            if check.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.external_loading = false;
+                match result {
+                    Ok((hits, errors)) => {
+                        this.external = hits;
+                        if !errors.is_empty() {
+                            this.error = Some(format!(
+                                "Some agent histories could not be read: {}",
+                                errors.into_iter().take(3).collect::<Vec<_>>().join("; ")
+                            ));
+                        }
+                    }
+                    Err(e) => this.error = Some(format!("Agent history: {e}")),
+                }
+                this.rank(cx);
+            });
+        })
+        .detach();
     }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.input.read(cx).is_composing() || self.hits.is_empty() {
@@ -500,6 +662,7 @@ fn empty_state() -> AnyElement {
 /// The heading a result sits under; consecutive hits share one.
 fn section(target: &Target, suggesting: bool) -> &'static str {
     match (target, suggesting) {
+        (Target::External(_), _) => "Agent history",
         (Target::Conversation(_), true) => "Recent conversations",
         (Target::Conversation(_), false) => "Conversations",
         (Target::Message { .. }, _) => "Messages",
@@ -567,6 +730,7 @@ impl SearchView {
             Scope::Conversations => (10, 0, 0),
             Scope::Files => (0, 10, 0),
             Scope::Projects => (0, 0, 12),
+            Scope::External => (0, 0, 0),
         };
         let mut recent: Vec<_> = self
             .summaries
@@ -646,7 +810,9 @@ impl SearchView {
     fn row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
         let active = self.active == ix;
         let mark = match &hit.target {
-            Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
+            Target::Conversation(_) | Target::External(_) => {
+                provider_icon(&hit.provider, 14.).into_any_element()
+            }
             Target::Message { .. } => icon("message-square", 14.)
                 .text_color(content(0.6))
                 .into_any_element(),
@@ -771,7 +937,9 @@ impl SearchView {
             .enumerate()
             .map(|(ix, hit)| {
                 let mark = match &hit.target {
-                    Target::Conversation(_) => provider_icon(&hit.provider, 14.).into_any_element(),
+                    Target::Conversation(_) | Target::External(_) => {
+                        provider_icon(&hit.provider, 14.).into_any_element()
+                    }
                     Target::Message { .. } => icon("message-square", 14.)
                         .text_color(content(0.55))
                         .into_any_element(),
@@ -861,7 +1029,10 @@ impl SearchView {
         } else {
             div()
         };
-        let loading = self.sessions_loading || self.files_loading;
+        let loading = self.sessions_loading
+            || self.files_loading
+            || self.external_loading
+            || self.external_indexing;
         let stroke = content(if self.classic { 0.07 } else { 0.04 });
         let selection = if content(1.).l < 0.5 { 0.06 } else { 0.10 };
         div()
@@ -968,7 +1139,26 @@ impl SearchView {
                             }),
                     ),
             )
-            .child(if self.query.is_empty() {
+            .when(loading, |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_size(px(12.))
+                        .child("Searching agent histories…"),
+                )
+            })
+            .when_some(self.error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_size(px(12.))
+                        .text_color(content(0.6))
+                        .child(error),
+                )
+            })
+            .child(if self.query.is_empty() && self.hits.is_empty() {
                 empty_state()
             } else {
                 div()
@@ -1007,6 +1197,16 @@ impl SearchView {
     fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let suggesting = self.query.is_empty();
         let mut list: Vec<AnyElement> = vec![];
+        if let Some(error) = &self.error {
+            list.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(12.))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
         if self.truncated.0 || self.truncated.1 {
             list.push(
                 div()
@@ -1040,7 +1240,10 @@ impl SearchView {
             list.push(self.row(ix, hit, cx));
         }
         self.hits = hits;
-        let loading = self.sessions_loading || self.files_loading;
+        let loading = self.sessions_loading
+            || self.files_loading
+            || self.external_loading
+            || self.external_indexing;
         let count = self.hits.len();
         div()
             .id("app-search")
@@ -1127,6 +1330,7 @@ impl SearchView {
                                     Scope::Conversations => "message-square",
                                     Scope::Files => "file",
                                     Scope::Projects => "folder",
+                                    Scope::External => "history",
                                 };
                                 div()
                                     .id(("app-search-scope", ix))

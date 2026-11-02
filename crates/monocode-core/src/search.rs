@@ -15,16 +15,18 @@ pub enum Scope {
     Conversations,
     Files,
     Projects,
+    External,
 }
 impl Scope {
-    pub const ALL: [(Self, &'static str); 4] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::All, "All"),
         (Self::Conversations, "Conversations"),
         (Self::Files, "Files"),
         (Self::Projects, "Projects"),
+        (Self::External, "Agent history"),
     ];
     pub fn sessions(self) -> bool {
-        matches!(self, Self::All | Self::Conversations)
+        matches!(self, Self::All | Self::Conversations | Self::External)
     }
     pub fn files(self) -> bool {
         matches!(self, Self::All | Self::Files)
@@ -32,6 +34,7 @@ impl Scope {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    External(Box<crate::session_discovery::Chat>),
     Conversation(i64),
     Message {
         session: i64,
@@ -57,7 +60,7 @@ pub struct Hit {
 impl Hit {
     fn group(&self) -> usize {
         match self.target {
-            Target::Conversation(_) => 0,
+            Target::Conversation(_) | Target::External(_) => 0,
             Target::Message { .. } => 1,
             Target::File { location: None, .. } => 2,
             Target::File {
@@ -92,6 +95,7 @@ pub fn grouped(lists: impl IntoIterator<Item = Hit>, scope: Scope) -> Vec<Hit> {
         });
     }
     let limits = match scope {
+        Scope::External => [200, 0, 0, 0, 0],
         Scope::All => [8, 8, 10, 12, 6],
         Scope::Conversations => [24, 24, 0, 0, 0],
         Scope::Files => [0, 0, 40, 48, 0],

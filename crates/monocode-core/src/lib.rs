@@ -49,3 +49,5 @@ pub mod cli;
 pub mod mcp;
 
 pub mod worktree_management;
+
+pub mod session_discovery;

@@ -22,6 +22,12 @@ For interactive visuals, use `/visualize` in an idle local desktop conversation
 or ask a Mono directly. See [session visuals](visuals.md) and the
 [preview release notes](preview-release-notes.md).
 
+## Local agent history
+
+Search → **Agent history** finds saved CLI conversations across providers. See
+[session discovery](session-discovery.md) for sources, filters, resume behavior
+and current Cursor preview limitations.
+
 ## Monos
 
 A Mono's **Overview** tab brings together its current activity, a contribution

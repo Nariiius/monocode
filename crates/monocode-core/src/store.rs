@@ -56,6 +56,17 @@ pub struct Store {
     shared: Option<shared::Shared>,
 }
 impl Store {
+    pub fn has_persistent_store(&self) -> bool {
+        self.path != Path::new(":memory:")
+    }
+    pub fn discovery_data_dir(&self) -> std::path::PathBuf {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
+    }
+
     pub fn reset_provider_id_if(&self, id: i64, expected: Option<&str>) -> Result<(), String> {
         if self.shared.is_some() {
             return self.shared_reset_provider_id_if(id, expected);

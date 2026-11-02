@@ -4,6 +4,14 @@ use super::*;
 pub(super) type HistoryAction = Box<dyn FnOnce(&mut Conversation, &mut Context<Conversation>)>;
 
 impl Conversation {
+    pub(crate) fn refresh_imported_history(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.loading || !self.loaded {
+            return;
+        }
+        self.history_unloaded = true;
+        self.reload_history(cx);
+    }
+
     pub(super) fn history_ready(&self) -> bool {
         self.loaded && !self.history_unloaded && !self.loading
     }

@@ -1,0 +1,594 @@
+use super::*;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    time::UNIX_EPOCH,
+};
+
+fn walk(
+    root: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if depth == 0 || cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let list = match fs::read_dir(root) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(e)),
+    };
+    for item in list {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let item = item.map_err(err)?;
+        let ty = item.file_type().map_err(err)?;
+        // Never follow directory symlinks out of a configured provider store.
+        if ty.is_dir() {
+            walk(&item.path(), depth - 1, out, cancel)?;
+        } else if ty.is_file()
+            && ((item.path().extension().is_some_and(|e| e == "jsonl")
+                || item.file_name().to_string_lossy().ends_with(".jsonl.gz")
+                || item.file_name().to_string_lossy().ends_with(".jsonl.zst"))
+                || item.file_name() == "store.db")
+        {
+            out.push(item.path());
+        }
+    }
+    Ok(())
+}
+fn version(p: &Path) -> Result<String, String> {
+    let m = fs::metadata(p).map_err(err)?;
+    let mut v = format!(
+        "{}:{}",
+        m.len(),
+        m.modified()
+            .map_err(err)?
+            .duration_since(UNIX_EPOCH)
+            .map_err(err)?
+            .as_nanos()
+    );
+    let wal = PathBuf::from(format!("{}-wal", p.display()));
+    if let Ok(m) = fs::metadata(wal) {
+        v.push_str(&format!(":{}:{:?}", m.len(), m.modified().ok()));
+    }
+    Ok(v)
+}
+pub(super) fn candidates(
+    source: &Source,
+    cancel: &AtomicBool,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut files = Vec::new();
+    match source.harness.as_str() {
+        "omp" | "pi" => walk(&source.root.join("sessions"), 5, &mut files, cancel)?,
+        "claude" => walk(&source.root.join("projects"), 5, &mut files, cancel)?,
+        "codex" => {
+            walk(&source.root.join("sessions"), 6, &mut files, cancel)?;
+            walk(
+                &source.root.join("archived_sessions"),
+                6,
+                &mut files,
+                cancel,
+            )?;
+        }
+        "opencode" => {
+            let p = source.root.join("opencode.db");
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+        "cursor" => {
+            walk(&source.root.join("chats"), 4, &mut files, cancel)?;
+            let p = source.root.join("User/globalStorage/state.vscdb");
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+        _ => return Err("Unsupported history harness".into()),
+    }
+    files.sort();
+    files
+        .into_iter()
+        .map(|p| version(&p).map(|v| (p, v)))
+        .collect()
+}
+fn at(v: &Value) -> u64 {
+    v.as_u64()
+        .or_else(|| {
+            v.as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|d| u64::try_from(d.timestamp_millis()).ok())
+        })
+        .unwrap_or(0)
+}
+fn text(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.into();
+    }
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|p| {
+                    matches!(
+                        p["type"].as_str(),
+                        Some("text" | "input_text" | "output_text")
+                    )
+                })
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+fn add(entries: &mut Vec<Entry>, v: &Value, id: Option<String>) {
+    let role = v["role"].as_str().unwrap_or("");
+    if !matches!(role, "user" | "assistant") {
+        return;
+    }
+    let body = text(&v["content"]);
+    if !body.trim().is_empty() {
+        entries.push(Entry {
+            id,
+            role: role.into(),
+            text: body,
+        });
+    }
+    if let Some(parts) = v["content"].as_array().filter(|_| role == "assistant") {
+        for p in parts {
+            if let Some(s) = p["thinking"].as_str().filter(|_| p["type"] == "thinking") {
+                entries.push(Entry {
+                    id: None,
+                    role: "reasoning".into(),
+                    text: s.into(),
+                });
+            }
+        }
+    }
+}
+struct Metadata {
+    title: String,
+    cwd: String,
+    model: Option<String>,
+    updated_at: u64,
+}
+fn make(
+    source: &Source,
+    id: String,
+    resume: String,
+    metadata: Metadata,
+    entries: Vec<Entry>,
+    resumable: bool,
+) -> Option<Chat> {
+    let Metadata {
+        title,
+        cwd,
+        model,
+        updated_at,
+    } = metadata;
+    if id.is_empty() || !entries.iter().any(|e| e.role == "user") {
+        return None;
+    }
+    let title = if title.trim().is_empty() {
+        entries
+            .iter()
+            .find(|e| e.role == "user")
+            .map(|e| {
+                e.text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(100)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        title
+    };
+    Some(Chat {
+        key: serde_json::to_string(&(source.key(), &id)).unwrap(),
+        binding: Binding {
+            source: source.clone(),
+            session_id: id,
+            resume_id: resume,
+            resumable,
+        },
+        title,
+        cwd,
+        model,
+        updated_at,
+        entries,
+        resumable,
+    })
+}
+// A graph journal is replayed along its active leaf, rather than flattening
+// abandoned sibling branches into a conversation the provider never saw.
+fn active_records(records: Vec<Value>, kind: &str) -> Vec<Value> {
+    if !matches!(kind, "omp" | "pi" | "claude") {
+        return records;
+    }
+    let identity = |v: &Value| {
+        v[if kind == "claude" { "uuid" } else { "id" }]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let parent = |v: &Value| {
+        v[if kind == "claude" {
+            "parentUuid"
+        } else {
+            "parentId"
+        }]
+        .as_str()
+        .map(str::to_owned)
+    };
+    let nodes: HashMap<String, usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v["type"] != "session")
+        .filter_map(|(i, v)| identity(v).map(|id| (id, i)))
+        .collect();
+    let leaf = records
+        .iter()
+        .rev()
+        .find(|v| v["type"] != "session" && identity(v).is_some());
+    let Some(mut current) = leaf.and_then(identity) else {
+        return records;
+    };
+    let mut selected = HashSet::new();
+    while let Some(&i) = nodes.get(&current) {
+        if !selected.insert(i) {
+            break;
+        }
+        let Some(p) = parent(&records[i]) else { break };
+        current = p;
+    }
+    // Legacy linear files don't carry parent edges; retain their full history.
+    if !records.iter().any(|v| parent(v).is_some()) {
+        return records;
+    }
+    records
+        .into_iter()
+        .enumerate()
+        .filter(|(i, v)| {
+            selected.contains(i)
+                || !matches!(v["type"].as_str(), Some("message" | "user" | "assistant"))
+        })
+        .map(|(_, v)| v)
+        .collect()
+}
+pub(super) fn read(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("History scan cancelled".into());
+    }
+    match source.harness.as_str() {
+        "opencode" => opencode(source, path, cancel),
+        "cursor" => cursor(source, path, cancel),
+        _ => jsonl(source, path, cancel).map(|s| s.into_iter().collect()),
+    }
+}
+fn jsonl(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Option<Chat>, String> {
+    if path.components().any(|c| c.as_os_str() == "subagents") {
+        return Ok(None);
+    }
+    let file = fs::File::open(path).map_err(err)?;
+    let input: Box<dyn Read> = match path.extension().and_then(|s| s.to_str()) {
+        Some("gz") => Box::new(flate2::read::GzDecoder::new(file)),
+        Some("zst") => Box::new(zstd::stream::read::Decoder::new(file).map_err(err)?),
+        _ => Box::new(file),
+    };
+    let reader = BufReader::new(input);
+    let mut records = Vec::new();
+    for line in reader.split(b'\n') {
+        if cancel.load(Ordering::Acquire) {
+            return Err("History scan cancelled".into());
+        }
+        let line = line.map_err(err)?;
+        if line.len() > 16 * 1024 * 1024 {
+            return Err("History contains a record over 16 MiB".into());
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+            records.push(v);
+        }
+    }
+    let kind = source.harness.as_str();
+    if records.iter().any(|v| v["isSidechain"] == true) && kind == "claude" {
+        return Ok(None);
+    }
+    let updated = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut id = String::new();
+    let mut cwd = String::new();
+    let mut title = String::new();
+    let mut model = None;
+    let mut entries = Vec::new();
+    let mut events = Vec::new();
+    for v in active_records(records, kind) {
+        let ty = v["type"].as_str().unwrap_or("");
+        if ty == "session" || ty == "session_meta" {
+            let p = if ty == "session_meta" {
+                &v["payload"]
+            } else {
+                &v
+            };
+            if p["source"].is_object() || p["source"] == "exec" {
+                return Ok(None);
+            }
+            id = p["id"].as_str().unwrap_or("").into();
+            cwd = p["cwd"].as_str().unwrap_or("").into();
+        }
+        if let Some(s) = v["sessionId"].as_str() {
+            id = s.into();
+        }
+        if let Some(s) = v["cwd"].as_str() {
+            cwd = s.into();
+        }
+        if let Some(s) = v["customTitle"]
+            .as_str()
+            .or(v["aiTitle"].as_str())
+            .or(v["title"].as_str())
+            .or(v["name"].as_str())
+            .or(v["sessionName"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            title = s.into();
+        }
+        if ty == "model_change" {
+            let m = v["modelId"].as_str().or(v["model"].as_str());
+            model = m.map(|m| {
+                v["provider"]
+                    .as_str()
+                    .map(|p| format!("{p}/{m}"))
+                    .unwrap_or_else(|| m.into())
+            });
+        }
+        if ty == "turn_context" {
+            model = v["payload"]["model"].as_str().map(str::to_owned).or(model);
+        }
+        let msg = if ty == "response_item" {
+            &v["payload"]
+        } else if v["message"].is_object() {
+            &v["message"]
+        } else {
+            &v
+        };
+        if let Some(s) = msg["model"].as_str() {
+            model = Some(s.into());
+        }
+        let entry_id = v["uuid"]
+            .as_str()
+            .or(v["id"].as_str())
+            .or(msg["id"].as_str())
+            .map(str::to_owned);
+        if kind != "codex" || ty == "response_item" {
+            add(&mut entries, msg, entry_id);
+        }
+        if kind == "codex" && ty == "event_msg" {
+            let p = &v["payload"];
+            let role = match p["type"].as_str() {
+                Some("user_message") => "user",
+                Some("agent_message") => "assistant",
+                _ => continue,
+            };
+            let value = json!({"role":role,"content":p["message"]});
+            add(&mut events, &value, None);
+        }
+    }
+    if entries.is_empty() {
+        entries = events;
+    }
+    if id.is_empty() {
+        id = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into();
+    }
+    let resume = if matches!(kind, "omp" | "pi") {
+        path.to_string_lossy().into_owned()
+    } else {
+        id.clone()
+    };
+    Ok(make(
+        source,
+        id,
+        resume,
+        Metadata {
+            title,
+            cwd,
+            model,
+            updated_at: updated,
+        },
+        entries,
+        kind == "codex" || path.extension().is_some_and(|e| e == "jsonl"),
+    ))
+}
+fn opencode(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {
+    let conn = source_db(path)?;
+    let mut q=conn.prepare("SELECT id,title,directory,time_updated FROM session WHERE parent_id IS NULL AND time_archived IS NULL").map_err(err)?;
+    let sessions = q
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?.max(0) as u64,
+            ))
+        })
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let mut out = Vec::new();
+    for (id, title, cwd, updated) in sessions {
+        if cancel.load(Ordering::Acquire) {
+            return Err("History scan cancelled".into());
+        }
+        let mut q=conn.prepare("SELECT m.id,m.data,p.data FROM message m JOIN part p ON m.id=p.message_id WHERE m.session_id=?1 ORDER BY m.time_created,m.id,p.time_created,p.id").map_err(err)?;
+        let rows = q
+            .query_map([&id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(err)?;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut model = None;
+        for row in rows {
+            let (mid, m, p) = row.map_err(err)?;
+            let m: Value = serde_json::from_str(&m).map_err(err)?;
+            let p: Value = serde_json::from_str(&p).map_err(err)?;
+            if let Some(s) = m["modelID"].as_str() {
+                model = Some(s.into());
+            }
+            if p["type"] != "text" || p["synthetic"] == true {
+                continue;
+            }
+            let role = m["role"].as_str().unwrap_or("");
+            let body = p["text"].as_str().unwrap_or("");
+            if !matches!(role, "user" | "assistant") || body.is_empty() {
+                continue;
+            }
+            if let Some(last) = entries.last_mut().filter(|e| e.id.as_deref() == Some(&mid)) {
+                last.text.push('\n');
+                last.text.push_str(body);
+            } else {
+                entries.push(Entry {
+                    id: Some(mid),
+                    role: role.into(),
+                    text: body.into(),
+                });
+            }
+        }
+        if let Some(c) = make(
+            source,
+            id.clone(),
+            id,
+            Metadata {
+                title,
+                cwd,
+                model,
+                updated_at: updated,
+            },
+            entries,
+            true,
+        ) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+fn cursor(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {
+    let conn = source_db(path)?;
+    if path.file_name().is_some_and(|n| n == "store.db") {
+        // CLI blobs can include abandoned branches and encrypted graph nodes.
+        // Index readable messages but never claim an unverified transcript is
+        // an exact CLI continuation. IDE and CLI IDs are separate namespaces.
+        let raw: String = conn
+            .query_row("SELECT value FROM meta WHERE key='0'", [], |r| r.get(0))
+            .map_err(err)?;
+        let decoded = if raw.starts_with('{') {
+            raw.into_bytes()
+        } else {
+            (0..raw.len())
+                .step_by(2)
+                .map(|i| {
+                    raw.get(i..i + 2)
+                        .and_then(|s| u8::from_str_radix(s, 16).ok())
+                        .ok_or("Invalid Cursor metadata")
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let meta: Value = serde_json::from_slice(&decoded).map_err(err)?;
+        let mut entries = Vec::new();
+        let mut q = conn
+            .prepare("SELECT id,data FROM blobs ORDER BY rowid")
+            .map_err(err)?;
+        for row in q
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(err)?
+        {
+            if cancel.load(Ordering::Acquire) {
+                return Err("History scan cancelled".into());
+            }
+            let (id, b) = row.map_err(err)?;
+            if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                add(&mut entries, &v, Some(id));
+            }
+        }
+        let id = meta["agentId"].as_str().unwrap_or("").to_owned();
+        return Ok(make(
+            source,
+            format!("cli:{id}"),
+            id,
+            Metadata {
+                title: meta["name"].as_str().unwrap_or("").into(),
+                cwd: String::new(),
+                model: None,
+                updated_at: at(&meta["createdAt"]),
+            },
+            entries,
+            false,
+        )
+        .into_iter()
+        .collect());
+    }
+    let mut q = conn
+        .prepare("SELECT key,value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")
+        .map_err(err)?;
+    let mut out = Vec::new();
+    for row in q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(err)?
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err("History scan cancelled".into());
+        }
+        let (key, raw) = row.map_err(err)?;
+        let v: Value = serde_json::from_str(&raw).map_err(err)?;
+        if v["isArchived"] == true {
+            continue;
+        }
+        let mut entries = Vec::new();
+        if let Some(items) = v["conversation"].as_array() {
+            for item in items {
+                let role = if item["type"] == 1 {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                add(
+                    &mut entries,
+                    &json!({"role":role,"content":item["text"]}),
+                    item["bubbleId"].as_str().map(str::to_owned),
+                );
+            }
+        }
+        let id = key.trim_start_matches("composerData:").to_owned();
+        if let Some(c) = make(
+            source,
+            format!("ide:{id}"),
+            id,
+            Metadata {
+                title: v["name"].as_str().unwrap_or("").into(),
+                cwd: v["workspaceProjectDir"].as_str().unwrap_or("").into(),
+                model: None,
+                updated_at: at(&v["lastUpdatedAt"]),
+            },
+            entries,
+            false,
+        ) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}

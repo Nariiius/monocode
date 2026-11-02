@@ -581,7 +581,7 @@ impl Protocol {
                     Kind::Devin => !timed_out && devin_missing,
                     _ => false,
                 };
-                if replace {
+                if replace && self.request.settings.external_session.is_none() {
                     return self.acp_new(stdin);
                 }
             }
@@ -1700,5 +1700,43 @@ mod tests {
             assert!(events.is_empty());
             assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
         }
+    }
+}
+
+#[cfg(test)]
+mod imported_history_tests {
+    use super::*;
+    #[test]
+    fn imported_acp_load_failure_never_creates_a_new_chat() {
+        let source = crate::session_discovery::Source {
+            harness: "cursor".into(),
+            root: "/fixture".into(),
+            account: "default".into(),
+            label: "Fixture".into(),
+        };
+        let request = Request {
+            kind: Kind::Cursor,
+            binary: "/bin/false".into(),
+            cwd: "/tmp".into(),
+            provider_id: Some("original".into()),
+            prompt: "test".into(),
+            model: None,
+            settings: Settings {
+                external_session: Some(crate::session_discovery::Binding {
+                    source,
+                    session_id: "original".into(),
+                    resume_id: "original".into(),
+                    resumable: true,
+                }),
+                ..Default::default()
+            },
+        };
+        let mut p = Protocol::new(request);
+        p.acp.stage = Stage::Load;
+        let mut out = Vec::new();
+        assert!(p
+            .acp_failure(&json!({"message":"session not found"}), false, &mut out)
+            .is_err());
+        assert!(out.is_empty());
     }
 }

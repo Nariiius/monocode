@@ -368,6 +368,16 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
+                    if let Some(binding) = &self.request.settings.external_session {
+                        let actual = v["data"]["sessionId"]
+                            .as_str()
+                            .or_else(|| v["data"]["session_id"].as_str());
+                        if actual != Some(binding.session_id.as_str()) {
+                            return Err(
+                                "Provider resumed a different session; no prompt was sent".into()
+                            );
+                        }
+                    }
                     if !self.compact && !self.request.settings.text_only {
                         self.pi_send(
                             "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), 15, stdin,

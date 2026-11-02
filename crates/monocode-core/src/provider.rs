@@ -483,6 +483,7 @@ impl Protocol {
                     let message = codex_error(error, "RPC request failed");
                     if v["id"] == 2
                         && self.request.provider_id.is_some()
+                        && self.request.settings.external_session.is_none()
                         && lifecycle::recoverable_codex_resume(&message)
                     {
                         if self.request.settings.mono.is_some() {
@@ -557,6 +558,13 @@ impl Protocol {
                         let id = v["result"]["thread"]["id"]
                             .as_str()
                             .ok_or("Codex returned no thread id")?;
+                        if let Some(binding) = &self.request.settings.external_session {
+                            if id != binding.session_id {
+                                return Err(
+                                    "Codex resumed a different thread; no prompt was sent".into()
+                                );
+                            }
+                        }
                         events.push(Event::SessionId(id.into()));
                         if let Some(model) = v["result"]["model"].as_str() {
                             events.push(Event::Model(model.into()));
@@ -1378,6 +1386,45 @@ fn run_operation(
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
     }
+    if let Some(binding) = &request.settings.external_session {
+        if !binding.resumable {
+            return Err(
+                "This history is a read-only preview; exact CLI continuation is unavailable".into(),
+            );
+        }
+        if binding.source.harness != request.kind.id() {
+            return Err("Imported history belongs to another provider; start a new conversation to switch harnesses".into());
+        }
+    }
+    let mut request = request;
+    if let Some(binding) = &request.settings.external_session {
+        request.settings.account = binding.profile();
+        if let Some((key, value)) = binding.environment() {
+            request
+                .settings
+                .environment
+                .insert(key.into(), value.to_string_lossy().into_owned());
+        }
+        if binding.source.harness == "opencode" {
+            let parent = binding
+                .source
+                .root
+                .parent()
+                .ok_or("Invalid OpenCode data directory")?;
+            if binding
+                .source
+                .root
+                .file_name()
+                .is_none_or(|n| n != "opencode")
+            {
+                return Err("OpenCode data directory must end in opencode".into());
+            }
+            request.settings.environment.insert(
+                "XDG_DATA_HOME".into(),
+                parent.to_string_lossy().into_owned(),
+            );
+        }
+    }
     if request.kind == Kind::OpenCode {
         return opencode::run(request, cancel, controls, probe, compact, emit);
     }
@@ -1400,6 +1447,15 @@ fn run_operation(
     crate::scm::shell::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
+    // Imported source bindings take precedence over a UI account's derived home.
+    if let Some(binding) = &request.settings.external_session {
+        if let Some((key, value)) = binding.environment() {
+            command.env(key, value);
+        }
+        if request.kind == Kind::Omp {
+            command.env_remove("OMP_PROFILE");
+        }
+    }
     match request.kind {
         Kind::Codex => {
             command.arg("app-server");
@@ -2319,3 +2375,6 @@ for line in sys.stdin:
         assert!(error.starts_with("Invalid provider JSON:"), "{error}");
     }
 }
+
+#[cfg(test)]
+mod imported_tests;

@@ -885,6 +885,16 @@ impl Conversation {
             self.defer_history_action(move |this, cx| this.send_follow_up(invert, cx), cx);
             return;
         }
+        if self
+            .settings
+            .external_session
+            .as_ref()
+            .is_some_and(|b| !b.resumable)
+        {
+            self.status = "Preview only: this history has no verified continuation route.".into();
+            cx.notify();
+            return;
+        }
         if self.submit_edited(cx) {
             return;
         }

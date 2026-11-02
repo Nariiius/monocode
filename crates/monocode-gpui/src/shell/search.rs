@@ -255,6 +255,7 @@ impl Shell {
                     recent,
                     classic: self.workspace.boxy_layout(),
                     panel,
+                    discover_external: !cfg!(test),
                     logos: self
                         .workspace
                         .project_appearance
@@ -276,6 +277,9 @@ impl Shell {
                 Event::Open(target, query) => {
                     this.close_app_search(window, cx);
                     match target {
+                        Target::External(chat) => {
+                            this.open_external_chat((**chat).clone(), window, cx)
+                        }
                         Target::Conversation(id) => this.open_search_session(*id, None, window, cx),
                         Target::Message { session, row } => this.open_search_session(
                             *session,
@@ -323,6 +327,50 @@ impl Shell {
         self.persist(cx);
         self.invalidate_chrome(cx);
         cx.notify();
+    }
+    fn open_external_chat(
+        &mut self,
+        chat: monocode_core::session_discovery::Chat,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.sessions.iter().find_map(|(&id, v)| {
+            let v = v.read(cx);
+            (v.busy && chat.binding.matches_native(&v.summary, &v.settings)).then_some(id)
+        }) {
+            self.open(id, _window, cx);
+            return;
+        }
+        let store = self.store.clone();
+        let revision = self.navigation_revision;
+        let work = cx.background_executor().spawn(async move {
+            // Re-read the source immediately before open, not a stale index payload.
+            let fresh = monocode_core::session_discovery::refresh_chat(&chat)?;
+            monocode_core::session_discovery::open_chat(&mut *locked(&store)?, &fresh)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.navigation_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(summary) => {
+                        let id = summary.id;
+                        this.add(summary, cx);
+                        this.open(id, window, cx);
+                        if let Some(v) = this.sessions.get(&id) {
+                            v.update(cx, |v, cx| v.refresh_imported_history(cx));
+                        }
+                    }
+                    Err(e) => {
+                        this.error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
     fn open_search_session(
         &mut self,

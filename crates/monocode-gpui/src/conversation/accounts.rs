@@ -74,6 +74,11 @@ impl Conversation {
         )
     }
     pub(crate) fn attach_account(&mut self, cx: &App) {
+        if let Some(binding) = &self.settings.external_session {
+            self.settings.account = binding.profile();
+            return;
+        }
+
         if self.is_remote() {
             self.settings.account = Default::default();
             return;
