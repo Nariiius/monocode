@@ -116,6 +116,8 @@ Development stores `monocode.db` under:
 | Windows | `%LOCALAPPDATA%\Monocode Development\` |
 
 `MONOCODE_NATIVE_DATA_DIR` overrides this development directory.
+For an explicit copy of installed accounts, settings, conversations and phone
+pairing into a separate custom build, see [custom migration](custom-migration.md).
 
 Release builds open `com.monocode.desktop/monocode.db` under macOS Application
 Support, Linux's XDG data directory, or Windows' `%APPDATA%`. The app uses the

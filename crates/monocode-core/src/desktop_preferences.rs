@@ -1,5 +1,6 @@
 //! Read desktop webview preferences without modifying WebKit storage or its schema.
 mod session_defaults;
+mod snapshot;
 mod webview;
 mod workspace_preferences;
 mod workspace_snapshot;
@@ -34,7 +35,7 @@ impl DesktopPreferences {
         }
     }
     /// Only the actual desktop data directory may read the desktop webview.
-    /// Isolated development databases and copies never inherit personal settings.
+    /// Other directories may opt in with an explicitly exported local snapshot.
     /// Read committed SQLite/WAL data once when opening a store. The store owns
     /// the verified snapshot so session reads never rescan WebKit directories.
     pub fn load(data_dir: &Path) -> Self {
@@ -45,7 +46,10 @@ impl DesktopPreferences {
             .zip(desktop.parent().and_then(|p| p.canonicalize().ok()))
             .is_none_or(|(actual, expected)| actual != expected)
         {
-            return Self::default();
+            return Self::load_snapshot(data_dir).unwrap_or_else(|error| {
+                eprintln!("Cannot read migrated desktop preferences: {error}");
+                Self::default()
+            });
         }
         Self::load_installed(data_dir)
     }

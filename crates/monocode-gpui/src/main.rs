@@ -285,6 +285,15 @@ fn main() {
     } else {
         data_dir().join("monocode.db")
     };
+    if database
+        .parent()
+        .is_some_and(|dir| dir.join("MIGRATION-INCOMPLETE").exists())
+    {
+        eprintln!(
+            "This custom data directory has an incomplete migration. Finish the migration before launching it; the original installation remains available."
+        );
+        std::process::exit(1);
+    }
     if !use_monocode
         && database
             .canonicalize()
