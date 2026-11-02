@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
-test("Finder launches use development data for dev bundles and installed data for release bundles", {
+test("main and preview bundles have separate identities and data; distribution is explicit", {
   skip: process.platform === "win32",
 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "monocode-bundle-data-"));
@@ -24,13 +24,14 @@ test("Finder launches use development data for dev bundles and installed data fo
     await writeFile(join(bin, name), script);
     await chmod(join(bin, name), 0o755);
   }
-  for (const [profile, override, mode] of [
-    ["native-dev", undefined, "dev-data"],
-    ["release", undefined, "monocode-data"],
-    ["release", "dev-data", "dev-data"],
-    ["native-dev", "monocode-data", "monocode-data"],
+  for (const [profile, override, role, mode, name, id, data] of [
+    ["native-dev", undefined, undefined, "dev-data", "Monocode Preview", "dev.usemono.gpui.preview", "Monocode Preview"],
+    ["release", undefined, undefined, "dev-data", "Monocode Preview", "dev.usemono.gpui.preview", "Monocode Preview"],
+    ["native-dev", "dev-data", "main", "dev-data", "Monocode", "dev.usemono.gpui", "Monocode Development"],
+    ["release", "monocode-data", "distribution", "monocode-data", "Monocode Native", "dev.usemono.gpui", "Monocode Development"],
+    ["native-dev", "monocode-data", undefined, "monocode-data", "Monocode Preview", "dev.usemono.gpui.preview", "Monocode Preview"],
   ]) {
-    await t.test(`${profile}: ${override ?? "default"}`, async () => {
+    await t.test(`${profile}: ${role ?? "preview"}, ${override ?? "default"}`, async () => {
       const output = join(target, profile);
       await mkdir(output, { recursive: true });
       const executable = join(output, "monocode-gpui");
@@ -38,6 +39,7 @@ test("Finder launches use development data for dev bundles and installed data fo
       await chmod(executable, 0o755);
       const args = ["scripts/bundle-native-macos.sh", profile, target, "0.16.0"];
       if (override) args.push(override);
+      if (role) args.push(role);
       const packaged = spawnSync("bash", args, {
         cwd: root,
         env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` },
@@ -45,9 +47,12 @@ test("Finder launches use development data for dev bundles and installed data fo
       });
       assert.ifError(packaged.error);
       assert.equal(packaged.status, 0, packaged.stdout + packaged.stderr);
-      const bundle = join(output, "Monocode Native.app/Contents");
+      const bundle = join(output, `${name}.app/Contents`);
       const plist = await readFile(join(bundle, "Info.plist"), "utf8");
       assert.ok(plist.includes(`<key>MonocodeDataMode</key><string>${mode}</string>`));
+      assert.ok(plist.includes(`<key>CFBundleIdentifier</key><string>${id}</string>`));
+      assert.ok(plist.includes(`<key>CFBundleDisplayName</key><string>${name}</string>`));
+      assert.ok(plist.includes(`<key>MonocodeDevelopmentDirectory</key><string>${data}</string>`));
       // macOS rejects menu bar items from a process that exec'd after launch.
       assert.ok(plist.includes("<key>CFBundleExecutable</key><string>monocode-gpui</string>"));
       await assert.rejects(access(join(bundle, "MacOS/monocode-launcher")));

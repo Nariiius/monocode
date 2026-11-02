@@ -77,7 +77,7 @@ Type `r` then Enter in the terminal to rebuild and restart. The current app stay
 open until the new build succeeds. Ctrl+C stops the app and runner. There is no
 hot reload or automatic rebuild on save.
 
-On macOS, the command packages and launches `Monocode Native.app`. Other
+On macOS, the command packages and launches `Monocode Preview.app`. Other
 platforms launch the executable directly.
 
 ## Build
@@ -86,17 +86,17 @@ platforms launch the executable directly.
 npm run native:build
 ```
 
-This creates an optimized build without launching it. **The release app uses the
-installed MonoCode database, and changes save there.** No extra flags are needed.
+This creates an optimized preview without launching it. Local macOS builds use
+separate preview data and never replace the main app automatically.
 
 On macOS, open:
 
 ```sh
-open "crates/monocode-gpui/target/release/Monocode Native.app"
+open "crates/monocode-gpui/target/release/Monocode Preview.app"
 ```
 
-The app has a separate name and application ID (`dev.usemono.gpui`) so it can be
-installed alongside MonoCode. Local source builds are signed locally, without
+The preview has a separate name and application ID (`dev.usemono.gpui.preview`)
+so it can be installed alongside the main Monocode. Local source builds are signed locally, without
 Apple notarization or configured automatic updates. Linux and Windows builds
 produce a standalone executable
 under `crates/monocode-gpui/target/release/`. `CARGO_TARGET_DIR` and
@@ -111,18 +111,22 @@ Development stores `monocode.db` under:
 
 | Platform | Development directory |
 | --- | --- |
-| macOS | `~/Library/Application Support/Monocode Development/` |
-| Linux | `$XDG_DATA_HOME/Monocode Development/`, or `~/.local/share/Monocode Development/` |
-| Windows | `%LOCALAPPDATA%\Monocode Development\` |
+| macOS | `~/Library/Application Support/Monocode Preview/` |
+| Linux | `$XDG_DATA_HOME/Monocode Preview/`, or `~/.local/share/Monocode Preview/` |
+| Windows | `%LOCALAPPDATA%\Monocode Preview\` |
 
 `MONOCODE_NATIVE_DATA_DIR` overrides this development directory.
 For an explicit copy of installed accounts, settings, conversations and phone
 pairing into a separate custom build, see [custom migration](custom-migration.md).
 
-Release builds open `com.monocode.desktop/monocode.db` under macOS Application
-Support, Linux's XDG data directory, or Windows' `%APPDATA%`. The app uses the
-existing desktop schema and session IDs. GPUI preferences are saved beside the
-database in `monocode.db.gpui.sqlite3`.
+The main custom macOS app remains at `/Applications/Monocode.app` with identity
+`dev.usemono.gpui`. Its bundle selects the migrated `Monocode Development`
+directory, retaining account credentials and phone Keychain paths. Explicit
+`--monocode-data` or `--monocode-db PATH` options can select other stores.
+The upstream distribution packaging path explicitly retains its original app
+identity and desktop data mode; it is separate from local fork builds. The app
+uses the existing desktop schema and session IDs. GPUI preferences are saved
+beside the database in `monocode.db.gpui.sqlite3`.
 
 Supported desktop preferences and workspace state are read from the installed
 app's webview localStorage on macOS and Linux. The Windows WebView2 reader is
@@ -141,7 +145,7 @@ To inspect the installed database without opening a window or changing it, use
 the executable from a release build:
 
 ```sh
-crates/monocode-gpui/target/release/monocode-gpui --check-data
+crates/monocode-gpui/target/release/monocode-gpui --monocode-data --check-data
 ```
 
 On Windows, the terminal prefers PowerShell 7 (`pwsh.exe`), then Windows

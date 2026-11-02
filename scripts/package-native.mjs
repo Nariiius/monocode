@@ -167,6 +167,7 @@ export async function packageNative({
         dirname(dirname(binary)),
         version,
         "monocode-data",
+        "distribution",
       ],
       {
         env: {

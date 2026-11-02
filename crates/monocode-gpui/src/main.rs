@@ -152,7 +152,30 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
         });
-    base.join("Monocode Development")
+    let directory = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::read_to_string(exe.parent()?.parent()?.join("Info.plist")).ok())
+        .and_then(|plist| plist_development_directory(&plist).map(str::to_owned))
+        .unwrap_or_else(|| "Monocode Preview".into());
+    base.join(directory)
+}
+
+fn plist_development_directory(plist: &str) -> Option<&str> {
+    let directory = plist
+        .split("<key>MonocodeDevelopmentDirectory</key>")
+        .nth(1)?
+        .trim_start()
+        .strip_prefix("<string>")?
+        .split('<')
+        .next()?;
+    // A bundle selects a directory name, never an arbitrary path or traversal.
+    (!directory.is_empty()
+        && directory != "."
+        && directory != ".."
+        && directory
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b" ._-".contains(&c)))
+    .then_some(directory)
 }
 // The packaged app runs this binary directly: a launcher that execs it changes the
 // process's pid version, and macOS then refuses its menu bar item. The bundle
@@ -235,8 +258,8 @@ fn main() {
     let mut fixture = false;
     let mut chat_fixture = false;
     let mut visual_fixture = false;
-    // Development stays separate; release builds use the installed app's data.
-    let mut use_monocode = bundle_uses_monocode_data().unwrap_or(!cfg!(debug_assertions));
+    // Local builds default to preview data; bundle roles select their own store.
+    let mut use_monocode = bundle_uses_monocode_data().unwrap_or(false);
     let mut monocode_db = monocode_core::store::monocode_database();
     let mut check_data = false;
     let mut explicit_cwd = false;
@@ -259,7 +282,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "monocode-gpui [--cwd PATH] [--dev-data | --monocode-data | --monocode-db PATH]\nDevelopment builds use a separate database; release builds use the installed MonoCode database.\n--dev-data opens an isolated development database using Monocode's existing schema.\n--monocode-data opens the existing desktop monocode.db directly.\n--monocode-db PATH opens a specific desktop database.\n--fixture, --chat-fixture and --visual-fixture add local samples to isolated development data only.\nvisual docs prints the native visual SDK reference.\nvisual check/show --input FILE validates or publishes native session visuals.\nvisual-mcp runs the session visual tool server over standard input/output.\n--check-data validates and lists the selected store read-only, then exits."
+                    "monocode-gpui [--cwd PATH] [--dev-data | --monocode-data | --monocode-db PATH]\nLocal builds use separate preview data; installed bundles select their own data directory.\n--dev-data opens the bundle's isolated database using Monocode's existing schema.\n--monocode-data opens the existing desktop monocode.db directly.\n--monocode-db PATH opens a specific desktop database.\n--fixture, --chat-fixture and --visual-fixture add local samples to isolated development data only.\nvisual docs prints the native visual SDK reference.\nvisual check/show --input FILE validates or publishes native session visuals.\nvisual-mcp runs the session visual tool server over standard input/output.\n--check-data validates and lists the selected store read-only, then exits."
                 );
                 return;
             }
@@ -583,6 +606,32 @@ mod native_tests {
         assert_eq!(plist_data_mode(&plist("dev-data")), Some(false));
         assert_eq!(plist_data_mode(&plist("other")), None);
         assert_eq!(plist_data_mode("<dict></dict>"), None);
+    }
+    #[test]
+    fn bundle_data_directory_keeps_main_and_previews_separate_and_rejects_paths() {
+        let plist = |directory: &str| {
+            format!(
+                "<dict><key>MonocodeDevelopmentDirectory</key><string>{directory}</string></dict>"
+            )
+        };
+        for directory in ["Monocode Development", "Monocode Preview"] {
+            assert_eq!(
+                plist_development_directory(&plist(directory)),
+                Some(directory)
+            );
+        }
+        for directory in [
+            "",
+            ".",
+            "..",
+            "../Monocode Development",
+            "/tmp/other",
+            "a\\b",
+            "a&amp;b",
+        ] {
+            assert_eq!(plist_development_directory(&plist(directory)), None);
+        }
+        assert_eq!(plist_development_directory("<dict></dict>"), None);
     }
     #[gpui::test]
     fn long_history_virtualizes_and_typing_does_not_rebuild_it(cx: &mut TestAppContext) {

@@ -1,10 +1,11 @@
 # Custom build migration
 
 The fork can use a separate, persistent copy of the installed app's data. On
-macOS its default development directory is
-`~/Library/Application Support/Monocode Development/`. Finder launches use this
-directory automatically when the bundle has `MonocodeDataMode=dev-data`.
-The installed production app remains at its original path and keeps its data.
+macOS the migrated main app uses
+`~/Library/Application Support/Monocode Development/`. Its bundle records this
+directory explicitly. New local builds use the separate `Monocode Preview`
+directory by default. The old production app was subsequently moved to Trash;
+its data remain at their original path.
 
 ## Copy an existing installation
 

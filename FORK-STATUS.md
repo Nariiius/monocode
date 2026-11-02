@@ -18,13 +18,16 @@ desktop preference snapshots and mobile Keychain identity transfer. See the
 not complete the other five priorities or establish full native/Tauri parity;
 live provider continuation, phone access and daily workflows still need checks.
 
-The local custom app is installed at `~/Applications/Monocode Custom.app` and
+The custom fork is now the main app at `/Applications/Monocode.app` and
 uses `~/Library/Application Support/Monocode Development/` automatically.
 The completed local copy retained 49 desktop preference entries, four registered
 accounts (six account folders), ten conversations and one paired phone identity.
-The original app/data remain available. Quit the original before switching the
-phone to the custom app; the two hosts use the same port. The migration is a
-snapshot, so later changes in the original app are not automatically copied.
+The original production app is uninstalled (moved to Trash); its data remain
+as a backup and still supply exact source bindings for imported histories.
+New local builds are **Monocode Preview**, with ID `dev.usemono.gpui.preview`
+and separate `Monocode Preview` data. They must not replace or share settings
+with the main app as an incidental part of a build. Main-app promotion uses
+the explicit `main` bundle role; upstream distribution packaging is separate.
 
 ## Session discovery
 
@@ -34,7 +37,7 @@ original provider binding. Cursor histories are currently preview-only.
 
 See [the usage and limitations guide](docs/native/session-discovery.md).
 The development macOS bundle is built at
-`crates/monocode-gpui/target/native-dev/Monocode Native.app`.
+`crates/monocode-gpui/target/native-dev/Monocode Preview.app`.
 
 Verification includes isolated provider-store fixtures, branch/account identity,
 compressed archives, terminal append synchronization, refusal of fresh-session

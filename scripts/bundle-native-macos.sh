@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package an already-built native executable; do not build or launch the app.
-# Development bundles use separate data; release bundles use installed app data.
+# Local bundles are previews. Main-app promotion and upstream distribution are explicit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ "$(uname -s)" != Darwin ]; then
@@ -11,7 +11,26 @@ fi
 native_profile="${1:-release}"
 native_target="${2:-${CARGO_TARGET_DIR:-crates/monocode-gpui/target}}/$native_profile"
 native_version="${3:-$(sed -n 's/^version = "\([^"]*\)".*/\1/p' crates/monocode-gpui/Cargo.toml)}"
-if [ "$native_profile" = release ]; then
+native_role="${5:-preview}"
+case "$native_role" in
+  main)
+    native_name="Monocode"
+    native_identifier="dev.usemono.gpui"
+    native_directory="Monocode Development"
+    ;;
+  preview)
+    native_name="Monocode Preview"
+    native_identifier="dev.usemono.gpui.preview"
+    native_directory="Monocode Preview"
+    ;;
+  distribution)
+    native_name="Monocode Native"
+    native_identifier="dev.usemono.gpui"
+    native_directory="Monocode Development"
+    ;;
+  *) echo "Unknown bundle role: $native_role" >&2; exit 1 ;;
+esac
+if [ "$native_role" = distribution ] && [ "$native_profile" = release ]; then
   native_data_mode="${4:-monocode-data}"
 else
   native_data_mode="${4:-dev-data}"
@@ -20,7 +39,7 @@ case "$native_data_mode" in
   dev-data|monocode-data) ;;
   *) echo "Unknown data mode: $native_data_mode" >&2; exit 1 ;;
 esac
-native_bundle="$native_target/Monocode Native.app"
+native_bundle="$native_target/$native_name.app"
 native_binary="$native_target/monocode-gpui"
 if [ ! -f "$native_binary" ]; then
   echo "Missing native executable: $native_binary" >&2
@@ -60,9 +79,11 @@ cat > "$native_bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>$native_executable</string>
 <key>MonocodeDataMode</key><string>$native_data_mode</string>
-<key>CFBundleIdentifier</key><string>dev.usemono.gpui</string>
-<key>CFBundleName</key><string>Monocode Native</string>
-<key>CFBundleDisplayName</key><string>Monocode Native</string>
+<key>MonocodeDevelopmentDirectory</key><string>$native_directory</string>
+<key>MonocodeBundleRole</key><string>$native_role</string>
+<key>CFBundleIdentifier</key><string>$native_identifier</string>
+<key>CFBundleName</key><string>$native_name</string>
+<key>CFBundleDisplayName</key><string>$native_name</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$native_short_version</string>
 <key>CFBundleVersion</key><string>$native_build_version</string>
