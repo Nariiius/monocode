@@ -57,13 +57,38 @@ fn version(p: &Path) -> Result<String, String> {
     }
     Ok(v)
 }
+
+fn primary_jsonl(source: &Source, path: &Path) -> bool {
+    if matches!(source.harness.as_str(), "omp" | "pi") {
+        // OMP/Pi list sessions/<project>/<session>.jsonl. A session's sibling
+        // directory contains tasks, advisors, side histories and nested agents,
+        // not independent user conversations. Keep this check in the reader as
+        // well as discovery so old cached hits cannot open a helper directly.
+        let Ok(relative) = path.strip_prefix(source.root.join("sessions")) else {
+            return false;
+        };
+        if relative.components().count() > 2 {
+            return false;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name
+            .strip_suffix(".gz")
+            .or_else(|| name.strip_suffix(".zst"))
+            .unwrap_or(&name);
+        if name == "__advisor.jsonl" || name.starts_with("__advisor.") {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn candidates(
     source: &Source,
     cancel: &AtomicBool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let mut files = Vec::new();
     match source.harness.as_str() {
-        "omp" | "pi" => walk(&source.root.join("sessions"), 5, &mut files, cancel)?,
+        "omp" | "pi" => walk(&source.root.join("sessions"), 2, &mut files, cancel)?,
         "claude" => walk(&source.root.join("projects"), 5, &mut files, cancel)?,
         "codex" => {
             walk(&source.root.join("sessions"), 6, &mut files, cancel)?;
@@ -92,6 +117,7 @@ pub(super) fn candidates(
     files.sort();
     files
         .into_iter()
+        .filter(|path| primary_jsonl(source, path))
         .map(|p| version(&p).map(|v| (p, v)))
         .collect()
 }
@@ -270,7 +296,7 @@ pub(super) fn read(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<
     }
 }
 fn jsonl(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Option<Chat>, String> {
-    if path.components().any(|c| c.as_os_str() == "subagents") {
+    if !primary_jsonl(source, path) || path.components().any(|c| c.as_os_str() == "subagents") {
         return Ok(None);
     }
     let file = fs::File::open(path).map_err(err)?;

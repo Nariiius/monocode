@@ -31,6 +31,13 @@ the results; missing installations do not prevent searching their saved files.
 - Cursor: `.cursor/chats/**/store.db` and the platform's Cursor IDE
   `User/globalStorage/state.vscdb`.
 
+OMP/Pi discovery lists the primary transcripts directly under project buckets.
+Nested task/subagent, advisor, `/btw` and side-history artifacts are excluded
+from ordinary chat results. Explicitly branched user conversations remain
+searchable, including branches with `parentSession` metadata. A normal refresh
+also removes auxiliary transcripts indexed by older builds; source files and
+previously imported native conversations are retained.
+
 Additional sources can be supplied as a JSON array in the native setting
 `session-discovery:sources`. Each entry contains `harness`, absolute `root`,
 `account`, and `label`. Roots are provider homes, not project directories.

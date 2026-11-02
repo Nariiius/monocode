@@ -334,3 +334,110 @@ fn named_omp_profiles_keep_their_home_without_becoming_unsupported_native_accoun
         binding.source.root
     );
 }
+
+#[test]
+fn omp_and_pi_discover_main_chats_and_branches_without_nested_helpers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    for kind in ["omp", "pi"] {
+        let s = source(&tmp.path().join(kind), kind);
+        let main = fixture(&s, tmp.path());
+        let records = [
+            json!({"type":"session","id":"branched","cwd":tmp.path(),"parentSession":main}),
+            json!({"type":"message","id":"u","message":{"role":"user","content":"btw side project primary conversation"}}),
+        ];
+        let body = records
+            .iter()
+            .map(|record| record.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let branch = s.root.join("sessions/btw-side-project/branch.jsonl");
+        std::fs::create_dir_all(branch.parent().unwrap()).unwrap();
+        std::fs::write(&branch, &body).unwrap();
+        let helpers = [
+            "sessions/repo/session/TaskAgent.jsonl",
+            "sessions/repo/session/TaskAgent/NestedAgent.jsonl",
+            "sessions/repo/session/__advisor.jsonl",
+            "sessions/repo/session/btw-history/side.jsonl",
+            "sessions/repo/__advisor.review.jsonl",
+            "sessions/repo/__advisor.jsonl.gz",
+        ];
+        for relative in helpers {
+            let helper = s.root.join(relative);
+            std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+            // No decoding should occur, even for an unreadable helper archive.
+            std::fs::write(&helper, &body).unwrap();
+            assert!(readers::read(&s, &helper, &cancel).unwrap().is_empty());
+        }
+        let candidates = readers::candidates(&s, &cancel).unwrap();
+        assert_eq!(candidates.len(), 2);
+        let mut library = Library::open(&tmp.path().join(format!("{kind}.sqlite"))).unwrap();
+        let report = library.refresh(&[s], &cancel);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.indexed, 2);
+        let chats = library.search("btw side", 10, &cancel).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].binding.session_id, "branched");
+        assert_eq!(chats[0].binding.resume_id, branch.to_string_lossy());
+        assert!(chats[0].resumable);
+    }
+}
+
+#[test]
+fn refreshing_an_old_index_removes_helper_hits_and_fts_without_touching_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = source(tmp.path(), "omp");
+    let main = fixture(&s, tmp.path());
+    let cancel = AtomicBool::new(false);
+    let mut helper = readers::read(&s, &main, &cancel).unwrap().remove(0);
+    let path = s.root.join("sessions/repo/session/SideAgent.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = std::fs::read(&main).unwrap();
+    std::fs::write(&path, &body).unwrap();
+    helper.binding.session_id = "helper".into();
+    helper.binding.resume_id = path.to_string_lossy().into_owned();
+    helper.key = serde_json::to_string(&(s.key(), "helper")).unwrap();
+    helper.title = "stale auxiliary transcript".into();
+    let key = serde_json::to_string(&(s.key(), &path)).unwrap();
+    let mut library = Library::open(&tmp.path().join("index.sqlite")).unwrap();
+    library
+        .replace(&key, "legacy-reader", &[helper.clone()])
+        .unwrap();
+    assert_eq!(
+        library
+            .search("stale auxiliary", 10, &cancel)
+            .unwrap()
+            .len(),
+        1
+    );
+    // Cancellation must not remove previous results as a side effect.
+    library.refresh(std::slice::from_ref(&s), &AtomicBool::new(true));
+    assert_eq!(
+        library
+            .search("stale auxiliary", 10, &cancel)
+            .unwrap()
+            .len(),
+        1
+    );
+    let report = library.refresh(std::slice::from_ref(&s), &cancel);
+    assert!(report.errors.is_empty());
+    assert!(library
+        .search("stale auxiliary", 10, &cancel)
+        .unwrap()
+        .is_empty());
+    assert_eq!(library.search("leopard", 10, &cancel).unwrap().len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), body);
+    assert_eq!(
+        library
+            .conn
+            .query_row(
+                "SELECT count(*) FROM chat_fts WHERE key=?1",
+                [&helper.key],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert!(refresh_chat(&helper).is_err());
+    assert_eq!(library.refresh(&[s], &cancel).unchanged, 1);
+}
