@@ -57,6 +57,45 @@ local histories. No live inference was sent to a discovered user conversation.
 
 ## Priority feature verification — 2026-11-03
 
+### Follow-up corrections from everyday use
+
+The initial checks missed a real chat regression: completed provider workers
+waited for the usage-import accounting lock before publishing their final UI
+receipt. A sample of the running Preview app confirmed two chat workers waiting
+behind its importer. The composer consequently stayed busy, and follow-ups could
+hit a closed control channel.
+
+Chat now saves turn metadata and publishes completion before waiting for ledger
+reconciliation. Unsent messages rejected by a closing control channel remain
+queued. Receipt deduplication now starts with the request-id index, avoiding an
+account-wide lookup for every imported item. Bare OMP model aliases are passed
+to the CLI rather than silently falling back to its configured model.
+
+The model picker now shows context, vision and USD-per-million input/output
+prices as aligned columns on every row. Its popovers are wider and clamp to the
+viewport. Agent history has All folders, Current project, multiple-folder
+selection and reset, with filtering before the result limit. Known injected
+preambles no longer supply fallback titles, including truncated generated names.
+
+Targeted verification includes two consecutive runtime chats while the usage
+lock is deliberately held, deferred exactly-once accounting, preservation of
+unsent follow-ups, model-row geometry at narrow/wide widths in both picker
+styles, and folder selection/reset/cancellation. A separate opt-in live test
+passed the blocked-accounting scenario using two real OMP Antigravity Gemini
+Flash turns, preserving the same session and previous-message context.
+
+Corrective-pass results: **786 core tests**, **856 GPUI tests**, **three wheel
+integration tests**, **nine explicit Metal tests**, and **30 native script
+tests** passed. All **15 focused picker tests** passed again after the final
+column-alignment adjustment. The live chat-runtime check passed separately.
+Formatting, whitespace checks and Clippy pass with the same two documented
+upstream Clippy exceptions below. Four environment/manual checks remain outside
+these runs (desktop-profile integration, loopback SSH, built-host networking and
+CPU frame-cost measurement).
+
+The earlier baseline checks below were completed before this corrective pass;
+they did not establish that every everyday chat workflow worked.
+
 - Core suite: **780 passed**, two environment-specific checks ignored.
 - GPUI suite: **848 passed**, eleven manual/environment checks ignored; all three
   wheel integration tests passed separately in the same Cargo run.

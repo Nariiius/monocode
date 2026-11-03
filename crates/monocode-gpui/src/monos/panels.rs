@@ -2126,7 +2126,7 @@ impl Monos {
                 window,
                 cx,
             )
-            .width(400.)
+            .width(640.)
         });
         let closed = cx.subscribe(&menu, |this, _, _: &MenuEvent, cx| {
             this.picker = None;
@@ -2135,7 +2135,7 @@ impl Monos {
         self.picker = Some(OpenPicker {
             menu,
             anchor: Anchor::Slot(self.model_anchor.clone()),
-            width: 400.,
+            width: 640.,
             align: crate::popover::Align::Start,
             _events: vec![picked, closed],
         });
@@ -2260,7 +2260,7 @@ impl Monos {
             MenuItem::Separator,
             MenuItem::Custom(list.into(), focus),
         ];
-        let menu = cx.new(|cx| Menu::new("Model", items, window, cx).width(400.));
+        let menu = cx.new(|cx| Menu::new("Model", items, window, cx).width(640.));
         let closed = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
             if let MenuEvent::Picked(id, _) = event
                 && id == "subsessions:inherit"
@@ -2280,7 +2280,7 @@ impl Monos {
         self.picker = Some(OpenPicker {
             menu,
             anchor: Anchor::Slot(self.subsession_model_anchor.clone()),
-            width: 400.,
+            width: 640.,
             align: crate::popover::Align::Start,
             _events: vec![picked, closed],
         });

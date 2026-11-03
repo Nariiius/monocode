@@ -9,6 +9,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+#[cfg(all(test, unix))]
+mod chat_tests;
 pub(crate) mod contributions;
 #[cfg(all(test, unix))]
 mod follow_up_tests;
@@ -1085,24 +1087,15 @@ fn run_turn_using(
             .unwrap_or_else(|error| format!("Saving failed: {error}"));
         (final_start, transcript.rows[final_start..].to_vec(), status)
     };
-    // Settle provenance in storage before notifying the view, including when
-    // its window has closed or the provider was cancelled.
-    if let Some((turn, mut info)) = turn_receipt {
+    // Save the durable turn receipt before settling chat. Ledger reconciliation
+    // can wait behind a large import, but must never keep the composer busy.
+    if let Some((turn, info)) = &mut turn_receipt {
         let completed = monocode_core::time::now_ms();
         info.duration_ms = info.started_at.map_or(0, |at| completed.saturating_sub(at));
         info.duration_known = true;
         info.completed_at = info.started_at.map(|_| completed);
-        if let Err(error) = usage_history::record_turn(
-            &store,
-            &summary,
-            &usage_settings,
-            provider_id.as_deref(),
-            turn,
-            &info,
-        ) {
-            status = format!("{status} · Recording usage failed: {error}");
-        }
-        if let Err(error) = persistence::save_turn_receipt(&store, summary.id, turn, info) {
+        if let Err(error) = persistence::save_turn_receipt(&store, summary.id, *turn, info.clone())
+        {
             status = format!("{status} · Saving turn metadata failed: {error}");
         }
     }
@@ -1123,7 +1116,7 @@ fn run_turn_using(
         delivered: initial_delivery,
         start,
         rows,
-        provider_id,
+        provider_id: provider_id.clone(),
         model: None,
         config_model: None,
         config_settings: None,
@@ -1140,6 +1133,21 @@ fn run_turn_using(
         status,
         finished: true,
     });
+    // This worker retains the saved receipt even when the window closes. The
+    // provider and UI turn are already settled, so subsequent chats can run
+    // while the accounting worker waits for an import to release its lock.
+    if let Some((turn, info)) = turn_receipt
+        && let Err(error) = usage_history::record_turn(
+            &store,
+            &summary,
+            &usage_settings,
+            provider_id.as_deref(),
+            turn,
+            &info,
+        )
+    {
+        eprintln!("Recording completed-turn usage failed: {error}");
+    }
 }
 
 /// checkpointEdits.ts's sessionEditPaths: files named by successful edit tools.

@@ -1143,7 +1143,7 @@ impl Render for Automations {
                     "automation-model-picker",
                     Anchor::Slot(self.model_anchor.clone()),
                 )
-                .width(340.)
+                .width(640.)
                 .on_dismiss(move |_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.models = None;

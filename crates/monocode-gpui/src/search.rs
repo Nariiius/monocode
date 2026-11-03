@@ -39,6 +39,27 @@ pub(crate) struct Sources {
     pub panel: bool,
     pub discover_external: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) enum AgentHistoryFilter {
+    #[default]
+    All,
+    CurrentProject,
+    Selected(Vec<String>),
+}
+impl AgentHistoryFilter {
+    pub(crate) fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+    pub(crate) fn is_current(&self) -> bool {
+        matches!(self, Self::CurrentProject)
+    }
+    pub(crate) fn is_selected(&self, path: &str) -> bool {
+        match self {
+            Self::Selected(folders) => folders.iter().any(|f| f == path),
+            _ => false,
+        }
+    }
+}
 pub(crate) struct SearchView {
     pub(crate) input: Entity<Input>,
     discover_external: bool,
@@ -75,6 +96,11 @@ pub(crate) struct SearchView {
     cancel: Arc<AtomicBool>,
     listing_cancel: Arc<AtomicBool>,
     debounce: Option<Task<()>>,
+    history_filter: AgentHistoryFilter,
+    discovered_folders: Vec<(String, usize)>,
+    folder_picker_open: bool,
+    folder_active: usize,
+    folder_scroll: ScrollHandle,
     _changed: Subscription,
 }
 impl EventEmitter<Event> for SearchView {}
@@ -159,6 +185,11 @@ impl SearchView {
             cancel: Arc::new(AtomicBool::new(false)),
             listing_cancel,
             debounce: None,
+            history_filter: AgentHistoryFilter::All,
+            discovered_folders: vec![],
+            folder_picker_open: false,
+            folder_active: 0,
+            folder_scroll: ScrollHandle::new(),
             _changed: changed,
         };
         // Recent conversations show at once; recent files join once listed.
@@ -167,6 +198,7 @@ impl SearchView {
         }
         view.start_external_index(cx);
         view.start_external(cx);
+        view.load_discovered_folders(cx);
         view
     }
     pub(crate) fn set_classic(&mut self, classic: bool, cx: &mut Context<Self>) {
@@ -193,7 +225,76 @@ impl SearchView {
     pub(crate) fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         self.scope = scope;
         self.active = 0;
+        if scope == Scope::External {
+            self.load_discovered_folders(cx);
+        }
         self.refresh(cx);
+    }
+    pub(crate) fn set_history_filter(
+        &mut self,
+        filter: AgentHistoryFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.history_filter == filter {
+            return;
+        }
+        self.history_filter = filter;
+        self.active = 0;
+        self.cancel.store(true, Ordering::Release);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.external.clear();
+        self.external_loading = true;
+        self.rank(cx);
+        self.start_external(cx);
+        cx.notify();
+    }
+    pub(crate) fn toggle_folder_filter(&mut self, folder: String, cx: &mut Context<Self>) {
+        let next = match &self.history_filter {
+            AgentHistoryFilter::Selected(folders) => {
+                let mut list = folders.clone();
+                if let Some(pos) = list.iter().position(|f| f == &folder) {
+                    list.remove(pos);
+                    if list.is_empty() {
+                        AgentHistoryFilter::All
+                    } else {
+                        AgentHistoryFilter::Selected(list)
+                    }
+                } else {
+                    list.push(folder);
+                    AgentHistoryFilter::Selected(list)
+                }
+            }
+            _ => AgentHistoryFilter::Selected(vec![folder]),
+        };
+        self.set_history_filter(next, cx);
+    }
+    pub(crate) fn load_discovered_folders(&mut self, cx: &mut Context<Self>) {
+        if !self.discover_external {
+            return;
+        }
+        let store = self.store.clone();
+        let flag = self.listing_cancel.clone();
+        let work = cx.background_executor().spawn(async move {
+            let path = {
+                let db = locked(&store)?;
+                db.discovery_data_dir().join("session-search.sqlite3")
+            };
+            if !path.exists() {
+                return Ok(Vec::new());
+            }
+            let library = monocode_core::session_discovery::Library::open(&path)?;
+            library.folder_counts(&flag)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(folders) = result {
+                    this.discovered_folders = folders;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub(crate) fn update_session(
         &mut self,
@@ -441,6 +542,7 @@ impl SearchView {
                     Err(e) => this.error = Some(format!("Agent history: {e}")),
                     _ => (),
                 }
+                this.load_discovered_folders(cx);
                 this.start_external(cx);
                 cx.notify();
             });
@@ -476,6 +578,19 @@ impl SearchView {
         let query = self.query.clone();
         let flag = self.cancel.clone();
         let check = flag.clone();
+        let folder_filter = match &self.history_filter {
+            AgentHistoryFilter::All => monocode_core::session_discovery::FolderFilter::All,
+            AgentHistoryFilter::CurrentProject => {
+                monocode_core::session_discovery::FolderFilter::Prefix(self.cwd.clone())
+            }
+            AgentHistoryFilter::Selected(folders) => {
+                if folders.len() == 1 {
+                    monocode_core::session_discovery::FolderFilter::Prefix(folders[0].clone())
+                } else {
+                    monocode_core::session_discovery::FolderFilter::Any(folders.clone())
+                }
+            }
+        };
         self.external_loading = true;
         let work = cx.background_executor().spawn(async move {
             let (path, origins) = {
@@ -496,7 +611,7 @@ impl SearchView {
                 )
             };
             let library = monocode_core::session_discovery::Library::open(&path)?;
-            let chats = library.search(&query, 100, &flag)?;
+            let chats = library.search_filtered(&query, Some(&folder_filter), 100, &flag)?;
             let hits = chats
                 .into_iter()
                 .map(|c| {
@@ -549,7 +664,29 @@ impl SearchView {
         })
         .detach();
     }
+    fn submit_selection(&mut self, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            return;
+        }
+        if self.folder_picker_open {
+            if let Some((folder, _)) = self.discovered_folders.get(self.folder_active) {
+                self.toggle_folder_filter(folder.clone(), cx);
+            }
+        } else {
+            self.pick(self.active, cx);
+        }
+    }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.folder_picker_open {
+            if !self.input.read(cx).is_composing() && !self.discovered_folders.is_empty() {
+                self.folder_active = (self.folder_active as isize + delta)
+                    .rem_euclid(self.discovered_folders.len() as isize)
+                    as usize;
+                self.folder_scroll.scroll_to_item(self.folder_active);
+                cx.notify();
+            }
+            return;
+        }
         if self.input.read(cx).is_composing() || self.hits.is_empty() {
             return;
         }
@@ -1055,12 +1192,17 @@ impl SearchView {
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, _: &input::Submit, _, cx| {
-                this.pick(this.active, cx);
+                this.submit_selection(cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
                 if !this.input.read(cx).is_composing() {
-                    cx.emit(Event::Close);
+                    if this.folder_picker_open {
+                        this.folder_picker_open = false;
+                        cx.notify();
+                    } else {
+                        cx.emit(Event::Close);
+                    }
                 }
                 cx.stop_propagation();
             }))
@@ -1139,6 +1281,7 @@ impl SearchView {
                             }),
                     ),
             )
+            .child(self.render_history_filters(cx))
             .when(loading, |d| {
                 d.child(
                     div()
@@ -1264,7 +1407,7 @@ impl SearchView {
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, _: &input::Submit, _, cx| {
-                this.pick(this.active, cx);
+                this.submit_selection(cx);
                 cx.stop_propagation();
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
@@ -1276,7 +1419,12 @@ impl SearchView {
             }))
             .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
                 if !this.input.read(cx).is_composing() {
-                    cx.emit(Event::Close);
+                    if this.folder_picker_open {
+                        this.folder_picker_open = false;
+                        cx.notify();
+                    } else {
+                        cx.emit(Event::Close);
+                    }
                 }
                 cx.stop_propagation();
             }))
@@ -1371,6 +1519,7 @@ impl SearchView {
                             }),
                     ),
             )
+            .child(self.render_history_filters(cx))
             .child(
                 div()
                     .id("app-search-results")
@@ -1421,6 +1570,288 @@ impl SearchView {
                     }),
             )
     }
+    fn render_history_filters(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.scope != Scope::External {
+            return div().into_any_element();
+        }
+        let is_all = self.history_filter.is_all();
+        let is_current = self.history_filter.is_current();
+        let selected_count = match &self.history_filter {
+            AgentHistoryFilter::Selected(folders) => folders.len(),
+            _ => 0,
+        };
+        let can_reset = !is_all;
+
+        let stroke = content(if self.classic { 0.07 } else { 0.04 });
+        let selection = if is_light() { 0.08 } else { 0.12 };
+
+        let current_proj = search::project_name(&self.cwd);
+        let current_label = if current_proj.is_empty() {
+            "Current project".to_string()
+        } else {
+            format!("Current ({current_proj})")
+        };
+
+        let folders_label = match &self.history_filter {
+            AgentHistoryFilter::Selected(folders) if folders.len() == 1 => {
+                format!("Folder: {}", search::project_name(&folders[0]))
+            }
+            AgentHistoryFilter::Selected(folders) if folders.len() > 1 => {
+                format!("Folders ({})", folders.len())
+            }
+            _ => {
+                if self.discovered_folders.is_empty() {
+                    "Folders".to_string()
+                } else {
+                    format!("Folders ({})", self.discovered_folders.len())
+                }
+            }
+        };
+
+        let picker_open = self.folder_picker_open;
+
+        div()
+            .id("app-search-history-filters")
+            .debug_selector(|| "app-search-history-filters".into())
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(stroke)
+            .child(
+                div()
+                    .min_h(px(32.))
+                    .flex_wrap()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .text_color(content(0.45))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(icon("filter", 11.))
+                            .child("Filter:"),
+                    )
+                    .child(
+                        div()
+                            .id("app-search-filter-all")
+                            .debug_selector(|| "app-search-filter-all".into())
+                            .role(Role::Button)
+                            .aria_label("All folders")
+                            .aria_selected(is_all)
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(content(if is_all { selection } else { 0. }))
+                            .text_color(content(if is_all { 1. } else { 0.55 }))
+                            .border_1()
+                            .border_color(if is_all {
+                                accent_color().opacity(0.35)
+                            } else {
+                                content(0.06)
+                            })
+                            .hover(|s| s.bg(content(0.06)).text_color(content(0.95)))
+                            .child("All folders")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.folder_picker_open = false;
+                                this.set_history_filter(AgentHistoryFilter::All, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("app-search-filter-current")
+                            .debug_selector(|| "app-search-filter-current".into())
+                            .role(Role::Button)
+                            .aria_label(current_label.clone())
+                            .aria_selected(is_current)
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(content(if is_current { selection } else { 0. }))
+                            .text_color(content(if is_current { 1. } else { 0.55 }))
+                            .border_1()
+                            .border_color(if is_current {
+                                accent_color().opacity(0.35)
+                            } else {
+                                content(0.06)
+                            })
+                            .hover(|s| s.bg(content(0.06)).text_color(content(0.95)))
+                            .max_w(px(180.))
+                            .truncate()
+                            .child(current_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.folder_picker_open = false;
+                                this.set_history_filter(AgentHistoryFilter::CurrentProject, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("app-search-filter-folders")
+                            .debug_selector(|| "app-search-filter-folders".into())
+                            .role(Role::Button)
+                            .aria_label("Select specific folder")
+                            .aria_selected(selected_count > 0)
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .bg(content(if selected_count > 0 { selection } else { 0. }))
+                            .text_color(content(if selected_count > 0 { 1. } else { 0.55 }))
+                            .border_1()
+                            .border_color(if selected_count > 0 {
+                                accent_color().opacity(0.35)
+                            } else {
+                                content(0.06)
+                            })
+                            .hover(|s| s.bg(content(0.06)).text_color(content(0.95)))
+                            .child(icon("folder", 11.))
+                            .max_w(px(180.))
+                            .truncate()
+                            .child(folders_label)
+                            .child(icon(
+                                if picker_open {
+                                    "chevron-up"
+                                } else {
+                                    "chevron-down"
+                                },
+                                10.,
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.folder_picker_open = !this.folder_picker_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(can_reset, |d| {
+                        d.child(
+                            div()
+                                .id("app-search-filter-reset")
+                                .debug_selector(|| "app-search-filter-reset".into())
+                                .role(Role::Button)
+                                .aria_label("Reset folder filter")
+                                .cursor_pointer()
+                                .rounded_md()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .text_color(content(0.5))
+                                .hover(|s| s.bg(content(0.06)).text_color(content(0.9)))
+                                .child(icon("x", 11.))
+                                .child("Reset")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.folder_picker_open = false;
+                                    this.set_history_filter(AgentHistoryFilter::All, cx);
+                                })),
+                        )
+                    }),
+            )
+            .when(picker_open, |d| {
+                d.child(
+                    div()
+                        .id("app-search-folder-picker")
+                        .debug_selector(|| "app-search-folder-picker".into())
+                        .role(Role::ListBox)
+                        .aria_label("Discovered folders list")
+                        .max_h(px(140.))
+                        .track_scroll(&self.folder_scroll)
+                        .overflow_y_scroll()
+                        .py(px(4.))
+                        .px_2()
+                        .bg(content(0.03))
+                        .border_t_1()
+                        .border_color(stroke)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .when(self.discovered_folders.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(11.5))
+                                    .text_color(content(0.45))
+                                    .child("No indexed folders found yet"),
+                            )
+                        })
+                        .children(self.discovered_folders.iter().enumerate().map(
+                            |(ix, (path, count))| {
+                                let is_sel = self.history_filter.is_selected(path);
+                                let highlighted = self.folder_active == ix;
+                                let p = path.clone();
+                                let name = search::project_name(path);
+                                div()
+                                    .id(("app-search-folder-option", ix))
+                                    .debug_selector(move || {
+                                        format!("app-search-folder-option-{ix}")
+                                    })
+                                    .role(Role::ListBoxOption)
+                                    .aria_selected(is_sel)
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_2()
+                                    .py(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(11.5))
+                                    .bg(content(if highlighted || is_sel { selection } else { 0. }))
+                                    .hover(|s| s.bg(content(0.06)))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(if is_sel {
+                                                accent_color()
+                                            } else {
+                                                content(0.4)
+                                            })
+                                            .child(icon(
+                                                if is_sel { "check" } else { "folder" },
+                                                12.,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(content(if is_sel { 1. } else { 0.8 }))
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(relative(0.5))
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(content(0.4))
+                                            .child(path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .text_color(content(0.45))
+                                            .child(format!("({count})")),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_folder_filter(p.clone(), cx);
+                                    }))
+                            },
+                        )),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -1453,6 +1884,79 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[gpui::test]
+    fn folder_filters_are_visible_resettable_and_keyboard_selectable(cx: &mut TestAppContext) {
+        for panel in [false, true] {
+            let directory = TempDir::new();
+            let store = Store::open_monocode(&directory.path().join("app.db")).unwrap();
+            let window = cx.update(|cx| {
+                input::bind(cx);
+                crate::shell::bind_keys(cx);
+                cx.open_window(Default::default(), |window, cx| {
+                    let view = cx.new(|cx| {
+                        SearchView::new(
+                            "/work/current".into(),
+                            Arc::new(Mutex::new(store)),
+                            Sources {
+                                panel,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    });
+                    window.focus(&view.focus_handle(cx), cx);
+                    view
+                })
+                .unwrap()
+            });
+            cx.run_until_parked();
+            window
+                .update(cx, |view, _, cx| {
+                    view.discover_external = true;
+                    view.scope = Scope::External;
+                    view.query = "needle".into();
+                    view.discovered_folders =
+                        vec![("/work/first".into(), 150), ("/work/second".into(), 4)];
+                    cx.notify();
+                })
+                .unwrap();
+            let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.refresh().unwrap();
+            assert!(visual.debug_bounds("app-search-filter-all").is_some());
+            assert!(visual.debug_bounds("app-search-filter-current").is_some());
+            window
+                .update(visual, |view, _, cx| {
+                    let stale = view.cancel.clone();
+                    view.set_history_filter(AgentHistoryFilter::CurrentProject, cx);
+                    assert!(stale.load(Ordering::Acquire));
+                    assert_eq!(view.query, "needle");
+                    view.folder_picker_open = true;
+                    view.step(1, cx);
+                    assert_eq!(view.folder_active, 1);
+                    view.submit_selection(cx);
+                    assert_eq!(
+                        view.history_filter,
+                        AgentHistoryFilter::Selected(vec!["/work/second".into()])
+                    );
+                    view.submit_selection(cx);
+                    assert_eq!(view.history_filter, AgentHistoryFilter::All);
+                    view.set_history_filter(AgentHistoryFilter::CurrentProject, cx);
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            assert!(visual.debug_bounds("app-search-filter-reset").is_some());
+            window
+                .update(visual, |view, _, cx| {
+                    view.set_history_filter(AgentHistoryFilter::All, cx);
+                    assert!(view.history_filter.is_all());
+                    view.select_scope(Scope::All, cx);
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            assert!(visual.debug_bounds("app-search-history-filters").is_none());
+        }
+    }
+
     #[gpui::test]
     fn app_search_debounce_scope_keyboard_and_stale_results(cx: &mut TestAppContext) {
         let dir = TempDir::new();

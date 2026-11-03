@@ -11,7 +11,7 @@ provider/account/history bindings.
 | Fork an earlier prompt | Enter browsing with Option+Up/Down, select a user prompt, press **F** | Copies prior history and restores that prompt as an unsent draft; load older pages first |
 | Keyboard browsing | Up/Down or J/K; C copies; Enter recalls; E rewinds; Escape returns to draft | Existing drafts are preserved; provider rewind requires support and an idle session |
 | Goal mode | `/goal objective`, `/goal status`, `/goal pause`, `/goal resume`, `/goal complete` | Explicit resume after restart; bounded to 32 turns per run; no simultaneous native OMP goal driver; missing or changed provider sessions stop continuation |
-| Model details | Expand a model in the picker | Prices, limits, capabilities and sourced scores only when reported; local output rate and first-token latency are separate observations |
+| Model picker | Context, vision support and input/output prices appear directly on every model row | Prices are USD per million tokens; unknown values stay unknown; further provenance, scores and checks remain available in details |
 | Model check | **Check model** in local OMP model details; cancel or retry there | Sends a small real request only on click; exact selector checked first; no configuration rewrite |
 | Agent monitor | Composer **Agents** button | Main/child state, reported activity/model/thinking and readable child transcripts; unsupported stop/steer controls are absent |
 | OMP tasks | Composer **Tasks** button | Read/edit real phases, tasks, statuses and blockers while settled; Save checks the original provider state before writing |
@@ -23,6 +23,21 @@ Usage scans configured OMP, Pi, Claude, Codex and OpenCode histories on a worker
 Per-source coverage and scan time disclose incomplete, ambiguous or unreadable
 records. Copies and overlapping live/history receipts are reconciled by native
 identity or conservatively excluded with a coverage warning.
+
+In **Agent history**, use **All folders**, **Current project**, or **Folders** to
+select one or more indexed folders, including their subfolders. **Reset** clears
+the selection. Folder choices are independent of the current text query, and
+filtering happens before the result limit. With the folder list open, arrows
+move through folders, Enter toggles selection and Escape closes the list.
+The search cache rebuilds once for folder metadata and cleaned-up fallback
+titles; original provider histories are preserved.
+
+Completed chat turns release the composer before waiting for usage imports.
+Turn metadata is saved first; ledger reconciliation finishes on the worker.
+If a follow-up never reaches a closing provider's control channel, it remains
+queued for the next turn. Actual provider errors and ambiguous acknowledgements
+still pause for explicit retry. Previously paused messages remain available
+after restarting the updated Preview build; use **Retry** to send them.
 
 Token categories are disjoint: uncached input, output, cache reads and cache
 writes. Missing prices remain unknown. Rates are USD per million tokens and

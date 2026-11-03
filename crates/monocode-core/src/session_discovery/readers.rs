@@ -203,6 +203,52 @@ fn add(entries: &mut Vec<Entry>, v: &Value, id: Option<String>) {
         }
     }
 }
+pub(crate) fn clean_fallback_prompt(raw: &str) -> String {
+    let mut text = raw.trim();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("<environment_context>") {
+            if let Some(end) = trimmed.find("</environment_context>") {
+                text = trimmed[end + "</environment_context>".len()..].trim();
+                changed = true;
+                continue;
+            }
+        }
+        if trimmed.starts_with("Optional native visuals are available; API reference:") {
+            if let Some(end) = trimmed.find("visual docs.") {
+                text = trimmed[end + "visual docs.".len()..].trim();
+                changed = true;
+                continue;
+            }
+        }
+    }
+    text.to_string()
+}
+
+fn fallback_title(entries: &[Entry]) -> String {
+    entries
+        .iter()
+        .filter(|e| e.role == "user")
+        .find_map(|e| {
+            let cleaned = clean_fallback_prompt(&e.text);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(
+                    cleaned
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(100)
+                        .collect::<String>(),
+                )
+            }
+        })
+        .unwrap_or_default()
+}
 struct Metadata {
     title: String,
     cwd: String,
@@ -227,21 +273,31 @@ fn make(
         return None;
     }
     let title = if title.trim().is_empty() {
-        entries
-            .iter()
-            .find(|e| e.role == "user")
-            .map(|e| {
-                e.text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(100)
-                    .collect()
-            })
-            .unwrap_or_default()
+        fallback_title(&entries)
     } else {
-        title
+        let cleaned = clean_fallback_prompt(&title);
+        if cleaned.is_empty() {
+            fallback_title(&entries)
+        } else if cleaned != title
+            && (title.starts_with("<environment_context>")
+                || title.starts_with("Optional native visuals are available;"))
+        {
+            cleaned
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(100)
+                .collect::<String>()
+        } else if title.starts_with("<environment_context>")
+            || title.starts_with("Optional native visuals are available;")
+        {
+            // Auto-generated names can truncate the preamble before its end
+            // marker. Prefer the actual prompt from the complete transcript.
+            fallback_title(&entries)
+        } else {
+            title
+        }
     };
     Some(Chat {
         key: serde_json::to_string(&(source.key(), &id)).unwrap(),

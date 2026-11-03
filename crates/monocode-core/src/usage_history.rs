@@ -13,6 +13,13 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+// Start with the selective request-id index. Joining provider/account first
+// scans every receipt on that account once for every imported item (quadratic).
+const CLIENT_REQUEST_EXISTS: &str = "SELECT EXISTS(
+    SELECT 1 FROM receipt_provenance p WHERE p.client_request_id = ?1
+    AND EXISTS(SELECT 1 FROM usage_receipts r WHERE r.id = p.receipt_id
+        AND r.provider = ?2 AND r.account_id IS ?3))";
+
 mod analytics;
 pub use analytics::{DailyUsage, UsageDashboard, MAX_TREND_DAYS};
 
@@ -1171,8 +1178,8 @@ impl Ledger {
         if let Some(prov) = provenance {
             if let Some(ref req_id) = prov.client_request_id {
                 let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM receipt_provenance p JOIN usage_receipts r ON p.receipt_id=r.id WHERE p.client_request_id = ?1 AND r.provider=?2 AND r.account_id IS ?3)",
-                    params![req_id,receipt.provider,receipt.account_id],
+                    CLIENT_REQUEST_EXISTS,
+                    params![req_id, receipt.provider, receipt.account_id],
                     |row| row.get(0),
                 )?;
                 if exists {
@@ -1337,8 +1344,8 @@ impl Ledger {
                     }
                     if let Some(ref req_id) = prov.client_request_id {
                         let exists: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM receipt_provenance p JOIN usage_receipts r ON p.receipt_id=r.id WHERE p.client_request_id = ?1 AND r.provider=?2 AND r.account_id IS ?3)",
-                            params![req_id,receipt.provider,receipt.account_id],
+                            CLIENT_REQUEST_EXISTS,
+                            params![req_id, receipt.provider, receipt.account_id],
                             |row| row.get(0),
                         )?;
                         if exists {
@@ -2096,6 +2103,33 @@ mod tests {
             cache_write_tokens: 100,
             cost_usd: None,
         }
+    }
+
+    #[test]
+    fn import_request_deduplication_uses_selective_index_before_account_lookup() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(directory.path().join("usage.db")).unwrap();
+        let connection = ledger.open_conn().unwrap();
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {CLIENT_REQUEST_EXISTS}"))
+            .unwrap();
+        let steps: Vec<String> = statement
+            .query_map(params!["request", "omp", "default"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains("idx_provenance_client_req")),
+            "{steps:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.contains("idx_usage_receipts_provider_account")),
+            "must not fan out over the whole account: {steps:?}"
+        );
     }
 
     #[test]

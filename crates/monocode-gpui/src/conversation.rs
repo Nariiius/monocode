@@ -2653,7 +2653,7 @@ impl Conversation {
                         ))
                         .flyout(Flyout {
                             view: list.into(),
-                            width: 310.,
+                            width: 640.,
                             padding: 0.,
                             height: Some(442.),
                             max_height: None,

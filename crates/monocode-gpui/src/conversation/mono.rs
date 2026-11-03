@@ -750,7 +750,7 @@ impl Conversation {
             popover("composer-models", Anchor::Slot(self.model_anchor.clone()))
                 .side(Side::Top)
                 .align(Align::End)
-                .width(310.)
+                .width(640.)
                 .height(442.)
                 .on_dismiss(move |window, cx| {
                     let _ = this.update(cx, |this, cx| this.close_mono_models(window, cx));

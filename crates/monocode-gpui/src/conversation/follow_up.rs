@@ -386,11 +386,23 @@ impl Conversation {
                 {
                     self.follow_ups.sending = Some(message.id);
                 } else {
-                    self.fail_follow_up(
-                        &message.id,
-                        "The provider disconnected before accepting this message".into(),
-                        cx,
-                    );
+                    // Sending failed before reaching the worker. Retain this
+                    // exact message for the next turn; the final worker receipt
+                    // decides whether to continue or pause on a real error.
+                    self.follow_ups.ready = false;
+                    if let Some(queued) = self
+                        .follow_ups
+                        .state
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.id == message.id)
+                    {
+                        queued.steer = false;
+                        queued.error = None;
+                        queued.sent_at = None;
+                    }
+                    self.follow_ups.requested = None;
+                    self.save_follow_ups(cx);
                 }
             }
         } else {
@@ -857,6 +869,57 @@ mod tests {
                 view.follow_up_delivered(&message.id, cx);
                 assert_eq!(view.follow_ups.state.messages[0].text, "second");
                 assert!(view.follow_ups.sending.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn closed_control_channel_keeps_unsent_message_for_next_turn(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let (controls, received) = std::sync::mpsc::channel();
+        drop(received);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "omp".into();
+                view.busy = true;
+                view.controls = Some(controls);
+                view.follow_ups.ready = true;
+                view.follow_ups.state.messages.push(Message {
+                    id: "not-accepted".into(),
+                    text: "next message".into(),
+                    attachments: vec!["/tmp/image.png".into()],
+                    steer: true,
+                    ..Default::default()
+                });
+                view.pump_follow_ups(cx);
+                assert!(!view.follow_ups.ready);
+                assert!(!view.follow_ups.state.paused);
+                assert!(view.follow_ups.sending.is_none());
+                let message = &view.follow_ups.state.messages[0];
+                assert_eq!(message.id, "not-accepted");
+                assert_eq!(message.text, "next message");
+                assert_eq!(
+                    message.attachments,
+                    vec![std::path::PathBuf::from("/tmp/image.png")]
+                );
+                assert!(!message.steer);
+                assert!(message.error.is_none());
+                // The final receipt has not arrived: do not start a duplicate run.
+                assert!(view.busy);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                let saved = locked(&view.store)
+                    .unwrap()
+                    .follow_ups(view.summary.id)
+                    .unwrap();
+                assert_eq!(saved.messages.len(), 1);
+                // Reloading a queue deliberately pauses recovery. The current
+                // conversation continues after the final receipt arrives.
+                assert!(!view.follow_ups.state.paused);
+                assert!(saved.messages[0].error.is_none());
             })
             .unwrap();
     }

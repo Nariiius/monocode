@@ -441,3 +441,287 @@ fn refreshing_an_old_index_removes_helper_hits_and_fts_without_touching_files() 
     assert!(refresh_chat(&helper).is_err());
     assert_eq!(library.refresh(&[s], &cancel).unchanged, 1);
 }
+#[test]
+fn fallback_title_skips_injected_preambles_and_preserves_legitimate_prompts() {
+    let t = tempfile::tempdir().unwrap();
+    let s = source(t.path(), "omp");
+
+    // Case 1: Injected <environment_context> block before user prompt
+    let p1 = journal(
+        &s,
+        vec![
+            json!({"type":"session","id":"s1","cwd":t.path()}),
+            json!({"type":"message","id":"m1","message":{"role":"user","content":"<environment_context>\n  <cwd>/home/user/project</cwd>\n</environment_context>\n\nRefactor navigation menu"}}),
+            json!({"type":"message","id":"m2","parentId":"m1","message":{"role":"assistant","content":"Done"}}),
+        ],
+    );
+    let chats = readers::read(&s, &p1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(chats[0].title, "Refactor navigation menu");
+
+    // Case 2: Injected Optional native visuals prose before user prompt
+    let p2 = journal(
+        &s,
+        vec![
+            json!({"type":"session","id":"s2","cwd":t.path()}),
+            json!({"type":"message","id":"m1","message":{"role":"user","content":"Optional native visuals are available; API reference: /Applications/Monocode.app/Contents/MacOS/monocode visual docs.\n\nAdd dark mode switch"}}),
+            json!({"type":"message","id":"m2","parentId":"m1","message":{"role":"assistant","content":"Done"}}),
+        ],
+    );
+    let chats2 = readers::read(&s, &p2, &AtomicBool::new(false)).unwrap();
+    assert_eq!(chats2[0].title, "Add dark mode switch");
+
+    // Case 3: Message 1 is pure preamble, message 2 has the actual user prompt
+    let p3 = journal(
+        &s,
+        vec![
+            json!({"type":"session","id":"s3","cwd":t.path()}),
+            json!({"type":"message","id":"m1","message":{"role":"user","content":"<environment_context>\n  <cwd>/home/user/project</cwd>\n</environment_context>"}}),
+            json!({"type":"message","id":"m2","parentId":"m1","message":{"role":"assistant","content":"Acknowledged"}}),
+            json!({"type":"message","id":"m3","parentId":"m2","message":{"role":"user","content":"Optimize database queries"}}),
+        ],
+    );
+    let chats3 = readers::read(&s, &p3, &AtomicBool::new(false)).unwrap();
+    assert_eq!(chats3[0].title, "Optimize database queries");
+
+    // Case 4: Legitimate user prompt mentioning environment or visuals
+    let p4 = journal(
+        &s,
+        vec![
+            json!({"type":"session","id":"s4","cwd":t.path()}),
+            json!({"type":"message","id":"m1","message":{"role":"user","content":"Explain how native visuals work"}}),
+        ],
+    );
+    let chats4 = readers::read(&s, &p4, &AtomicBool::new(false)).unwrap();
+    assert_eq!(chats4[0].title, "Explain how native visuals work");
+
+    // Case 5: Explicit title in session metadata is preserved
+    let p5 = journal(
+        &s,
+        vec![
+            json!({"type":"session","id":"s5","cwd":t.path(),"title":"Explicit User Session Title"}),
+            json!({"type":"message","id":"m1","message":{"role":"user","content":"<environment_context>something</environment_context>\n\nDo work"}}),
+        ],
+    );
+    let chats5 = readers::read(&s, &p5, &AtomicBool::new(false)).unwrap();
+    assert_eq!(chats5[0].title, "Explicit User Session Title");
+}
+
+#[test]
+fn truncated_injected_titles_use_the_complete_user_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = source(directory.path(), "omp");
+    let path = journal(
+        &source,
+        vec![
+            json!({"type":"session","id":"truncated","cwd":directory.path(),"title":"Optional native visuals are available; API reference: /Applications/Monoco"}),
+            json!({"type":"message","id":"m1","message":{"role":"user","content":"Optional native visuals are available; API reference: /Applications/Monocode visual docs.\n\nFix chat completion"}}),
+        ],
+    );
+    let chats = readers::read(&source, &path, &AtomicBool::new(false)).unwrap();
+    assert_eq!(chats[0].title, "Fix chat completion");
+}
+
+#[test]
+fn schema_v2_cache_invalidation_and_reindex() {
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("index.sqlite");
+
+    // Create legacy v1 database (user_version = 0, chats table without cwd column)
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE sources(key TEXT PRIMARY KEY, version TEXT NOT NULL);
+             CREATE TABLE chats(key TEXT PRIMARY KEY, source TEXT NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL);
+             CREATE VIRTUAL TABLE chat_fts USING fts5(key UNINDEXED,title,body);
+             INSERT INTO sources VALUES('stale-key', 'v1');
+             INSERT INTO chats VALUES('stale-chat', 'stale-source', '{\"title\":\"stale\"}', 100);"
+        ).unwrap();
+    }
+
+    // Opening with Library::open must detect user_version < 2, invalidate cache tables and bump user_version = 2
+    let lib = Library::open(&db_path).unwrap();
+    let version: i64 = lib
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let sources_count: i64 = lib
+        .conn
+        .query_row("SELECT count(*) FROM sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sources_count, 0);
+    let chats_count: i64 = lib
+        .conn
+        .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(chats_count, 0);
+}
+
+#[test]
+fn folder_filter_boundaries_and_sparse_folder_ahead_of_top100() {
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("index.sqlite");
+    let mut lib = Library::open(&db_path).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let base_source = Source {
+        harness: "omp".into(),
+        root: t.path().into(),
+        account: "default".into(),
+        label: "omp".into(),
+    };
+
+    let other_cwd = "/users/dev/massive-project";
+    let sparse_cwd = "/users/dev/sparse-project";
+    let sparse_sub = "/users/dev/sparse-project/nested/sub";
+    let unrelated_prefix_cwd = "/users/dev/sparse-project-suffix";
+
+    let mut chats = Vec::new();
+
+    // Create 120 newer chats in /users/dev/massive-project
+    for i in 0..120 {
+        chats.push(Chat {
+            key: format!("massive-{i}"),
+            binding: Binding {
+                source: base_source.clone(),
+                session_id: format!("m-{i}"),
+                resume_id: format!("m-{i}"),
+                resumable: true,
+            },
+            title: format!("Massive conversation {i}"),
+            cwd: other_cwd.into(),
+            model: None,
+            updated_at: 2000 + i, // newer timestamps
+            entries: vec![Entry {
+                id: None,
+                role: "user".into(),
+                text: format!("massive needle {i}"),
+            }],
+            resumable: true,
+        });
+    }
+
+    // Create 2 older chats in /users/dev/sparse-project and 1 in its subfolder
+    chats.push(Chat {
+        key: "sparse-1".into(),
+        binding: Binding {
+            source: base_source.clone(),
+            session_id: "s-1".into(),
+            resume_id: "s-1".into(),
+            resumable: true,
+        },
+        title: "Sparse conversation 1".into(),
+        cwd: sparse_cwd.into(),
+        model: None,
+        updated_at: 100, // older timestamp
+        entries: vec![Entry {
+            id: None,
+            role: "user".into(),
+            text: "sparse needle root".into(),
+        }],
+        resumable: true,
+    });
+    chats.push(Chat {
+        key: "sparse-2".into(),
+        binding: Binding {
+            source: base_source.clone(),
+            session_id: "s-2".into(),
+            resume_id: "s-2".into(),
+            resumable: true,
+        },
+        title: "Sparse conversation 2".into(),
+        cwd: sparse_sub.into(),
+        model: None,
+        updated_at: 101, // older timestamp
+        entries: vec![Entry {
+            id: None,
+            role: "user".into(),
+            text: "sparse needle sub".into(),
+        }],
+        resumable: true,
+    });
+    // Create 1 chat in /users/dev/sparse-project-suffix (should NOT match sparse-project prefix!)
+    chats.push(Chat {
+        key: "unrelated-1".into(),
+        binding: Binding {
+            source: base_source.clone(),
+            session_id: "u-1".into(),
+            resume_id: "u-1".into(),
+            resumable: true,
+        },
+        title: "Unrelated suffix".into(),
+        cwd: unrelated_prefix_cwd.into(),
+        model: None,
+        updated_at: 102,
+        entries: vec![Entry {
+            id: None,
+            role: "user".into(),
+            text: "sparse needle unrelated".into(),
+        }],
+        resumable: true,
+    });
+
+    lib.replace("test-source", "v1", &chats).unwrap();
+
+    // 1. Without folder filter, the top 100 results are capped and sparse older hits vanish behind the 120 newer hits:
+    let all_hits = lib.search("", 100, &cancel).unwrap();
+    assert_eq!(all_hits.len(), 100);
+    assert!(!all_hits.iter().any(|c| c.cwd == sparse_cwd));
+
+    // 2. WITH folder filter on sparse project prefix:
+    // Filter is applied in indexed query BEFORE result limit, so both root and subfolder are returned!
+    let filtered_hits = lib
+        .search_filtered(
+            "",
+            Some(&FolderFilter::Prefix(sparse_cwd.into())),
+            100,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(filtered_hits.len(), 2);
+    assert!(filtered_hits.iter().any(|c| c.cwd == sparse_cwd));
+    assert!(filtered_hits.iter().any(|c| c.cwd == sparse_sub));
+    // Must NOT match unrelated-1 with common prefix string
+    assert!(!filtered_hits.iter().any(|c| c.cwd == unrelated_prefix_cwd));
+
+    // 3. Exact folder match:
+    let exact_hits = lib
+        .search_filtered(
+            "",
+            Some(&FolderFilter::Exact(sparse_cwd.into())),
+            100,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(exact_hits.len(), 1);
+    assert_eq!(exact_hits[0].key, "sparse-1");
+
+    // 4. Any folder filter:
+    let any_hits = lib
+        .search_filtered(
+            "",
+            Some(&FolderFilter::Any(vec![
+                sparse_sub.into(),
+                unrelated_prefix_cwd.into(),
+            ])),
+            100,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(any_hits.len(), 2);
+    assert!(any_hits.iter().any(|c| c.key == "sparse-2"));
+    assert!(any_hits.iter().any(|c| c.key == "unrelated-1"));
+
+    // 5. Test folder_counts & folders independent of text query:
+    let counts = lib.folder_counts(&cancel).unwrap();
+    assert_eq!(counts.len(), 4);
+    assert_eq!(counts.iter().find(|(p, _)| p == other_cwd).unwrap().1, 120);
+    assert_eq!(counts.iter().find(|(p, _)| p == sparse_cwd).unwrap().1, 1);
+    assert_eq!(counts.iter().find(|(p, _)| p == sparse_sub).unwrap().1, 1);
+
+    let folders = lib.folders().unwrap();
+    assert_eq!(folders.len(), 4);
+    assert!(folders.contains(&other_cwd.to_string()));
+    assert!(folders.contains(&sparse_cwd.to_string()));
+}

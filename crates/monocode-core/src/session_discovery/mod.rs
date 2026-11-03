@@ -162,6 +162,41 @@ impl Chat {
             .ok_or_else(|| "Unsupported history provider".into())
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FolderFilter {
+    #[default]
+    All,
+    Exact(String),
+    Prefix(String),
+    Any(Vec<String>),
+}
+impl FolderFilter {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+    pub fn matches(&self, cwd: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Exact(path) => cwd == path,
+            Self::Prefix(prefix) => Self::matches_prefix(prefix, cwd),
+            Self::Any(prefixes) => prefixes.iter().any(|p| Self::matches_prefix(p, cwd)),
+        }
+    }
+    fn matches_prefix(prefix: &str, cwd: &str) -> bool {
+        let p = prefix.trim_end_matches(['/', '\\']);
+        let c = cwd.trim_end_matches(['/', '\\']);
+        if p.is_empty() {
+            return true;
+        }
+        if c == p {
+            return true;
+        }
+        if let Some(rest) = c.strip_prefix(p) {
+            return rest.starts_with('/') || rest.starts_with('\\');
+        }
+        false
+    }
+}
 #[derive(Default)]
 pub struct Report {
     pub indexed: usize,
@@ -193,10 +228,49 @@ impl Library {
                 Err(e) => return Err(err(e)),
             }
         }
-        let conn = Connection::open(path).map_err(err)?;
+        let mut conn = Connection::open(path).map_err(err)?;
         conn.busy_timeout(std::time::Duration::from_secs(3))
             .map_err(err)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS sources(key TEXT PRIMARY KEY, version TEXT NOT NULL); CREATE TABLE IF NOT EXISTS chats(key TEXT PRIMARY KEY, source TEXT NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(key UNINDEXED,title,body);").map_err(err)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(err)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if version < 2 {
+            // Indexing, searching and folder listing start concurrently. Hold
+            // one transaction and recheck after taking the lock so a second
+            // opener cannot drop an index another worker has just populated.
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let version: i64 = tx
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(err)?;
+            if version < 2 {
+                tx.execute_batch(
+                "DROP TABLE IF EXISTS chat_fts;
+                 DROP TABLE IF EXISTS chats;
+                 DROP TABLE IF EXISTS sources;
+                 CREATE TABLE sources(key TEXT PRIMARY KEY, version TEXT NOT NULL);
+                 CREATE TABLE chats(key TEXT PRIMARY KEY, source TEXT NOT NULL, cwd TEXT NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL);
+                 CREATE INDEX idx_chats_cwd ON chats(cwd);
+                 CREATE INDEX idx_chats_updated ON chats(updated);
+                 CREATE VIRTUAL TABLE chat_fts USING fts5(key UNINDEXED,title,body);
+                 PRAGMA user_version = 2;",
+            )
+            .map_err(err)?;
+            }
+            tx.commit().map_err(err)?;
+        }
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS sources(key TEXT PRIMARY KEY, version TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS chats(key TEXT PRIMARY KEY, source TEXT NOT NULL, cwd TEXT NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_chats_cwd ON chats(cwd);
+             CREATE INDEX IF NOT EXISTS idx_chats_updated ON chats(updated);
+             CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts USING fts5(key UNINDEXED,title,body);",
+        )
+        .map_err(err)?;
         Ok(Self { conn })
     }
     /// File fingerprints avoid re-reading unchanged transcripts. A failed or
@@ -315,10 +389,11 @@ impl Library {
             tx.execute("DELETE FROM chat_fts WHERE key=?1", [&chat.key])
                 .map_err(err)?;
             tx.execute(
-                "INSERT OR REPLACE INTO chats VALUES(?1,?2,?3,?4)",
+                "INSERT OR REPLACE INTO chats VALUES(?1,?2,?3,?4,?5)",
                 params![
                     chat.key,
                     source,
+                    chat.cwd,
                     serde_json::to_string(chat).map_err(err)?,
                     chat.updated_at.min(i64::MAX as u64) as i64
                 ],
@@ -340,9 +415,54 @@ impl Library {
     }
     /// Terms are quoted, so ordinary punctuation cannot become an FTS operator.
     /// Filters: harness:omp account:default project:api after:2026-01-01.
+    pub fn folder_counts(&self, cancel: &AtomicBool) -> Result<Vec<(String, usize)>, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT cwd, count(*) FROM chats WHERE cwd != '' GROUP BY cwd ORDER BY count(*) DESC, cwd ASC")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+    pub fn folders(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT cwd FROM chats WHERE cwd != '' ORDER BY cwd")
+            .map_err(err)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+    /// Terms are quoted, so ordinary punctuation cannot become an FTS operator.
+    /// Filters: harness:omp account:default project:api after:2026-01-01.
     pub fn search(
         &self,
         query: &str,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Chat>, String> {
+        self.search_filtered(query, None, limit, cancel)
+    }
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        folder: Option<&FolderFilter>,
         limit: usize,
         cancel: &AtomicBool,
     ) -> Result<Vec<Chat>, String> {
@@ -358,18 +478,71 @@ impl Library {
             }
         }
         let fts = terms.join(" AND ");
-        let sql = if fts.is_empty() {
-            "SELECT payload FROM chats ORDER BY updated DESC,key"
-        } else {
-            "SELECT c.payload FROM chats c JOIN chat_fts f ON c.key=f.key WHERE chat_fts MATCH ?1 ORDER BY bm25(chat_fts),c.updated DESC,c.key"
-        };
-        let mut stmt = self.conn.prepare(sql).map_err(err)?;
-        let mut rows = if fts.is_empty() {
-            stmt.query([])
-        } else {
-            stmt.query([fts])
+        let mut where_clauses = Vec::new();
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+        if !fts.is_empty() {
+            where_clauses.push("chat_fts MATCH ?".to_string());
+            sql_params.push(rusqlite::types::Value::Text(fts.clone()));
         }
-        .map_err(err)?;
+
+        if let Some(folder_filter) = folder {
+            match folder_filter {
+                FolderFilter::All => {}
+                FolderFilter::Exact(path) => {
+                    where_clauses.push("c.cwd = ?".to_string());
+                    sql_params.push(rusqlite::types::Value::Text(path.clone()));
+                }
+                FolderFilter::Prefix(prefix) => {
+                    let clean = prefix.trim_end_matches(['/', '\\']).to_string();
+                    if !clean.is_empty() {
+                        where_clauses.push(
+                            "(c.cwd = ? OR c.cwd LIKE ? || '/%' OR c.cwd LIKE ? || '\\%')"
+                                .to_string(),
+                        );
+                        sql_params.push(rusqlite::types::Value::Text(clean.clone()));
+                        sql_params.push(rusqlite::types::Value::Text(clean.clone()));
+                        sql_params.push(rusqlite::types::Value::Text(clean));
+                    }
+                }
+                FolderFilter::Any(prefixes) => {
+                    let mut sub_clauses = Vec::new();
+                    for prefix in prefixes {
+                        let clean = prefix.trim_end_matches(['/', '\\']).to_string();
+                        if !clean.is_empty() {
+                            sub_clauses.push(
+                                "(c.cwd = ? OR c.cwd LIKE ? || '/%' OR c.cwd LIKE ? || '\\%')",
+                            );
+                            sql_params.push(rusqlite::types::Value::Text(clean.clone()));
+                            sql_params.push(rusqlite::types::Value::Text(clean.clone()));
+                            sql_params.push(rusqlite::types::Value::Text(clean));
+                        }
+                    }
+                    if !sub_clauses.is_empty() {
+                        where_clauses.push(format!("({})", sub_clauses.join(" OR ")));
+                    }
+                }
+            }
+        }
+
+        let where_part = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_clauses.join(" AND "))
+        };
+
+        let sql = if fts.is_empty() {
+            format!("SELECT c.payload FROM chats c {where_part} ORDER BY c.updated DESC, c.key")
+        } else {
+            format!(
+                "SELECT c.payload FROM chats c JOIN chat_fts f ON c.key=f.key {where_part} ORDER BY bm25(chat_fts), c.updated DESC, c.key"
+            )
+        };
+
+        let mut stmt = self.conn.prepare(&sql).map_err(err)?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(sql_params.iter()))
+            .map_err(err)?;
         let mut out = Vec::new();
         while !cancel.load(Ordering::Acquire) {
             let Some(row) = rows.next().map_err(err)? else {
@@ -377,6 +550,11 @@ impl Library {
             };
             let chat: Chat =
                 serde_json::from_str(&row.get::<_, String>(0).map_err(err)?).map_err(err)?;
+            if let Some(f) = folder {
+                if !f.matches(&chat.cwd) {
+                    continue;
+                }
+            }
             if filters.iter().all(|(k, v)| match *k {
                 "harness" => chat.binding.source.harness == *v,
                 "account" => {

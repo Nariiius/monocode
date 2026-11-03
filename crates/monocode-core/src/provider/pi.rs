@@ -56,9 +56,10 @@ pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
         ]);
     }
     if let Some(model) = request.model.as_ref().filter(|model| {
-        model
-            .split_once('/')
-            .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty())
+        (request.kind == Kind::Omp && !model.trim().is_empty())
+            || model
+                .split_once('/')
+                .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty())
     }) {
         command.args(["--model", model]);
     }
@@ -812,6 +813,20 @@ mod tests {
             model: None,
             settings: Default::default(),
         })
+    }
+    #[test]
+    fn omp_passes_the_selected_alias_instead_of_silently_using_the_default_model() {
+        for selector in ["gpt-6-astra", "google-antigravity/gemini-3.8-flash"] {
+            let mut p = protocol(Kind::Omp);
+            p.request.model = Some(selector.into());
+            let mut command = Command::new("unused");
+            configure(&mut command, &p.request, false);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.windows(2).any(|pair| pair == ["--model", selector]));
+        }
     }
     #[test]
     fn structured_todo_state_does_not_swallow_the_omp_handshake() {

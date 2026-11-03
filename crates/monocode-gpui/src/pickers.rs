@@ -63,6 +63,8 @@ pub(crate) fn model_name(kind: Kind, model: Option<&str>) -> SharedString {
 pub(crate) fn model_display_name(kind: Kind, id: &str, name: &str) -> SharedString {
     if name.trim().is_empty() || contains_account_id(name) {
         model_name(kind, Some(id))
+    } else if kind == Kind::Omp && id.contains('/') {
+        id.to_owned().into()
     } else {
         name.to_owned().into()
     }
@@ -515,6 +517,388 @@ mod model_label_tests {
             })
             .unwrap();
     }
+
+    fn sample_model_with_metadata(id: &str, name: &str) -> Model {
+        Model {
+            id: id.into(),
+            name: name.into(),
+            alias_target: None,
+            efforts: Vec::new(),
+            default_effort: None,
+            fast: false,
+            thinking: false,
+            default: false,
+            tiers: Vec::new(),
+            controls: Vec::new(),
+            metadata: Some(monocode_core::catalog::insights::ModelMetadata {
+                pricing: Some(monocode_core::catalog::insights::ModelPricing {
+                    input: Some(2.5),
+                    output: Some(10.0),
+                    cache_read: None,
+                    cache_write: None,
+                    source: Some("catalog".into()),
+                }),
+                limits: Some(monocode_core::catalog::insights::ModelLimits {
+                    context: Some(128_000),
+                    output: Some(4096),
+                }),
+                capabilities: Some(monocode_core::catalog::insights::ModelCapabilities {
+                    vision: true,
+                    tools: true,
+                    reasoning: false,
+                    custom: Vec::new(),
+                }),
+                benchmarks: Vec::new(),
+                pricing_status: None,
+            }),
+        }
+    }
+
+    fn rendered_picker_with_catalog_and_size(
+        cx: &mut gpui::TestAppContext,
+        kind: Kind,
+        project: &str,
+        catalog_models: Vec<Model>,
+        quick: bool,
+        size: gpui::Size<gpui::Pixels>,
+    ) -> (gpui::WindowHandle<ModelList>, Picks, Subscription) {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                        origin: gpui::Point::default(),
+                        size,
+                    })),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut list =
+                            ModelList::new_for(kind, None, project, Default::default(), cx);
+                        if quick {
+                            list = list.quick(cx);
+                        }
+                        list
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let picks = Picks::default();
+        let output = picks.clone();
+        let events = window
+            .update(cx, |list, _, cx| {
+                list.catalogs = vec![(kind, catalog_models)];
+                list.remote_providers = list.remote_project.is_some().then(|| vec![kind]);
+                cx.notify();
+                cx.subscribe(&cx.entity(), move |_, _, picked: &ModelPicked, _| {
+                    output.borrow_mut().push((picked.0.id(), picked.1.clone()))
+                })
+            })
+            .unwrap();
+        (window, picks, events)
+    }
+
+    #[gpui::test]
+    fn normal_picker_layout_narrow_width_shows_columns_without_disclosure_and_no_overlap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let model = sample_model_with_metadata("openai/gpt-4o", "GPT-4o");
+        let (window, _picks, _events) = rendered_picker_with_catalog_and_size(
+            cx,
+            Kind::Omp,
+            "/work",
+            vec![model],
+            false,
+            gpui::size(gpui::px(320.), gpui::px(400.)),
+        );
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |list, _, cx| {
+                assert_eq!(list.expanded_model, None);
+                let entries = list.entries(cx);
+                assert!(entries.len() >= 2);
+                assert_eq!(entries[1].name, "openai/gpt-4o");
+            })
+            .unwrap();
+
+        let id_bounds = visual
+            .debug_bounds("model-identity-1")
+            .expect("identity visible");
+        let ctx_bounds = visual
+            .debug_bounds("model-context-1")
+            .expect("context visible");
+        let mod_bounds = visual
+            .debug_bounds("model-modality-1")
+            .expect("modality visible");
+        let in_bounds = visual
+            .debug_bounds("model-price-in-1")
+            .expect("price in visible");
+        let current_price = visual.debug_bounds("model-price-out-0").unwrap();
+        let other_price = visual.debug_bounds("model-price-out-1").unwrap();
+        assert_eq!(
+            current_price.right(),
+            other_price.right(),
+            "columns align across selected and unselected rows"
+        );
+        let out_bounds = visual
+            .debug_bounds("model-price-out-1")
+            .expect("price out visible");
+        let toggle_bounds = visual
+            .debug_bounds("model-details-toggle-1")
+            .expect("toggle visible");
+
+        assert!(
+            id_bounds.right() <= ctx_bounds.left(),
+            "identity overlaps context"
+        );
+        assert!(
+            ctx_bounds.right() <= mod_bounds.left(),
+            "context overlaps modality"
+        );
+        assert!(
+            mod_bounds.right() <= in_bounds.left(),
+            "modality overlaps price in"
+        );
+        assert!(
+            in_bounds.right() <= out_bounds.left(),
+            "price in overlaps price out"
+        );
+        assert!(
+            out_bounds.right() <= toggle_bounds.left(),
+            "price out overlaps toggle"
+        );
+        assert!(
+            out_bounds.right() <= gpui::px(320.),
+            "price out clipped outside window"
+        );
+    }
+
+    #[gpui::test]
+    fn normal_picker_layout_wide_width_shows_columns_without_disclosure_and_expands_identity(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let model = sample_model_with_metadata("openai/gpt-4o", "GPT-4o");
+        let (window, _picks, _events) = rendered_picker_with_catalog_and_size(
+            cx,
+            Kind::Omp,
+            "/work",
+            vec![model],
+            false,
+            gpui::size(gpui::px(560.), gpui::px(400.)),
+        );
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |list, _, _| {
+                assert_eq!(list.expanded_model, None);
+            })
+            .unwrap();
+
+        let id_bounds = visual
+            .debug_bounds("model-identity-1")
+            .expect("identity visible");
+        let ctx_bounds = visual
+            .debug_bounds("model-context-1")
+            .expect("context visible");
+        let mod_bounds = visual
+            .debug_bounds("model-modality-1")
+            .expect("modality visible");
+        let in_bounds = visual
+            .debug_bounds("model-price-in-1")
+            .expect("price in visible");
+        let current_price = visual.debug_bounds("model-price-out-0").unwrap();
+        let other_price = visual.debug_bounds("model-price-out-1").unwrap();
+        assert_eq!(
+            current_price.right(),
+            other_price.right(),
+            "columns align across selected and unselected rows"
+        );
+        let out_bounds = visual
+            .debug_bounds("model-price-out-1")
+            .expect("price out visible");
+
+        assert!(
+            id_bounds.right() <= ctx_bounds.left(),
+            "identity overlaps context"
+        );
+        assert!(
+            ctx_bounds.right() <= mod_bounds.left(),
+            "context overlaps modality"
+        );
+        assert!(
+            mod_bounds.right() <= in_bounds.left(),
+            "modality overlaps price in"
+        );
+        assert!(
+            in_bounds.right() <= out_bounds.left(),
+            "price in overlaps price out"
+        );
+
+        assert!(
+            id_bounds.size.width > gpui::px(150.),
+            "identity did not expand at wide width"
+        );
+        assert!(
+            out_bounds.right() <= gpui::px(560.),
+            "price out clipped outside window"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_picker_layout_narrow_width_shows_columns_without_disclosure_and_no_overlap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let model = sample_model_with_metadata("openai/gpt-4o", "GPT-4o");
+        let (window, _picks, _events) = rendered_picker_with_catalog_and_size(
+            cx,
+            Kind::Omp,
+            "/work",
+            vec![model],
+            true,
+            gpui::size(gpui::px(320.), gpui::px(400.)),
+        );
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |list, _, _| {
+                assert_eq!(list.expanded_model, None);
+            })
+            .unwrap();
+
+        let id_bounds = visual
+            .debug_bounds("quick-model-identity-1")
+            .expect("quick identity visible");
+        let ctx_bounds = visual
+            .debug_bounds("quick-model-context-1")
+            .expect("quick context visible");
+        let mod_bounds = visual
+            .debug_bounds("quick-model-modality-1")
+            .expect("quick modality visible");
+        let in_bounds = visual
+            .debug_bounds("quick-model-price-in-1")
+            .expect("quick price in visible");
+        let current_price = visual.debug_bounds("quick-model-price-out-0").unwrap();
+        let other_price = visual.debug_bounds("quick-model-price-out-1").unwrap();
+        assert_eq!(
+            current_price.right(),
+            other_price.right(),
+            "columns align across selected and unselected rows"
+        );
+        let out_bounds = visual
+            .debug_bounds("quick-model-price-out-1")
+            .expect("quick price out visible");
+
+        assert!(
+            id_bounds.right() <= ctx_bounds.left(),
+            "quick identity overlaps context"
+        );
+        assert!(
+            ctx_bounds.right() <= mod_bounds.left(),
+            "quick context overlaps modality"
+        );
+        assert!(
+            mod_bounds.right() <= in_bounds.left(),
+            "quick modality overlaps price in"
+        );
+        assert!(
+            in_bounds.right() <= out_bounds.left(),
+            "quick price in overlaps price out"
+        );
+        assert!(
+            out_bounds.right() <= gpui::px(320.),
+            "quick price out clipped outside window"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_picker_layout_wide_width_shows_columns_without_disclosure_and_no_overlap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let model = sample_model_with_metadata("openai/gpt-4o", "GPT-4o");
+        let (window, _picks, _events) = rendered_picker_with_catalog_and_size(
+            cx,
+            Kind::Omp,
+            "/work",
+            vec![model],
+            true,
+            gpui::size(gpui::px(560.), gpui::px(400.)),
+        );
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |list, _, _| {
+                assert_eq!(list.expanded_model, None);
+            })
+            .unwrap();
+
+        let id_bounds = visual
+            .debug_bounds("quick-model-identity-1")
+            .expect("quick identity visible");
+        let ctx_bounds = visual
+            .debug_bounds("quick-model-context-1")
+            .expect("quick context visible");
+        let mod_bounds = visual
+            .debug_bounds("quick-model-modality-1")
+            .expect("quick modality visible");
+        let in_bounds = visual
+            .debug_bounds("quick-model-price-in-1")
+            .expect("quick price in visible");
+        let current_price = visual.debug_bounds("quick-model-price-out-0").unwrap();
+        let other_price = visual.debug_bounds("quick-model-price-out-1").unwrap();
+        assert_eq!(
+            current_price.right(),
+            other_price.right(),
+            "columns align across selected and unselected rows"
+        );
+        let out_bounds = visual
+            .debug_bounds("quick-model-price-out-1")
+            .expect("quick price out visible");
+
+        assert!(
+            id_bounds.right() <= ctx_bounds.left(),
+            "quick identity overlaps context"
+        );
+        assert!(
+            ctx_bounds.right() <= mod_bounds.left(),
+            "quick context overlaps modality"
+        );
+        assert!(
+            mod_bounds.right() <= in_bounds.left(),
+            "quick modality overlaps price in"
+        );
+        assert!(
+            in_bounds.right() <= out_bounds.left(),
+            "quick price in overlaps price out"
+        );
+        assert!(
+            id_bounds.size.width > gpui::px(150.),
+            "quick identity did not expand at wide width"
+        );
+        assert!(
+            out_bounds.right() <= gpui::px(560.),
+            "quick price out clipped outside window"
+        );
+    }
+
+    #[test]
+    fn unknown_metadata_stays_unknown_and_never_guesses_prices() {
+        assert_eq!(format_context(None), "-");
+        assert_eq!(format_price(None, false, false), "-");
+        assert_eq!(format_price(Some(0.0), false, true), "-");
+        assert_eq!(format_price(Some(2.5), false, false), "$2.50");
+        assert_eq!(format_price(Some(0.0), true, false), "$0");
+        assert_eq!(format_price(Some(0.0), false, false), "$0");
+    }
 }
 
 fn search_field<T: 'static>(
@@ -537,6 +921,55 @@ struct ModelEntry {
     id: Option<String>,
     name: SharedString,
     enabled: bool,
+}
+
+struct ModelRowMetadata {
+    context: Option<u64>,
+    vision: bool,
+    input_price: Option<f64>,
+    output_price: Option<f64>,
+    is_free: bool,
+    is_unknown: bool,
+}
+
+fn format_context(context: Option<u64>) -> SharedString {
+    match context {
+        None => "-".into(),
+        Some(ctx) if ctx >= 1_048_576 && ctx % 1_048_576 == 0 => {
+            format!("{}M", ctx / 1_048_576).into()
+        }
+        Some(ctx) if ctx >= 1_000_000 && ctx % 1_000_000 == 0 => {
+            format!("{}M", ctx / 1_000_000).into()
+        }
+        Some(ctx) if ctx >= 1024 && ctx % 1024 == 0 => format!("{}k", ctx / 1024).into(),
+        Some(ctx) if ctx >= 1000 && ctx % 1000 == 0 => format!("{}k", ctx / 1000).into(),
+        Some(ctx) if ctx >= 1_000_000 => {
+            let m = ctx as f64 / 1_000_000.0;
+            let s = format!("{m:.1}");
+            format!("{}M", s.trim_end_matches(".0")).into()
+        }
+        Some(ctx) if ctx >= 1000 => {
+            let k = ctx as f64 / 1000.0;
+            let s = format!("{k:.1}");
+            format!("{}k", s.trim_end_matches(".0")).into()
+        }
+        Some(ctx) => format!("{ctx}").into(),
+    }
+}
+
+fn format_price(rate: Option<f64>, is_free: bool, is_unknown: bool) -> SharedString {
+    if is_unknown {
+        return "-".into();
+    }
+    if is_free {
+        return "$0".into();
+    }
+    match rate {
+        Some(0.0) => "$0".into(),
+        Some(r) if r < 0.01 => format!("${r:.4}").into(),
+        Some(r) => format!("${r:.2}").into(),
+        None => "-".into(),
+    }
 }
 
 /// The model the next turn uses; `None` is the provider's default.
@@ -686,9 +1119,134 @@ impl ModelList {
     pub(crate) fn catalog_model(&self, kind: Kind, id: Option<&str>) -> Option<&Model> {
         let models = &self.catalogs.iter().find(|(k, _)| *k == kind)?.1;
         match id {
-            Some(id) => models.iter().find(|m| m.id == id),
-            None => models.iter().find(|m| m.default).or(models.first()),
+            Some(id) => models
+                .iter()
+                .find(|m| m.id == id || m.alias_target.as_deref() == Some(id)),
+            None => models.iter().find(|m| m.default || m.id == "default"),
         }
+    }
+    fn row_metadata(&self, kind: Kind, model_id: Option<&str>) -> ModelRowMetadata {
+        let catalog_model = self.catalog_model(kind, model_id);
+        let metadata = catalog_model.and_then(|m| m.metadata.as_ref());
+        let limits = metadata.and_then(|meta| meta.limits.as_ref());
+        let capabilities = metadata.and_then(|meta| meta.capabilities.as_ref());
+        let pricing = metadata.and_then(|meta| meta.pricing.as_ref());
+        let is_free = metadata.is_some_and(|m| m.is_free_pricing());
+        let is_unknown = metadata.is_some_and(|m| m.is_unknown_pricing());
+
+        ModelRowMetadata {
+            context: limits.and_then(|l| l.context),
+            vision: capabilities.is_some_and(|c| c.vision),
+            input_price: if is_free {
+                Some(0.0)
+            } else {
+                pricing.and_then(|p| p.input)
+            },
+            output_price: if is_free {
+                Some(0.0)
+            } else {
+                pricing.and_then(|p| p.output)
+            },
+            is_free,
+            is_unknown,
+        }
+    }
+    fn column_header(&self, quick: bool) -> AnyElement {
+        div()
+            .h(px(20.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .when(quick, |d| d.px_2())
+            .when(!quick, |d| d.px_1())
+            .text_size(px(10.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(content(0.45))
+            .border_b_1()
+            .border_color(content(0.06))
+            .child(div().flex_1().min_w_0().px(px(6.)).child("Model"))
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_shrink_0()
+                    .text_align(gpui::TextAlign::Right)
+                    .child("Context"),
+            )
+            .child(
+                div()
+                    .w(px(20.))
+                    .flex_shrink_0()
+                    .text_align(gpui::TextAlign::Center)
+                    .child("Vision"),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_shrink_0()
+                    .text_align(gpui::TextAlign::Right)
+                    .child("In $/M"),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_shrink_0()
+                    .text_align(gpui::TextAlign::Right)
+                    .child("Out $/M"),
+            )
+            .child(div().w(px(if quick { 92. } else { 76. })).flex_shrink_0())
+            .into_any_element()
+    }
+    fn row_columns(&self, ix: usize, quick: bool, kind: Kind, id: Option<&str>) -> AnyElement {
+        let metadata = self.row_metadata(kind, id);
+        let prefix = if quick { "quick-model" } else { "model" };
+        let cell = |name: &str, width: f32, value: SharedString| {
+            let selector = format!("{prefix}-{name}-{ix}");
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .w(px(width))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .text_size(px(11.))
+                .text_color(content(0.6))
+                .text_align(gpui::TextAlign::Right)
+                .aria_label(value.clone())
+                .child(value)
+        };
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .child(cell("context", 48., format_context(metadata.context)))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-modality-{ix}")))
+                    .debug_selector(move || format!("{prefix}-modality-{ix}"))
+                    .w(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .aria_label(if metadata.vision {
+                        "Vision supported"
+                    } else {
+                        "Vision not reported"
+                    })
+                    .when(metadata.vision, |d| {
+                        d.child(icon("eye", 12.).text_color(content(0.5)))
+                    }),
+            )
+            .child(cell(
+                "price-in",
+                48.,
+                format_price(metadata.input_price, metadata.is_free, metadata.is_unknown),
+            ))
+            .child(cell(
+                "price-out",
+                48.,
+                format_price(metadata.output_price, metadata.is_free, metadata.is_unknown),
+            ))
+            .into_any_element()
     }
     fn favorite(&self, kind: Kind, id: Option<&str>, cx: &gpui::App) -> bool {
         cx.try_global::<crate::settings::Preferences>()
@@ -1165,6 +1723,9 @@ impl ModelList {
         let is_free = metadata.is_some_and(|m| m.is_free_pricing());
 
         let mut card = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex_col()
             .gap_1()
             .p_2()
@@ -1184,7 +1745,8 @@ impl ModelList {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -1206,7 +1768,8 @@ impl ModelList {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -1249,7 +1812,8 @@ impl ModelList {
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
                         .child(
                             div()
                                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -1340,7 +1904,8 @@ impl ModelList {
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
                         .child(div().child(format!("{}: {:.1}", b.metric, b.score)))
                         .child(
                             div()
@@ -1378,7 +1943,8 @@ impl ModelList {
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -1413,7 +1979,8 @@ impl ModelList {
             let check_row = div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .flex_wrap()
+                .gap_2()
                 .pt_1()
                 .mt_0p5()
                 .border_t_1()
@@ -1577,14 +2144,18 @@ impl Render for ModelList {
                                     .flex_1()
                                     .min_w_0()
                                     .px(px(6.))
+                                    .debug_selector(move || format!("model-identity-{ix}"))
                                     .truncate()
                                     .child(entry.name.clone()),
+                            )
+                            .child(self.row_columns(ix, false, entry.kind, entry.id.as_deref())
                             )
                             .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx))),
                     )
                     .child(
                         div()
                             .id(("model-details-toggle", ix))
+                            .debug_selector(move || format!("model-details-toggle-{ix}"))
                             .role(Role::Button)
                             .aria_label(if is_expanded { "Collapse model details" } else { "Expand model details" })
                             .cursor_pointer()
@@ -1634,17 +2205,9 @@ impl Render for ModelList {
                                 this.toggle_favorite(star_kind, star_id.clone(), cx)
                             })),
                     )
-                    .when(current, |d| {
-                        d.child(
-                            div()
-                                .size(px(24.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("check-2", 14.).text_color(content(0.55))),
-                        )
-                    });
+                    .child(
+                        div().size(px(24.)).flex_shrink_0().flex().items_center().justify_center()
+                            .when(current, |d| d.child(icon("check-2", 14.).text_color(content(0.55)))));
 
                 row = row.child(header);
                 if is_expanded {
@@ -1728,6 +2291,7 @@ impl Render for ModelList {
                             .child(icon("search", 14.).text_color(content(0.5)))
                             .child(div().flex_1().min_w_0().child(self.search.clone())),
                     )
+                    .child(self.column_header(false))
                     .child(
                         div()
                             .id("model-list")
@@ -1861,10 +2425,18 @@ impl ModelList {
                             .when(!entry.enabled, |d| d.opacity(0.35))
                             .when(entry.enabled, |d| d.cursor_pointer())
                             .when(favorites, |d| d.child(provider_icon(entry.kind.id(), 14.)))
-                            .child(div().min_w_0().truncate().child(entry.name.clone()))
-                            .when(current, |d| {
-                                d.child(icon("check-2", 14.).ml_auto().text_color(accent_color()))
-                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .debug_selector(move || format!("quick-model-identity-{ix}"))
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(self.row_columns(ix, true, entry.kind, entry.id.as_deref()))
+                            .child(div().w(px(20.)).flex_shrink_0().when(current, |d| {
+                                d.child(icon("check-2", 14.).text_color(accent_color()))
+                            }))
                             .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx))),
                     )
                     .child(
@@ -2037,6 +2609,7 @@ impl ModelList {
                     .child(icon("search", 14.).text_color(content(0.4)))
                     .child(div().flex_1().min_w_0().child(self.search.clone())),
             )
+            .child(self.column_header(true))
             .child(
                 div()
                     .id("quick-model-list")
