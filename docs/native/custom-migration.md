@@ -3,9 +3,44 @@
 The fork can use a separate, persistent copy of the installed app's data. On
 macOS the migrated main app uses
 `~/Library/Application Support/Monocode Development/`. Its bundle records this
-directory explicitly. New local builds use the separate `Monocode Preview`
-directory by default. The old production app was subsequently moved to Trash;
+directory explicitly. Local Preview builds take a fresh copy of this setup in
+a separate directory for each build. The old production app was moved to Trash;
 its data remain at their original path.
+
+## Setup in every Preview build
+
+Local macOS packaging automatically creates a private
+`Monocode Preview <build>-<timestamp>-<suffix>` profile when the main profile
+exists. It snapshots committed SQLite data, providers and account homes,
+settings, project/workspace state, chats, notes, attachments, usage history,
+custom pricing and mobile configuration. Path-bound mobile and named Claude
+Keychain identities are copied directly to new entries and verified without
+printing credentials. Global CLI homes and external project folders keep their
+original paths.
+
+Preview-only chats from the last open Preview (or last packaged profile) are
+retained. A divergent chat with the same ID receives a new local ID, including
+its attachment paths and composer metadata. Unchanged previous copies refresh
+from main without creating duplicate chats. Main settings are authoritative;
+Preview-only sidecar settings and account files are retained. Usage checkpoints
+are rebuilt against the new paths while existing usage and custom rates remain.
+
+The main app/profile and earlier Preview profiles are never overwritten. The
+bundle selects its new profile, so quit and reopen Preview after an update to
+load both the new executable and copied setup. This is a point-in-time snapshot,
+not continuous synchronization. Copied automation definitions are paused and
+in-flight ownership is cleared; queued text is retained. An incomplete snapshot
+keeps `MIGRATION-INCOMPLETE` and cannot be launched.
+
+Offline checks:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-seed-preview-data.py
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-prepare-preview-build.py
+```
+
+Fixture builds explicitly set `MONOCODE_PREVIEW_COPY_SETUP=0`. Main and upstream
+distribution packaging do not copy local profiles.
 
 ## Copy an existing installation
 

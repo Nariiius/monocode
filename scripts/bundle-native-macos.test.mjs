@@ -42,7 +42,7 @@ test("main and preview bundles have separate identities and data; distribution i
       if (role) args.push(role);
       const packaged = spawnSync("bash", args, {
         cwd: root,
-        env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` },
+        env: { ...process.env, MONOCODE_PREVIEW_COPY_SETUP: "0", PATH: `${bin}${delimiter}${process.env.PATH}` },
         encoding: "utf8",
       });
       assert.ifError(packaged.error);

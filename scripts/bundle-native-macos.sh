@@ -47,6 +47,20 @@ if [ ! -f "$native_binary" ]; then
   exit 1
 fi
 
+# A local Preview is reviewable with the user's real setup, in a fresh copy.
+# Fixtures explicitly opt out; distribution/main packaging never reads profiles.
+native_source="${MONOCODE_PREVIEW_SOURCE:-$HOME/Library/Application Support/Monocode Development}"
+if [ "$native_role" = preview ] && [ "$native_data_mode" = dev-data ] && \
+   [ "${MONOCODE_PREVIEW_COPY_SETUP:-1}" != 0 ] && [ -f "$native_source/monocode.db" ]; then
+  native_helper="$native_target/examples/migrate_desktop"
+  cargo build --locked --manifest-path crates/monocode-gpui/Cargo.toml \
+    -p monocode-core --example migrate_desktop --profile "$native_profile" \
+    --target-dir "$(dirname "$native_target")" >&2
+  native_directory="$(PYTHONDONTWRITEBYTECODE=1 python3 scripts/prepare-preview-build.py \
+    --source "$native_source" --support "$HOME/Library/Application Support" \
+    --helper "$native_helper" --label "$native_version")"
+fi
+
 mkdir -p "$native_bundle/Contents/MacOS" "$native_bundle/Contents/Resources"
 # Replace the inode atomically so macOS does not reuse an older signature cache.
 cp "$native_binary" "$native_bundle/Contents/MacOS/monocode-gpui.next"
