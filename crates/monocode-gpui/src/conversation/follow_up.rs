@@ -51,6 +51,9 @@ impl Conversation {
         }
     }
     pub(super) fn save_follow_ups(&mut self, cx: &mut Context<Self>) {
+        if self.follow_ups.state.messages.is_empty() {
+            self.follow_ups.state.paused = false;
+        }
         self.follow_ups.state.revision += 1;
         let mut snapshot = self.follow_ups.state.clone();
         let revision = snapshot.revision;
@@ -122,6 +125,11 @@ impl Conversation {
     ) {
         let attachments = std::mem::take(&mut self.attachments);
         let mut message = self.message(prompt, attachments, mode, cx);
+        // An empty outbox has nothing left to pause. Do not let a previous
+        // stop, recovery or deleted last message block this new batch.
+        if self.follow_ups.state.messages.is_empty() && !self.stopping {
+            self.follow_ups.state.paused = false;
+        }
         message.steer = message.can_steer() && self.steers_follow_up(invert, cx);
         if invert && self.busy && message.steer {
             self.follow_ups.requested = Some(message.id.clone());
@@ -254,6 +262,9 @@ impl Conversation {
             .messages
             .retain(|message| message.id != id);
         if before != self.follow_ups.state.messages.len() {
+            if self.follow_ups.state.messages.is_empty() {
+                self.follow_ups.state.paused = false;
+            }
             self.save_follow_ups(cx);
         }
     }
@@ -557,7 +568,7 @@ impl Conversation {
             .when(self.follow_ups.state.paused && !self.follow_ups.resuming, |d| d.child(
                 div().h(px(28.)).flex().items_center().gap_2().border_b_1().border_color(content(0.1))
                     .child(icon("queue-pause", 14.))
-                    .child(div().flex_1().min_w_0().truncate().child(if failed { "A message couldn't be sent" } else { "Queue paused because you interrupted" }))
+                    .child(div().flex_1().min_w_0().truncate().child(if failed { "A message couldn't be sent" } else { "Queue paused · resume to send pending messages" }))
                     .child(queue_button("queue-resume", if failed { "Retry queue" } else { "Resume queue" }, "queue-play").w_auto().px(px(6.)).gap(px(6.)).child(if failed { "Retry" } else { "Resume" }).on_click(cx.listener(|this, _, _, cx| this.resume_queue(cx))))
             ))
             .children(self.follow_ups.state.messages.iter().enumerate().map(|(index, message)| {
@@ -649,6 +660,131 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_new_outbox_batch_does_not_inherit_an_old_pause(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let (controls, received) = std::sync::mpsc::channel();
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "steer".into()
+            });
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.follow_ups.ready = true;
+                view.controls = Some(controls);
+                // An earlier stopped/recovered batch was removed or fully sent.
+                view.follow_ups.state.paused = true;
+                view.input
+                    .update(cx, |input, cx| input.set_text("new follow-up".into(), cx));
+                view.send(cx);
+                assert!(!view.follow_ups.state.paused);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let control = received
+            .try_recv()
+            .expect("new batch dispatches without Resume or Stop");
+        assert!(
+            matches!(control.decision, Decision::Steer(ref message) if message.text == "new follow-up")
+        );
+        window
+            .update(cx, |view, _, cx| view.follow_up_delivered(&control.id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.follow_ups.state.messages.is_empty());
+                assert!(!view.follow_ups.state.paused);
+            })
+            .unwrap();
+        assert!(
+            received.try_recv().is_err(),
+            "a delivery receipt must not resend"
+        );
+    }
+
+    #[gpui::test]
+    fn removing_last_paused_message_clears_pause_but_pending_old_messages_stay_paused(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.follow_ups.state.messages.push(Message {
+                    id: "old".into(),
+                    text: "old queued prompt".into(),
+                    ..Default::default()
+                });
+                view.follow_ups.state.paused = true;
+                view.enqueue_follow_up("another queued prompt".into(), None, cx);
+                assert!(
+                    view.follow_ups.state.paused,
+                    "do not override a real paused batch"
+                );
+                view.follow_ups.state.messages.clear();
+                view.save_follow_ups(cx);
+                assert!(!view.follow_ups.state.paused);
+                view.enqueue_follow_up("fresh batch".into(), None, cx);
+                assert!(!view.follow_ups.state.paused);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.follow_ups.state.paused);
+                assert_eq!(view.follow_ups.state.messages[0].text, "fresh batch");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    #[ignore = "Run in an isolated process with MONOCODE_CODEX_BINARY set to a queue-smoke-provider fixture"]
+    fn queued_prompt_runs_after_normal_completion_without_resume(cx: &mut TestAppContext) {
+        let binary = std::env::var_os("MONOCODE_CODEX_BINARY")
+            .map(std::path::PathBuf::from)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == "queue-smoke-provider")
+            })
+            .expect("This test requires the hermetic queue-smoke-provider, never a real CLI");
+        assert!(binary.is_file());
+        let root = binary.parent().unwrap();
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.cwd = root.to_string_lossy().into_owned();
+                view.summary.has_messages = true;
+                view.settings.text_only = true;
+                view.follow_ups.state.paused = true;
+                view.input
+                    .update(cx, |input, cx| input.set_text("first prompt".into(), cx));
+                view.send(cx);
+                assert!(view.busy);
+                view.input
+                    .update(cx, |input, cx| input.set_text("billion?".into(), cx));
+                view.send(cx);
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.busy, "both turns must settle");
+                assert!(view.follow_ups.state.messages.is_empty());
+                assert!(!view.follow_ups.state.paused);
+                assert_eq!(view.status, "Ready");
+            })
+            .unwrap();
+        let prompts = std::fs::read_to_string(root.join("accepted-prompts")).unwrap();
+        assert_eq!(
+            prompts.lines().collect::<Vec<_>>(),
+            ["first prompt", "billion?"]
+        );
+    }
+
+    #[gpui::test]
     fn queue_entrances_slide_above_a_stationary_composer_for_the_first_and_later_messages(
         cx: &mut TestAppContext,
     ) {
@@ -690,6 +826,12 @@ mod tests {
             window
                 .update(cx, |view, _, cx| {
                     view.enqueue_follow_up(text.into(), None, cx);
+                    if index == 0 {
+                        // Exercise the extra paused-header height with an
+                        // actual pending message, rather than a stale empty pause.
+                        view.follow_ups.state.paused = true;
+                        view.save_follow_ups(cx);
+                    }
                     view.follow_ups.motion.elapsed(Duration::ZERO);
                     cx.notify();
                 })

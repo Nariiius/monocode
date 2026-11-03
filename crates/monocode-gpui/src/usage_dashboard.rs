@@ -1187,9 +1187,10 @@ impl UsageDashboardView {
                             .text_size(px(10.))
                             .text_color(content(0.5))
                             .child(format!(
-                                "{} prompt · {} output",
+                                "{} prompt · {} output · {} cache",
                                 format_tokens(uncached_input),
-                                format_tokens(output_tokens)
+                                format_tokens(output_tokens),
+                                format_tokens(cache_read.saturating_add(cache_write))
                             )),
                     ),
             )

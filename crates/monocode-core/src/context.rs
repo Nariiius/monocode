@@ -37,6 +37,14 @@ pub fn claude_used(usage: &Value) -> Option<u64> {
 }
 
 pub fn format_tokens(count: u64) -> String {
+    if count >= 1_000_000_000 {
+        return format!(
+            "{}B",
+            format!("{:.2}", count as f64 / 1_000_000_000.)
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+        );
+    }
     let (value, suffix) = if count >= 1_000_000 {
         (count as f64 / 1_000_000., "M")
     } else if count >= 1000 {
@@ -53,5 +61,25 @@ pub fn format_tokens(count: u64) -> String {
         )
     } else {
         format!("{value:.0}{suffix}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tokens;
+    #[test]
+    fn token_totals_use_billions_without_changing_small_counts() {
+        for (count, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1200, "1.2K"),
+            (2_100_000, "2.1M"),
+            (82_000_000, "82M"),
+            (1_000_000_000, "1B"),
+            (2_138_000_000, "2.14B"),
+            (16_213_000_000, "16.21B"),
+        ] {
+            assert_eq!(format_tokens(count), expected);
+        }
     }
 }
