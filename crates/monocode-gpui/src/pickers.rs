@@ -256,6 +256,7 @@ mod model_label_tests {
                             default: false,
                             tiers: Vec::new(),
                             controls: Vec::new(),
+                            metadata: None,
                         })
                         .collect(),
                 )];
@@ -358,6 +359,95 @@ mod model_label_tests {
         );
         visual.update(|_, cx| assert!(favorites(cx).is_empty()));
     }
+    #[gpui::test]
+    fn details_disclosure_toggles_and_preserves_picking_and_favorites(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let (window, picks, _events) =
+            rendered_picker(cx, Kind::Codex, "/work", &["example-model"]);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        // 1. Toggling disclosure
+        window
+            .update(visual, |list, _, cx| {
+                let model_key = "codex:example-model".to_string();
+                assert_eq!(list.expanded_model, None);
+                list.expanded_model = Some(model_key);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        window
+            .update(visual, |list, _, _| {
+                assert_eq!(list.expanded_model.as_deref(), Some("codex:example-model"));
+            })
+            .unwrap();
+
+        // 2. Picking the option still works
+        let star = visual.debug_bounds("model-star-1").unwrap();
+        visual.simulate_click(
+            gpui::point(star.left() - gpui::px(80.), star.center().y),
+            Default::default(),
+        );
+        assert_eq!(
+            *picks.borrow(),
+            vec![("codex", Some("example-model".to_owned()))]
+        );
+
+        // 3. Star favorite still toggles correctly
+        click_star(visual, 1);
+        visual.update(|_, cx| {
+            assert_eq!(
+                favorites(cx),
+                vec![("codex".into(), Some("example-model".into()))]
+            );
+        });
+    }
+    #[gpui::test]
+    fn omp_model_details_shows_check_status_and_preserves_search_and_pick(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+        let (window, picks, _events) = rendered_picker(cx, Kind::Omp, "/work", &["openai/gpt-4o"]);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        // Expand model details
+        window
+            .update(visual, |list, _, cx| {
+                list.expanded_model = Some("omp:openai/gpt-4o".to_string());
+                // Set mock check status
+                list.model_checks.insert(
+                    "openai/gpt-4o".to_string(),
+                    ModelCheckStatus::Success { latency_ms: 420 },
+                );
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+
+        window
+            .update(visual, |list, _, _| {
+                assert_eq!(
+                    list.model_checks.get("openai/gpt-4o"),
+                    Some(&ModelCheckStatus::Success { latency_ms: 420 })
+                );
+            })
+            .unwrap();
+
+        // Picking the model still succeeds
+        let star = visual.debug_bounds("model-star-1").unwrap();
+        visual.simulate_click(
+            gpui::point(star.left() - gpui::px(80.), star.center().y),
+            Default::default(),
+        );
+        assert_eq!(
+            *picks.borrow(),
+            vec![("omp", Some("openai/gpt-4o".to_owned()))]
+        );
+    }
 
     #[gpui::test]
     fn every_favorite_row_has_a_star(cx: &mut gpui::TestAppContext) {
@@ -454,7 +544,13 @@ pub(crate) struct ModelPicked(pub Kind, pub Option<String>);
 
 /// ModelFlyout: providers down a rail on the left, a search field over the
 /// selected provider's models on the right. Switching providers is available
-/// between turns.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ModelCheckStatus {
+    Checking,
+    Success { latency_ms: u64 },
+    Failed { error: String },
+}
+
 pub(crate) struct ModelList {
     provider: Kind,
     remote_project: Option<String>,
@@ -471,10 +567,22 @@ pub(crate) struct ModelList {
     quick: bool,
     tab: ModelTab,
     highlighted: usize,
+    expanded_model: Option<String>,
+    model_checks: std::collections::HashMap<String, ModelCheckStatus>,
+    model_check_times: std::collections::HashMap<String, u64>,
+    model_check_cancellations:
+        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     search: Entity<input::Input>,
     _changed: Subscription,
 }
 impl EventEmitter<ModelPicked> for ModelList {}
+impl Drop for ModelList {
+    fn drop(&mut self) {
+        for cancel in self.model_check_cancellations.values() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 impl ModelList {
     pub(crate) fn new_for(
         provider: Kind,
@@ -523,6 +631,10 @@ impl ModelList {
                 })
                 .unwrap_or(ModelTab::Harness(provider)),
             highlighted: 0,
+            expanded_model: None,
+            model_checks: std::collections::HashMap::new(),
+            model_check_times: std::collections::HashMap::new(),
+            model_check_cancellations: std::collections::HashMap::new(),
             search,
             _changed: changed,
         };
@@ -608,6 +720,69 @@ impl ModelList {
     pub(crate) fn allow_provider_switch(mut self, allowed: bool) -> Self {
         self.switch_allowed = allowed;
         self
+    }
+    pub(crate) fn run_model_check(
+        &mut self,
+        kind: Kind,
+        model_selector: String,
+        cx: &mut Context<Self>,
+    ) {
+        if kind != Kind::Omp
+            || self.remote_project.is_some()
+            || self.model_checks.get(&model_selector) == Some(&ModelCheckStatus::Checking)
+        {
+            return;
+        }
+        self.model_checks
+            .insert(model_selector.clone(), ModelCheckStatus::Checking);
+        cx.notify();
+        let profile = self.profiles.get(&kind).cloned().unwrap_or_default();
+        let selector = model_selector.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.model_check_cancellations
+            .insert(selector.clone(), cancel.clone());
+        let work = cx.background_executor().spawn(async move {
+            monocode_core::catalog::check_model_with_cancel(
+                kind,
+                &selector,
+                &profile,
+                std::time::Duration::from_secs(20),
+                Some(cancel),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let status = match result {
+                    Ok(resp) => {
+                        if let Some(working) = resp.working.into_iter().next() {
+                            ModelCheckStatus::Success {
+                                latency_ms: working.latency_ms,
+                            }
+                        } else if let Some(failed) = resp.failed.into_iter().next() {
+                            ModelCheckStatus::Failed {
+                                error: failed
+                                    .error
+                                    .unwrap_or_else(|| "Probe request failed".into()),
+                            }
+                        } else {
+                            ModelCheckStatus::Failed {
+                                error: "No response from model probe".into(),
+                            }
+                        }
+                    }
+                    Err(err) => ModelCheckStatus::Failed { error: err },
+                };
+                this.model_check_cancellations.remove(&model_selector);
+                this.model_check_times.insert(
+                    model_selector.clone(),
+                    chrono::Utc::now().timestamp_millis().max(0) as u64,
+                );
+                this.model_checks.insert(model_selector, status);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     /// Like the Tauri picker, hide providers whose CLI isn't installed once the
     /// probe settles. The session's own provider always stays.
@@ -943,6 +1118,383 @@ impl ModelList {
             .on_click(cx.listener(move |this, _, window, cx| this.select_tab(tab, window, cx)))
             .into_any()
     }
+    fn render_model_details(
+        &self,
+        kind: Kind,
+        model_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id_str = model_id.unwrap_or("default");
+        let catalog_model =
+            self.catalogs
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .and_then(|(_, models)| {
+                    models.iter().find(|m| {
+                        if let Some(id) = model_id {
+                            m.id == id || m.alias_target.as_deref() == Some(id)
+                        } else {
+                            m.default || m.id == "default"
+                        }
+                    })
+                });
+
+        let alias_target = catalog_model.and_then(|m| m.alias_target.as_deref());
+        let empty_benchmarks = Vec::new();
+        let catalog_benchmarks = catalog_model
+            .and_then(|m| m.metadata.as_ref())
+            .map(|meta| meta.benchmarks.as_slice())
+            .unwrap_or(&empty_benchmarks);
+
+        let benchmarks =
+            catalog::insights::resolve_benchmarks(id_str, alias_target, catalog_benchmarks);
+
+        let profile = self.profiles.get(&kind).cloned().unwrap_or_default();
+        let measured_speed =
+            catalog::insights::measured_speed_for(kind, id_str, &profile).or_else(|| {
+                alias_target.and_then(|target| {
+                    catalog::insights::measured_speed_for(kind, target, &profile)
+                })
+            });
+
+        let metadata = catalog_model.and_then(|m| m.metadata.as_ref());
+        let pricing = metadata.and_then(|meta| meta.pricing.as_ref());
+        let limits = metadata.and_then(|meta| meta.limits.as_ref());
+        let capabilities = metadata.and_then(|meta| meta.capabilities.as_ref());
+        let is_unknown = metadata.is_some_and(|m| m.is_unknown_pricing());
+        let is_free = metadata.is_some_and(|m| m.is_free_pricing());
+
+        let mut card = div()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .mt_1()
+            .mb_1()
+            .rounded(px(6.))
+            .bg(content(0.04))
+            .text_size(px(11.))
+            .text_color(content(0.85));
+
+        // 1. Pricing row
+        if is_unknown {
+            let source_label = pricing
+                .and_then(|p| p.source.as_deref())
+                .unwrap_or("catalog");
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(content(0.65))
+                            .child("Pricing: unknown"),
+                    )
+                    .child(
+                        div()
+                            .text_color(content(0.45))
+                            .text_size(px(10.))
+                            .child(source_label.to_string()),
+                    ),
+            );
+        } else if is_free {
+            let source_label = pricing
+                .and_then(|p| p.source.as_deref())
+                .unwrap_or("catalog");
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(accent_color())
+                            .child("Free"),
+                    )
+                    .child(
+                        div()
+                            .text_color(content(0.45))
+                            .text_size(px(10.))
+                            .child(source_label.to_string()),
+                    ),
+            );
+        } else if let Some(p) = pricing {
+            let fmt_rate = |rate: f64| {
+                if rate == 0.0 {
+                    "$0".to_string()
+                } else if rate < 0.01 {
+                    format!("${rate:.4}")
+                } else {
+                    format!("${rate:.2}")
+                }
+            };
+            let mut price_parts = Vec::new();
+            if let Some(inp) = p.input {
+                price_parts.push(format!("{}/M in", fmt_rate(inp)));
+            }
+            if let Some(out) = p.output {
+                price_parts.push(format!("{}/M out", fmt_rate(out)));
+            }
+            if let Some(cr) = p.cache_read {
+                price_parts.push(format!("{}/M cache read", fmt_rate(cr)));
+            }
+            if let Some(cw) = p.cache_write {
+                price_parts.push(format!("{}/M cache write", fmt_rate(cw)));
+            }
+            if !price_parts.is_empty() {
+                let source_label = p.source.as_deref().unwrap_or("catalog");
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(price_parts.join(" · ")),
+                        )
+                        .child(
+                            div()
+                                .text_color(content(0.45))
+                                .text_size(px(10.))
+                                .child(source_label.to_string()),
+                        ),
+                );
+            }
+        }
+
+        // 2. Limits & Capabilities row
+        let mut limit_parts = Vec::new();
+        if let Some(l) = limits {
+            if let Some(ctx) = l.context {
+                if ctx >= 1_000_000 {
+                    limit_parts.push(format!("{}M context", ctx / 1_000_000));
+                } else if ctx >= 1_000 {
+                    limit_parts.push(format!("{}k context", ctx / 1_000));
+                } else {
+                    limit_parts.push(format!("{ctx} context"));
+                }
+            }
+            if let Some(out) = l.output {
+                if out >= 1_000 {
+                    limit_parts.push(format!("{}k max output", out / 1_000));
+                } else {
+                    limit_parts.push(format!("{out} max output"));
+                }
+            }
+        }
+
+        let mut badges = Vec::new();
+        if let Some(c) = capabilities {
+            if c.vision {
+                badges.push("Vision");
+            }
+            if c.tools {
+                badges.push("Tools");
+            }
+            if c.reasoning {
+                badges.push("Reasoning");
+            }
+            for custom in &c.custom {
+                badges.push(custom.as_str());
+            }
+        }
+
+        if !limit_parts.is_empty() || !badges.is_empty() {
+            let mut row = div().flex().items_center().flex_wrap().gap_2();
+            if !limit_parts.is_empty() {
+                row = row.child(
+                    div()
+                        .text_color(content(0.7))
+                        .child(limit_parts.join(" · ")),
+                );
+            }
+            for badge in badges {
+                row = row.child(
+                    div()
+                        .px_1()
+                        .rounded(px(3.))
+                        .bg(content(0.08))
+                        .text_color(content(0.9))
+                        .text_size(px(10.))
+                        .child(badge.to_string()),
+                );
+            }
+            card = card.child(row);
+        }
+
+        // 3. Benchmarks
+        if !benchmarks.is_empty() {
+            let mut bench_list = div().flex_col().gap_0p5();
+            for b in benchmarks.iter().take(3) {
+                let mut prov = b.source.clone();
+                if let Some(d) = &b.date {
+                    prov.push_str(&format!(", {d}"));
+                }
+                if let Some(m) = &b.method {
+                    prov.push_str(&format!(", {m}"));
+                }
+                bench_list = bench_list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().child(format!("{}: {:.1}", b.metric, b.score)))
+                        .child(
+                            div()
+                                .text_color(content(0.45))
+                                .text_size(px(10.))
+                                .child(prov),
+                        ),
+                );
+            }
+            card = card.child(bench_list);
+        }
+
+        // 4. Measured Generation Speed (Clearly Local Observation)
+        let speed_row =
+            if let Some(speed) = measured_speed {
+                let speed_text = if let (Some(gen_tps), Some(ttft)) = (
+                    speed.generation_tokens_per_second,
+                    speed.average_ttft_millis,
+                ) {
+                    format!(
+                        "{:.1} tok/s gen (TTFT {}ms) · {:.1} tok/s end-to-end",
+                        gen_tps, ttft, speed.tokens_per_second
+                    )
+                } else {
+                    let ttft = speed
+                        .average_ttft_millis
+                        .map(|ms| format!(" · first token {ms}ms"))
+                        .unwrap_or_default();
+                    format!("{:.1} tok/s end to end{ttft}", speed.tokens_per_second)
+                };
+                div()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(accent_color())
+                                    .child(speed_text),
+                            )
+                            .child(div().text_color(content(0.45)).text_size(px(10.)).child(
+                                format!(
+                                    "{} runs · {} tokens",
+                                    speed.sample_count, speed.total_tokens
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_color(content(0.4))
+                            .text_size(px(9.5))
+                            .child("Account-scoped local observation (not an external benchmark)"),
+                    )
+            } else {
+                div()
+                    .text_color(content(0.45))
+                    .text_size(px(10.))
+                    .child("Local speed: No runs recorded yet on this account")
+            };
+        card = card.child(speed_row);
+
+        // 5. Explicit Model Check (OMP configured binary probe JSON mode)
+        if kind == Kind::Omp && self.remote_project.is_none() {
+            let check_status = self.model_checks.get(id_str);
+            let selector = id_str.to_string();
+            let check_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt_1()
+                .mt_0p5()
+                .border_t_1()
+                .border_color(content(0.06));
+
+            let (status_elem, action_btn) = match check_status {
+                Some(ModelCheckStatus::Checking) => (
+                    div()
+                        .text_color(content(0.6))
+                        .text_size(px(10.5))
+                        .child("Checking model connectivity…"),
+                    Some("Cancel"),
+                ),
+                Some(ModelCheckStatus::Success { latency_ms }) => (
+                    div()
+                        .text_color(accent_color())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_size(px(10.5))
+                        .child(format!("✓ Probe OK ({latency_ms}ms)")),
+                    Some("Re-check"),
+                ),
+                Some(ModelCheckStatus::Failed { error }) => (
+                    div()
+                        .text_color(content(0.6))
+                        .text_size(px(10.5))
+                        .child(format!("✗ Probe failed: {error}")),
+                    Some("Retry"),
+                ),
+                None => (
+                    div()
+                        .text_color(content(0.5))
+                        .text_size(px(10.5))
+                        .child("Check with OMP · sends a small model request"),
+                    Some("Check model"),
+                ),
+            };
+
+            let mut row = check_row.child(status_elem);
+            if let Some(btn_label) = action_btn {
+                let sel = selector.clone();
+                row = row.child(
+                    div()
+                        .id(gpui::ElementId::Name(
+                            format!("model-check-btn-{selector}").into(),
+                        ))
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(content(0.08))
+                        .hover(|s| s.bg(content(0.14)))
+                        .text_size(px(10.5))
+                        .text_color(content(0.9))
+                        .child(btn_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(cancel) = this.model_check_cancellations.get(&sel) {
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                this.run_model_check(kind, sel.clone(), cx);
+                            }
+                        })),
+                );
+            }
+            card = card.child(row);
+            if let Some(at) = self
+                .model_check_times
+                .get(id_str)
+                .and_then(|at| chrono::DateTime::from_timestamp_millis(*at as i64))
+            {
+                card = card.child(div().text_size(px(9.5)).text_color(content(0.45)).child(
+                    format!(
+                        "Checked {}",
+                        at.with_timezone(&chrono::Local).format("%d %b %H:%M:%S")
+                    ),
+                ));
+            }
+        }
+
+        card.into_any_element()
+    }
 }
 impl Render for ModelList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -975,14 +1527,14 @@ impl Render for ModelList {
                 let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
                 let (star_kind, star_id) = (entry.kind, entry.id.clone());
                 let row_group: SharedString = format!("model-row-{ix}").into();
-                div()
+                let model_key = format!("{}:{}", entry.kind.id(), entry.id.as_deref().unwrap_or("default"));
+                let is_expanded = self.expanded_model.as_deref() == Some(&model_key);
+                let mut row = div()
                     .id(("model-row", ix))
                     .group(row_group.clone())
                     .flex_shrink_0()
-                    .h(px(32.))
+                    .flex_col()
                     .rounded(px(8.))
-                    .flex()
-                    .items_center()
                     .text_size(px(13.))
                     .text_color(content(if entry.enabled { 1. } else { 0.3 }))
                     .when(highlighted, |d| d.bg(content(0.1)))
@@ -994,7 +1546,12 @@ impl Render for ModelList {
                             this.highlighted = ix;
                             cx.notify();
                         }
-                    }))
+                    }));
+
+                let header = div()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
                     .child(
                         div()
                             .id(("model-option", ix))
@@ -1024,6 +1581,33 @@ impl Render for ModelList {
                                     .child(entry.name.clone()),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx))),
+                    )
+                    .child(
+                        div()
+                            .id(("model-details-toggle", ix))
+                            .role(Role::Button)
+                            .aria_label(if is_expanded { "Collapse model details" } else { "Expand model details" })
+                            .cursor_pointer()
+                            .size(px(24.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(if is_expanded { "chevron-down" } else { "chevron-right" }, 12.)
+                                    .text_color(content(if is_expanded { 0.85 } else { 0.4 })),
+                            )
+                            .on_click(cx.listener({
+                                let model_key = model_key.clone();
+                                move |this, _, _, cx| {
+                                    this.expanded_model = if this.expanded_model.as_deref() == Some(&model_key) {
+                                        None
+                                    } else {
+                                        Some(model_key.clone())
+                                    };
+                                    cx.notify();
+                                }
+                            })),
                     )
                     .child(
                         div()
@@ -1060,8 +1644,13 @@ impl Render for ModelList {
                                 .justify_center()
                                 .child(icon("check-2", 14.).text_color(content(0.55))),
                         )
-                    })
-                    .into_any()
+                    });
+
+                row = row.child(header);
+                if is_expanded {
+                    row = row.child(self.render_model_details(entry.kind, entry.id.as_deref(), cx));
+                }
+                row.into_any()
             })
             .collect();
         div()
@@ -1229,14 +1818,18 @@ impl ModelList {
                 let current = entry.kind == self.provider && entry.id == self.current;
                 let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
                 let (star_kind, star_id) = (entry.kind, entry.id.clone());
-                div()
+                let model_key = format!(
+                    "{}:{}",
+                    entry.kind.id(),
+                    entry.id.as_deref().unwrap_or("default")
+                );
+                let is_expanded = self.expanded_model.as_deref() == Some(&model_key);
+                let mut row = div()
                     .id(("quick-model", ix))
                     .group("quick-model-row")
                     .flex_shrink_0()
-                    .h(px(32.))
+                    .flex_col()
                     .rounded(px(8.))
-                    .flex()
-                    .items_center()
                     .when(highlighted, |d| d.bg(content(0.1)))
                     .when(!highlighted, |d| d.hover(|s| s.bg(content(0.06))))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1244,7 +1837,12 @@ impl ModelList {
                             this.highlighted = ix;
                             cx.notify();
                         }
-                    }))
+                    }));
+
+                let header = div()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
                     .child(
                         div()
                             .id(("quick-model-option", ix))
@@ -1271,6 +1869,45 @@ impl ModelList {
                     )
                     .child(
                         div()
+                            .id(("quick-model-details-toggle", ix))
+                            .role(Role::Button)
+                            .aria_label(if is_expanded {
+                                "Collapse model details"
+                            } else {
+                                "Expand model details"
+                            })
+                            .cursor_pointer()
+                            .size(px(24.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(
+                                    if is_expanded {
+                                        "chevron-down"
+                                    } else {
+                                        "chevron-right"
+                                    },
+                                    12.,
+                                )
+                                .text_color(content(if is_expanded { 0.85 } else { 0.4 })),
+                            )
+                            .on_click(cx.listener({
+                                let model_key = model_key.clone();
+                                move |this, _, _, cx| {
+                                    this.expanded_model =
+                                        if this.expanded_model.as_deref() == Some(&model_key) {
+                                            None
+                                        } else {
+                                            Some(model_key.clone())
+                                        };
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
                             .id(("quick-model-star", ix))
                             .role(Role::Button)
                             .aria_label(favorite_label(starred, &entry.name))
@@ -1289,8 +1926,13 @@ impl ModelList {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_favorite(star_kind, star_id.clone(), cx)
                             })),
-                    )
-                    .into_any_element()
+                    );
+
+                row = row.child(header);
+                if is_expanded {
+                    row = row.child(self.render_model_details(entry.kind, entry.id.as_deref(), cx));
+                }
+                row.into_any_element()
             })
             .collect();
         let tabs: Vec<ModelTab> = std::iter::once(ModelTab::Favorites)

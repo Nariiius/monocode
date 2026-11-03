@@ -1,6 +1,6 @@
 //! Local, read-only provider history discovery. The index is disposable; provider
 //! transcripts and native conversation bindings remain authoritative.
-mod readers;
+pub(crate) mod readers;
 
 use crate::{accounts, provider::Kind, store::Store, transcript::Transcript};
 use rusqlite::{params, Connection, OpenFlags};
@@ -616,7 +616,9 @@ pub fn refresh_chat(chat: &Chat) -> Result<Chat, String> {
     let flag = AtomicBool::new(false);
     let source = &chat.binding.source;
     let candidates = readers::candidates(source, &flag)?;
-    let path_hint = if matches!(source.harness.as_str(), "omp" | "pi") {
+    let path_hint = if matches!(source.harness.as_str(), "omp" | "pi")
+        && Path::new(&chat.binding.resume_id).is_absolute()
+    {
         Some(PathBuf::from(&chat.binding.resume_id))
     } else {
         None
@@ -632,6 +634,25 @@ pub fn refresh_chat(chat: &Chat) -> Result<Chat, String> {
         }
     }
     Err("The original provider history no longer exists; no new chat was created".into())
+}
+
+/// Inspect a saved child transcript without indexing it as an ordinary chat.
+pub fn preview_auxiliary(source: &Source, path: &Path) -> Result<Chat, String> {
+    if !matches!(source.harness.as_str(), "omp" | "pi" | "claude" | "codex") {
+        return Err("This provider does not expose readable saved child transcripts".into());
+    }
+    let root = source.root.canonicalize().map_err(err)?;
+    let path = path.canonicalize().map_err(err)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if !path.starts_with(&root)
+        || !(name.ends_with(".jsonl")
+            || name.ends_with(".jsonl.gz")
+            || name.ends_with(".jsonl.zst"))
+    {
+        return Err("The child transcript must be a JSONL file inside its provider home".into());
+    }
+    readers::auxiliary(source, &path, &AtomicBool::new(false))?
+        .ok_or("No readable child messages were saved".into())
 }
 
 #[cfg(test)]

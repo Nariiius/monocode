@@ -1,37 +1,33 @@
-//! Dragging a project space sideways reorders the projects. The other spaces
-//! step aside as the dragged one passes them, and holding the drag past
-//! either end of the strip pages the five visible spaces along.
+//! Project spaces reorder across wrapped rows. Holding a drag at the top or
+//! bottom scrolls the two-row viewport to reach the rest of the projects.
+use super::project_spaces::{STRIP_PADDING, SpaceLayout};
 use super::*;
+use gpui::point;
 use std::time::Duration;
 
-/// How long a drag rests past the strip's edge before each page turn.
-const EDGE_PAGE_DELAY: Duration = Duration::from_millis(350);
-/// The strip's `gap_1` between spaces.
-const SPACE_GAP: f32 = 4.;
+const EDGE_SCROLL_DELAY: Duration = Duration::from_millis(50);
+const EDGE_SCROLL_STEP: f32 = 6.;
+const EDGE_SCROLL_MARGIN: f32 = 6.;
 
 pub(super) struct SpaceDrag {
     path: String,
     from: usize,
     to: usize,
-    origin: Pixels,
-    pointer: Pixels,
+    origin: Point<Pixels>,
+    pointer: Point<Pixels>,
     /// Where the press landed inside the dragged space.
-    grab: Pixels,
-    strip: Bounds<Pixels>,
-    /// One space's width plus the gap after it.
-    step: f32,
+    grab: Point<Pixels>,
     active: bool,
-    paging: bool,
+    scrolling: bool,
 }
 
 #[derive(Default)]
 pub(super) struct SpaceReorder {
     drag: Option<SpaceDrag>,
     skip_click: bool,
-    /// Counts drags so a page timer stops once its own drag has ended.
+    /// Counts drags so a scroll timer stops once its own drag has ended.
     generation: usize,
-    /// The strip the spaces are laid out in.
-    pub(super) strip: AnchorSlot,
+    pub(super) scroll: ScrollHandle,
 }
 
 impl SpaceReorder {
@@ -49,14 +45,17 @@ impl SpaceReorder {
     }
     /// How far the dragged space sits from its slot, `ix` places into the
     /// order, so it stays under the pointer. Every other space sits in its slot.
-    pub(super) fn offset(&self, path: &str, ix: usize, first: usize) -> f32 {
+    pub(super) fn offset(&self, path: &str, ix: usize, layout: SpaceLayout) -> Point<Pixels> {
         self.drag
             .as_ref()
             .filter(|drag| drag.active && drag.path == path)
-            .map_or(0., |drag| {
-                let slot = drag.strip.left().as_f32() + (ix as f32 - first as f32) * drag.step;
-                (drag.pointer - drag.grab).as_f32() - slot
+            .map_or(point(px(0.), px(0.)), |drag| {
+                let slot = self.scroll.bounds().origin + self.scroll.offset() + layout.slot(ix);
+                drag.pointer - drag.grab - slot
             })
+    }
+    pub(super) fn active(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.active)
     }
     pub(super) fn dragging(&self, path: &str) -> bool {
         self.drag
@@ -73,31 +72,30 @@ impl Shell {
     pub(super) fn start_space_drag(&mut self, path: &str, event: &MouseDownEvent) {
         self.space_reorder.skip_click = false;
         let projects = &self.workspace.projects;
-        let (Some(from), Some(strip)) = (
-            projects.iter().position(|p| p == path),
-            self.space_reorder.strip.get(),
-        ) else {
+        let Some(from) = projects.iter().position(|p| p == path) else {
             return;
         };
-        if projects.len() < 2 {
+        let strip = self.space_reorder.scroll.bounds();
+        let width = if strip.size.width > px(0.) {
+            strip.size.width.as_f32()
+        } else {
+            (self.workspace.sidebar_width - 2. * STRIP_PADDING).max(0.)
+        };
+        if projects.len() < 2 || width <= 0. {
             return;
         }
-        let count = projects.len().min(5) as f32;
-        let width = (strip.size.width.as_f32() - SPACE_GAP * (count - 1.)) / count;
-        let step = width + SPACE_GAP;
-        let left = strip.left().as_f32() + (from as f32 - self.spaces_start as f32) * step;
+        let layout = SpaceLayout::new(width, projects.len());
+        let slot = strip.origin + self.space_reorder.scroll.offset() + layout.slot(from);
         self.space_reorder.generation += 1;
         self.space_reorder.drag = Some(SpaceDrag {
             path: path.into(),
             from,
             to: from,
-            origin: event.position.x,
-            pointer: event.position.x,
-            grab: event.position.x - px(left),
-            strip,
-            step,
+            origin: event.position,
+            pointer: event.position,
+            grab: event.position - slot,
             active: false,
-            paging: false,
+            scrolling: false,
         });
     }
 
@@ -115,8 +113,9 @@ impl Shell {
             return;
         }
         let drag = self.space_reorder.drag.as_mut().unwrap();
-        drag.pointer = event.position.x;
-        if !drag.active && (drag.pointer - drag.origin).abs() < px(5.) {
+        drag.pointer = event.position;
+        let delta = drag.pointer - drag.origin;
+        if !drag.active && delta.x.abs().max(delta.y.abs()) < px(5.) {
             return;
         }
         if !drag.active {
@@ -127,19 +126,21 @@ impl Shell {
         }
         self.space_reorder.skip_click = true;
         self.retarget_space_drag();
+        let edge = self.space_drag_edge();
         let drag = self.space_reorder.drag.as_mut().unwrap();
-        if Self::space_drag_edge(drag) != 0 && !drag.paging {
-            drag.paging = true;
+        if edge != 0 && !drag.scrolling {
+            drag.scrolling = true;
             let generation = self.space_reorder.generation;
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(EDGE_PAGE_DELAY).await;
-                    let paging = this
+                    cx.background_executor().timer(EDGE_SCROLL_DELAY).await;
+                    let scrolling = this
                         .update(cx, |this, cx| {
-                            this.space_reorder.generation == generation && this.page_space_drag(cx)
+                            this.space_reorder.generation == generation
+                                && this.scroll_space_drag(cx)
                         })
                         .unwrap_or(false);
-                    if !paging {
+                    if !scrolling {
                         break;
                     }
                 }
@@ -149,49 +150,61 @@ impl Shell {
         self.invalidate_chrome(cx);
     }
 
-    /// -1 or 1 while the pointer is held past the strip's start or end.
-    fn space_drag_edge(drag: &SpaceDrag) -> isize {
-        if drag.pointer < drag.strip.left() {
+    /// -1 or 1 near the top or bottom; horizontal movement only changes slots.
+    fn space_drag_edge(&self) -> isize {
+        let Some(drag) = self.space_reorder.drag.as_ref().filter(|drag| drag.active) else {
+            return 0;
+        };
+        let strip = self.space_reorder.scroll.bounds();
+        if drag.pointer.y < strip.top() + px(EDGE_SCROLL_MARGIN) {
             -1
-        } else if drag.pointer > drag.strip.right() {
+        } else if drag.pointer.y > strip.bottom() - px(EDGE_SCROLL_MARGIN) {
             1
         } else {
             0
         }
     }
 
-    /// Turns one page towards the edge the drag is held past. Returns whether
-    /// the drag is still waiting at an edge.
-    fn page_space_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.space_reorder.drag.as_mut().filter(|drag| drag.active) else {
-            return false;
+    fn scroll_space_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let edge = self.space_drag_edge();
+        let scroll = &self.space_reorder.scroll;
+        let width = if scroll.bounds().size.width > px(0.) {
+            scroll.bounds().size.width.as_f32()
+        } else {
+            (self.workspace.sidebar_width - 2. * STRIP_PADDING).max(0.)
         };
-        let edge = Self::space_drag_edge(drag);
-        if edge == 0 {
-            drag.paging = false;
+        let layout = SpaceLayout::new(width, self.workspace.projects.len());
+        let before = scroll.offset();
+        let next =
+            (before.y - px(edge as f32 * EDGE_SCROLL_STEP)).clamp(px(-layout.max_scroll()), px(0.));
+        if edge == 0 || next == before.y {
+            if let Some(drag) = self.space_reorder.drag.as_mut() {
+                drag.scrolling = false;
+            }
             return false;
         }
-        let last = self.workspace.projects.len().saturating_sub(5);
-        let next = self.spaces_start.saturating_add_signed(edge).min(last);
-        if next != self.spaces_start {
-            self.spaces_start = next;
-            self.retarget_space_drag();
-            self.invalidate_chrome(cx);
-        }
+        scroll.set_offset(point(px(0.), next));
+        self.retarget_space_drag();
+        self.invalidate_chrome(cx);
         true
     }
 
-    /// Points the drag at the visible slot nearest to the dragged space.
-    fn retarget_space_drag(&mut self) {
+    /// Resolve both coordinates in content space, so scrolling and row changes
+    /// use the same slots as the grid and a short last row stays reachable.
+    pub(super) fn retarget_space_drag(&mut self) {
         let len = self.workspace.projects.len();
-        let first = self.spaces_start;
-        let Some(drag) = self.space_reorder.drag.as_mut() else {
+        let scroll = &self.space_reorder.scroll;
+        let Some(drag) = self.space_reorder.drag.as_mut().filter(|drag| drag.active) else {
             return;
         };
-        let count = len.min(5);
-        let left = (drag.pointer - drag.grab - drag.strip.left()).as_f32();
-        let slot = (left / drag.step).round().clamp(0., count as f32 - 1.) as usize;
-        drag.to = (first + slot).min(len - 1);
+        let width = if scroll.bounds().size.width > px(0.) {
+            scroll.bounds().size.width.as_f32()
+        } else {
+            (self.workspace.sidebar_width - 2. * STRIP_PADDING).max(0.)
+        };
+        let layout = SpaceLayout::new(width, len);
+        drag.to =
+            layout.target(drag.pointer - drag.grab - scroll.bounds().origin - scroll.offset());
     }
 
     pub(super) fn finish_space_drag(&mut self, cx: &mut Context<Self>) {
@@ -243,7 +256,6 @@ mod tests {
                 shell.workspace.classic_layout = false;
                 shell.workspace.projects = PROJECTS.map(str::to_owned).to_vec();
                 shell.workspace.project = "/work/a".into();
-                shell.spaces_start = 0;
                 shell.invalidate_chrome(cx);
                 cx.notify();
             })
@@ -334,33 +346,111 @@ mod tests {
     }
 
     #[gpui::test]
-    fn holding_a_drag_past_the_end_pages_along(cx: &mut TestAppContext) {
+    fn holding_a_drag_at_the_bottom_edge_scrolls_along(cx: &mut TestAppContext) {
         let (window, mut visual) = spaces(cx);
         let visual = &mut visual;
-        let from = space(visual, 4).center();
-        let strip = window
-            .update(visual, |shell, _, _| {
-                shell.space_reorder.strip.get().unwrap()
+        window
+            .update(visual, |shell, _, cx| {
+                // More than two rows even at the widest sidebar used here.
+                shell.workspace.projects = (0..30).map(|i| format!("/work/{i}")).collect();
+                shell.workspace.project = "/work/0".into();
+                shell.invalidate_chrome(cx);
+                cx.notify();
             })
             .unwrap();
-        let past = point(strip.right() + px(12.), from.y);
+        visual.run_until_parked();
+        let from = space(visual, 0).center();
+        let strip = window
+            .update(visual, |shell, _, _| shell.space_reorder.scroll.bounds())
+            .unwrap();
+        // Stay inside the test window so the pointer event reaches the root.
+        let bottom = point(from.x, strip.bottom() - px(2.));
         visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
-        visual.simulate_mouse_move(past, MouseButton::Left, Modifiers::default());
-        for _ in 0..2 {
-            visual.executor().advance_clock(super::EDGE_PAGE_DELAY);
+        visual.simulate_mouse_move(bottom, MouseButton::Left, Modifiers::default());
+        for _ in 0..5 {
+            visual.executor().advance_clock(super::EDGE_SCROLL_DELAY);
             visual.run_until_parked();
         }
         window
-            .update(visual, |shell, _, _| assert_eq!(shell.spaces_start, 2))
+            .update(visual, |shell, _, _| {
+                assert!(
+                    shell.space_reorder.scroll.offset().y < px(0.),
+                    "holding a drag at the bottom edge scrolls the viewport: bounds={:?}, max={:?}, drag={:?}, edge={}",
+                    shell.space_reorder.scroll.bounds(),
+                    shell.space_reorder.scroll.max_offset(),
+                    shell.space_reorder.drag.as_ref().map(|drag|(drag.active,drag.scrolling,drag.pointer)),
+                    shell.space_drag_edge()
+                );
+            })
             .unwrap();
-        visual.simulate_mouse_up(past, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_up(bottom, MouseButton::Left, Modifiers::default());
         visual.run_until_parked();
+    }
+
+    #[test]
+    fn pure_drag_reordering_and_click_suppression() {
+        let projects = vec![
+            "/work/0".into(),
+            "/work/1".into(),
+            "/work/2".into(),
+            "/work/3".into(),
+            "/work/4".into(),
+            "/work/5".into(),
+            "/work/6".into(),
+        ];
+        let mut reorder = super::SpaceReorder::default();
+        assert_eq!(reorder.order(&projects), projects);
+
+        // Active drag moving 0 to 4
+        reorder.drag = Some(super::SpaceDrag {
+            path: "/work/0".into(),
+            from: 0,
+            to: 4,
+            origin: point(px(0.), px(0.)),
+            pointer: point(px(100.), px(0.)),
+            grab: point(px(0.), px(0.)),
+            active: true,
+            scrolling: false,
+        });
+        let ordered = reorder.order(&projects);
         assert_eq!(
-            projects(window, visual),
-            [
-                "/work/a", "/work/b", "/work/c", "/work/d", "/work/f", "/work/g", "/work/e"
+            ordered,
+            vec![
+                "/work/1", "/work/2", "/work/3", "/work/4", "/work/0", "/work/5", "/work/6"
             ]
         );
+
+        // Drag moving backward 5 to 1
+        let drag = reorder.drag.as_mut().unwrap();
+        drag.path = "/work/5".into();
+        drag.from = 5;
+        drag.to = 1;
+        let ordered = reorder.order(&projects);
+        assert_eq!(
+            ordered,
+            vec![
+                "/work/0", "/work/5", "/work/1", "/work/2", "/work/3", "/work/4", "/work/6"
+            ]
+        );
+
+        // Drag moving beyond end clamps to length
+        let drag = reorder.drag.as_mut().unwrap();
+        drag.path = "/work/1".into();
+        drag.from = 1;
+        drag.to = 100;
+        let ordered = reorder.order(&projects);
+        assert_eq!(
+            ordered,
+            vec![
+                "/work/0", "/work/2", "/work/3", "/work/4", "/work/5", "/work/6", "/work/1"
+            ]
+        );
+
+        // Click suppression
+        assert!(!reorder.take_click());
+        reorder.skip_click = true;
+        assert!(reorder.take_click());
+        assert!(!reorder.take_click());
     }
 
     #[gpui::test]

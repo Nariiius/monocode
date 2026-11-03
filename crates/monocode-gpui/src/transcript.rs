@@ -11,8 +11,11 @@ mod links;
 mod live_phase;
 mod mascot;
 mod measurements;
+mod monitor;
 mod mono_divider;
+mod navigation;
 mod outline;
+pub(crate) use monitor::MonitoredAgent;
 pub(crate) mod phases;
 mod provider_switch;
 mod remote_plans;
@@ -804,6 +807,7 @@ pub(crate) struct TranscriptView {
     started: Option<std::time::Instant>,
     elapsed: HashMap<usize, std::time::Duration>,
     outline: outline::Outline,
+    browse: navigation::Browse,
     pub(crate) list: ListState,
     pub(crate) rendered: usize,
     pub(crate) render_passes: usize,
@@ -1393,18 +1397,13 @@ impl TranscriptView {
                     && monocode_core::provider::supports_rewind(
                         monocode_core::provider::Kind::from_id(&self.provider),
                     )
-                    && start >= base
-                    && self
-                        .source
-                        .iter()
-                        .rposition(|row| row.first && row.role == "user")
-                        == Some(start),
+                    && start >= base,
                 |d| {
                     d.child(
                         response_actions::button(
                             start,
                             "edit-last-message",
-                            "Edit last message",
+                            "Edit message and rewind later turns",
                             "pencil",
                             false,
                         )
@@ -2631,6 +2630,7 @@ impl TranscriptView {
             started: None,
             elapsed: HashMap::new(),
             outline: outline::Outline::default(),
+            browse: navigation::Browse::default(),
             list: {
                 // The trailing item holds the viewport's bottom padding and,
                 // after a send, the unused part of the current turn's min-height.
@@ -4752,7 +4752,17 @@ impl TranscriptView {
             }
             self.phase_layouts.insert(group, layout);
         }
-        self.row_body(ix, true, window, cx)
+        let selected = self.browse_row(ix);
+        let body = self.row_body(ix, true, window, cx);
+        if selected {
+            div()
+                .w_full()
+                .bg(accent_color().opacity(0.06))
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        }
     }
     fn windowed_phase(&self, group: usize) -> bool {
         self.windowed_phases.contains(&group)

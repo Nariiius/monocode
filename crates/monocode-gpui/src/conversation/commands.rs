@@ -9,6 +9,27 @@ impl Conversation {
     /// A rejected command keeps its draft and attachments intact.
     pub(super) fn handle_local_command(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.input.read(cx).content.trim().to_owned();
+        if text == "/duplicate" || text == "/duplicate-context" {
+            if !self.input.read(cx).is_composing() {
+                if text == "/duplicate-context" {
+                    self.duplicate_session_as_context(cx);
+                } else {
+                    self.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx);
+                }
+                if self.fork_pending {
+                    self.input.update(cx, |input, cx| {
+                        input.take(cx);
+                    });
+                }
+            }
+            return true;
+        }
+        if let Some(request) = monocode_core::composer::consume_command(&text, "goal") {
+            if !self.input.read(cx).is_composing() {
+                self.goal_command(request, cx);
+            }
+            return true;
+        }
         if text.eq_ignore_ascii_case("/mcp") {
             if self.input.read(cx).is_composing() {
                 return true;
@@ -74,7 +95,7 @@ impl Conversation {
             self.defer_history_action(|this, cx| this.compact_context(cx), cx);
             return;
         }
-        if self.editing_last_turn.pending()
+        if (self.fork_pending || self.editing_last_turn.pending())
             || self.stopping
             || self.attaching
             || self.input.read(cx).is_composing()

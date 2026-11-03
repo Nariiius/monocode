@@ -14,6 +14,7 @@ impl Shell {
             AppView::Inbox => "Inbox",
             AppView::Notes => "Notes",
             AppView::Automations => "Automations",
+            AppView::Usage => "Usage",
         })
     }
 
@@ -200,6 +201,10 @@ impl Shell {
             AppView::Notes => self.notes.clone().map(IntoElement::into_any_element),
             AppView::Inbox => self.inbox.clone().map(IntoElement::into_any_element),
             AppView::Automations => self.automations.clone().map(IntoElement::into_any_element),
+            AppView::Usage => self
+                .usage_dashboard
+                .clone()
+                .map(IntoElement::into_any_element),
         }
     }
 
@@ -210,6 +215,10 @@ impl Shell {
             Some(AppView::Automations) => {
                 self.automations.as_ref().map(|view| view.focus_handle(cx))
             }
+            Some(AppView::Usage) => self
+                .usage_dashboard
+                .as_ref()
+                .map(|view| view.focus_handle(cx)),
             None => return false,
         };
         if let Some(focus) = focus {
@@ -352,6 +361,48 @@ impl Shell {
             });
         }
         self.show_app_view(AppView::Automations, window, cx);
+    }
+
+    pub(super) fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        let history_path = locked(&self.store)
+            .ok()
+            .map(|store| store.discovery_data_dir().join("usage-history.sqlite"));
+        let sources = locked(&self.store)
+            .ok()
+            .and_then(|store| monocode_core::session_discovery::default_sources(&store).ok())
+            .unwrap_or_default();
+        if self.usage_dashboard.is_none() {
+            let view = cx.new(|cx| {
+                let mut view = crate::usage_dashboard::UsageDashboardView::new(
+                    history_path.clone(),
+                    self.workspace.project.clone(),
+                    cx,
+                );
+                view.set_sources(sources.clone(), cx);
+                view
+            });
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &crate::usage_dashboard::Event, window, cx| match event {
+                    crate::usage_dashboard::Event::Close => this.close_app_view(window, cx),
+                },
+            ));
+            self.usage_dashboard = Some(view);
+        }
+        if let Some(dashboard) = &self.usage_dashboard {
+            let cwd = self.workspace.project.clone();
+            dashboard.update(cx, |dashboard, cx| {
+                if let Some(path) = history_path {
+                    dashboard.set_history_path(path, cx);
+                }
+                dashboard.set_project(cwd, cx);
+                dashboard.set_sources(sources, cx);
+                dashboard.open_initialize_scan(cx);
+            });
+        }
+        self.show_app_view(AppView::Usage, window, cx);
     }
 
     fn note_to_chat(

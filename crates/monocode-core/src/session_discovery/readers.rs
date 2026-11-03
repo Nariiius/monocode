@@ -30,17 +30,23 @@ fn walk(
         if ty.is_dir() {
             walk(&item.path(), depth - 1, out, cancel)?;
         } else if ty.is_file()
-            && ((item.path().extension().is_some_and(|e| e == "jsonl")
+            && ((item
+                .path()
+                .extension()
+                .is_some_and(|e| e == "jsonl" || e == "json")
                 || item.file_name().to_string_lossy().ends_with(".jsonl.gz")
-                || item.file_name().to_string_lossy().ends_with(".jsonl.zst"))
-                || item.file_name() == "store.db")
+                || item.file_name().to_string_lossy().ends_with(".json.gz")
+                || item.file_name().to_string_lossy().ends_with(".jsonl.zst")
+                || item.file_name().to_string_lossy().ends_with(".json.zst"))
+                || item.file_name() == "store.db"
+                || item.file_name() == "opencode.db")
         {
             out.push(item.path());
         }
     }
     Ok(())
 }
-fn version(p: &Path) -> Result<String, String> {
+pub(crate) fn version(p: &Path) -> Result<String, String> {
     let m = fs::metadata(p).map_err(err)?;
     let mut v = format!(
         "{}:{}",
@@ -82,7 +88,28 @@ fn primary_jsonl(source: &Source, path: &Path) -> bool {
     true
 }
 
-pub(super) fn candidates(
+/// Usage includes billed child/advisor histories that primary chat discovery
+/// intentionally hides. The history index keeps its stricter primary filter.
+pub(crate) fn usage_candidates(
+    source: &Source,
+    cancel: &AtomicBool,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    if !matches!(source.harness.as_str(), "omp" | "pi") {
+        return candidates(source, cancel);
+    }
+    let mut files = Vec::new();
+    walk(&source.root.join("sessions"), 8, &mut files, cancel)?;
+    files
+        .into_iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst")
+        })
+        .map(|path| version(&path).map(|fingerprint| (path, fingerprint)))
+        .collect()
+}
+
+pub(crate) fn candidates(
     source: &Source,
     cancel: &AtomicBool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
@@ -104,6 +131,8 @@ pub(super) fn candidates(
             if p.is_file() {
                 files.push(p);
             }
+            let _ = walk(&source.root.join("storage"), 4, &mut files, cancel);
+            let _ = walk(&source.root.join("sessions"), 4, &mut files, cancel);
         }
         "cursor" => {
             walk(&source.root.join("chats"), 4, &mut files, cancel)?;
@@ -121,7 +150,7 @@ pub(super) fn candidates(
         .map(|p| version(&p).map(|v| (p, v)))
         .collect()
 }
-fn at(v: &Value) -> u64 {
+pub(crate) fn at(v: &Value) -> u64 {
     v.as_u64()
         .or_else(|| {
             v.as_str()
@@ -292,11 +321,35 @@ pub(super) fn read(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<
     match source.harness.as_str() {
         "opencode" => opencode(source, path, cancel),
         "cursor" => cursor(source, path, cancel),
-        _ => jsonl(source, path, cancel).map(|s| s.into_iter().collect()),
+        _ => jsonl(source, path, cancel, false).map(|s| s.into_iter().collect()),
     }
 }
-fn jsonl(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Option<Chat>, String> {
-    if !primary_jsonl(source, path) || path.components().any(|c| c.as_os_str() == "subagents") {
+pub(super) fn auxiliary(
+    source: &Source,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<Chat>, String> {
+    jsonl(source, path, cancel, true)
+}
+pub(crate) fn open_reader(path: &Path) -> Result<Box<dyn BufRead>, String> {
+    let file = fs::File::open(path).map_err(err)?;
+    let input: Box<dyn Read> = match path.extension().and_then(|s| s.to_str()) {
+        Some("gz") => Box::new(flate2::read::GzDecoder::new(file)),
+        Some("zst") => Box::new(zstd::stream::read::Decoder::new(file).map_err(err)?),
+        _ => Box::new(file),
+    };
+    Ok(Box::new(BufReader::new(input)))
+}
+
+fn jsonl(
+    source: &Source,
+    path: &Path,
+    cancel: &AtomicBool,
+    auxiliary: bool,
+) -> Result<Option<Chat>, String> {
+    if !auxiliary
+        && (!primary_jsonl(source, path) || path.components().any(|c| c.as_os_str() == "subagents"))
+    {
         return Ok(None);
     }
     let file = fs::File::open(path).map_err(err)?;
@@ -320,7 +373,7 @@ fn jsonl(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Option<Cha
         }
     }
     let kind = source.harness.as_str();
-    if records.iter().any(|v| v["isSidechain"] == true) && kind == "claude" {
+    if !auxiliary && records.iter().any(|v| v["isSidechain"] == true) && kind == "claude" {
         return Ok(None);
     }
     let updated = fs::metadata(path)
@@ -343,7 +396,7 @@ fn jsonl(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Option<Cha
             } else {
                 &v
             };
-            if p["source"].is_object() || p["source"] == "exec" {
+            if !auxiliary && (p["source"].is_object() || p["source"] == "exec") {
                 return Ok(None);
             }
             id = p["id"].as_str().unwrap_or("").into();
@@ -432,7 +485,7 @@ fn jsonl(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Option<Cha
             updated_at: updated,
         },
         entries,
-        kind == "codex" || path.extension().is_some_and(|e| e == "jsonl"),
+        !auxiliary && (kind == "codex" || path.extension().is_some_and(|e| e == "jsonl")),
     ))
 }
 fn opencode(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {

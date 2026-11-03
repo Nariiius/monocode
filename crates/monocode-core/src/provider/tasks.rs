@@ -38,6 +38,7 @@ impl Protocol {
         match self.request.kind {
             Kind::Codex => self.codex_activity(value, events),
             Kind::Claude => self.claude_activity(value, events),
+            Kind::Pi | Kind::Omp => self.omp_activity(value, events),
             _ => false,
         }
     }
@@ -179,7 +180,7 @@ impl Protocol {
                 .entry(owner.into())
                 .or_insert_with(|| ToolCall::new(owner, "collabAgentToolCall"));
             if tool.panel.is_none() {
-                tool.panel = Some(Panel::Agent(AgentRun::default()));
+                tool.panel = Some(Panel::Agent(Box::default()));
             }
             tool.input = item.to_string();
             if let Some(run) = tool.agent_mut() {
@@ -677,6 +678,674 @@ impl Protocol {
             events,
         );
     }
+    fn resolve_omp_parent(&mut self, child_id: &str, parent_hint: Option<&str>) -> Option<String> {
+        if let Some(parent) = parent_hint {
+            self.activities
+                .owners
+                .insert(child_id.into(), parent.into());
+            let tool = self.tools.entry(parent.into()).or_insert_with(|| {
+                let mut tool = ToolCall::new(parent, "task");
+                tool.panel = Some(Panel::Agent(Box::default()));
+                tool
+            });
+            if tool.panel.is_none() {
+                tool.panel = Some(Panel::Agent(Box::default()));
+            }
+            return Some(parent.into());
+        }
+        if let Some(owner) = self.activities.owners.get(child_id).cloned() {
+            return Some(owner);
+        }
+        let tool = self.tools.entry(child_id.into()).or_insert_with(|| {
+            let mut tool = ToolCall::new(child_id, "task");
+            tool.panel = Some(Panel::Agent(Box::default()));
+            tool
+        });
+        if tool.panel.is_none() {
+            tool.panel = Some(Panel::Agent(Box::default()));
+        }
+        self.activities
+            .owners
+            .insert(child_id.into(), child_id.into());
+        Some(child_id.into())
+    }
+
+    fn omp_subagent_lifecycle(&mut self, payload: &Value, events: &mut Vec<Event>) -> bool {
+        let Some(id) = text(&payload["id"]) else {
+            return true;
+        };
+        let parent_hint = text(&payload["parentToolCallId"])
+            .or_else(|| text(&payload["parentId"]))
+            .or_else(|| text(&payload["parent_id"]));
+        let Some(parent) = self.resolve_omp_parent(id, parent_hint) else {
+            return true;
+        };
+        let Some(tool) = self.tools.get_mut(&parent) else {
+            return true;
+        };
+        let status = text(&payload["status"]).unwrap_or("started");
+        let terminal = matches!(
+            tool.state,
+            ToolState::Completed | ToolState::Failed | ToolState::Cancelled
+        );
+        let new_state = match status {
+            "completed" => Some(ToolState::Completed),
+            "failed" => Some(ToolState::Failed),
+            "aborted" => Some(ToolState::Cancelled),
+            _ => {
+                if !terminal {
+                    Some(ToolState::Running)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(s) = new_state {
+            tool.state = s;
+        }
+        let is_terminal = matches!(
+            tool.state,
+            ToolState::Completed | ToolState::Failed | ToolState::Cancelled
+        );
+        let Some(run) = tool.agent_mut() else {
+            return true;
+        };
+        if !run.ids.iter().any(|existing| existing == id) {
+            run.ids.push(id.into());
+        }
+        run.task_id = Some(id.into());
+        if let Some(parent_id) =
+            parent_hint.or_else(|| self.activities.owners.get(id).map(String::as_str))
+        {
+            run.parent_id = Some(parent_id.into());
+        }
+        if let Some(session_file) =
+            text(&payload["sessionFile"]).or_else(|| text(&payload["sessionId"]))
+        {
+            run.session_id = Some(session_file.into());
+            run.task_path = Some(session_file.into());
+        }
+        if let Some(agent) = text(&payload["agent"]).or_else(|| text(&payload["agentType"])) {
+            run.agent_type = Some(agent.into());
+            if run.name.is_none() {
+                run.name = Some(agent.into());
+            }
+        }
+        if let Some(name) = text(&payload["name"]).or_else(|| text(&payload["agentName"])) {
+            run.name = Some(name.into());
+        }
+        if let Some(model) = text(&payload["model"]).or_else(|| text(&payload["resolvedModel"])) {
+            run.model = Some(model.into());
+        }
+        if let Some(desc) = text(&payload["description"])
+            .or_else(|| text(&payload["task"]))
+            .or_else(|| text(&payload["assignment"]))
+            .or_else(|| text(&payload["objective"]))
+        {
+            if run.brief.is_empty() {
+                run.brief = desc.into();
+            }
+        }
+        if !terminal || matches!(status, "completed" | "failed" | "aborted") {
+            run.status = Some(status.into());
+        }
+        if is_terminal {
+            run.current_tool = None;
+        }
+        events.push(Event::Tool(tool.clone()));
+        true
+    }
+
+    fn omp_subagent_progress(&mut self, payload: &Value, events: &mut Vec<Event>) -> bool {
+        let progress = &payload["progress"];
+        let Some(id) = text(&progress["id"]).or_else(|| text(&payload["id"])) else {
+            return true;
+        };
+        let parent_hint = text(&payload["parentToolCallId"])
+            .or_else(|| text(&payload["parentId"]))
+            .or_else(|| text(&payload["parent_id"]));
+        let Some(parent) = self.resolve_omp_parent(id, parent_hint) else {
+            return true;
+        };
+        let Some(tool) = self.tools.get_mut(&parent) else {
+            return true;
+        };
+        let terminal = matches!(
+            tool.state,
+            ToolState::Completed | ToolState::Failed | ToolState::Cancelled
+        );
+        let status = text(&progress["status"]);
+        if let Some(s) = status.and_then(|s| match s {
+            "completed" => Some(ToolState::Completed),
+            "failed" => Some(ToolState::Failed),
+            "aborted" => Some(ToolState::Cancelled),
+            _ => None,
+        }) {
+            tool.state = s;
+        }
+        let is_terminal = matches!(
+            tool.state,
+            ToolState::Completed | ToolState::Failed | ToolState::Cancelled
+        );
+        let Some(run) = tool.agent_mut() else {
+            return true;
+        };
+        if !run.ids.iter().any(|existing| existing == id) {
+            run.ids.push(id.into());
+        }
+        run.task_id = Some(id.into());
+        if let Some(parent_id) =
+            parent_hint.or_else(|| self.activities.owners.get(id).map(String::as_str))
+        {
+            run.parent_id = Some(parent_id.into());
+        }
+        if let Some(session_file) =
+            text(&payload["sessionFile"]).or_else(|| text(&progress["sessionFile"]))
+        {
+            run.session_id = Some(session_file.into());
+            run.task_path = Some(session_file.into());
+        }
+        if let Some(agent) = text(&payload["agent"]).or_else(|| text(&payload["agentType"])) {
+            run.agent_type = Some(agent.into());
+            if run.name.is_none() {
+                run.name = Some(agent.into());
+            }
+        }
+        if let Some(name) = text(&payload["name"]).or_else(|| text(&payload["agentName"])) {
+            run.name = Some(name.into());
+        }
+        if let Some(model) = text(&progress["resolvedModel"]).or_else(|| text(&payload["model"])) {
+            run.model = Some(model.into());
+        }
+        if let Some(brief) = text(&payload["assignment"])
+            .or_else(|| text(&payload["task"]))
+            .or_else(|| text(&progress["task"]))
+            .or_else(|| text(&progress["description"]))
+        {
+            if run.brief.is_empty() {
+                run.brief = brief.into();
+            }
+        }
+        if let Some(status) = text(&progress["status"]) {
+            if !terminal || matches!(status, "completed" | "failed" | "aborted") {
+                run.status = Some(status.into());
+            }
+        }
+        if let Some(intent) =
+            text(&progress["lastIntent"]).or_else(|| text(&progress["currentToolIntent"]))
+        {
+            run.last_intent = Some(intent.into());
+            if run.thinking.is_none() {
+                run.thinking = Some(intent.into());
+            }
+        }
+        if let Some(tool_name) = text(&progress["currentTool"]) {
+            if !is_terminal {
+                run.current_tool = Some(tool_name.into());
+                let current_step = AgentStep {
+                    id: format!("{id}-current"),
+                    kind: "tool".into(),
+                    text: format!(
+                        "{tool_name} {}",
+                        text(&progress["currentToolArgsKey"])
+                            .or_else(|| text(&progress["currentToolArgs"]))
+                            .unwrap_or("")
+                    )
+                    .trim()
+                    .into(),
+                    state: Some(ToolState::Running),
+                    tool_kind: Some(tool_name.into()),
+                    intent: text(&progress["currentToolIntent"]).map(str::to_owned),
+                    args: text(&progress["currentToolArgs"]).map(str::to_owned),
+                    ..AgentStep::default()
+                };
+                run.upsert(current_step);
+            }
+        }
+        if let Some(count) = progress["toolCount"].as_u64() {
+            run.tool_count = Some(count as usize);
+        }
+        if let Some(dur) = progress["durationMs"].as_u64() {
+            run.duration_ms = Some(dur);
+        }
+        if let Some(cost) = progress["cost"].as_f64() {
+            run.cost = Some(format!("{:.4}", cost));
+        }
+        if let Some(tools) = progress["recentTools"].as_array() {
+            for (idx, item) in tools.iter().enumerate() {
+                let Some(tool_name) = text(&item["tool"]) else {
+                    continue;
+                };
+                let end_ms = item["endMs"].as_u64().unwrap_or(idx as u64);
+                let args_display = text(&item["argsKey"])
+                    .or_else(|| text(&item["args"]))
+                    .unwrap_or("");
+                let is_err = item["isError"].as_bool().unwrap_or(false);
+                let step = AgentStep {
+                    id: format!("{id}-step-{end_ms}"),
+                    kind: "tool".into(),
+                    text: format!("{tool_name} {args_display}").trim().into(),
+                    state: Some(if is_err {
+                        ToolState::Failed
+                    } else {
+                        ToolState::Completed
+                    }),
+                    tool_kind: Some(tool_name.into()),
+                    intent: text(&item["intent"]).map(str::to_owned),
+                    args: text(&item["args"]).map(str::to_owned),
+                    is_error: Some(is_err),
+                    ..AgentStep::default()
+                };
+                run.upsert(step);
+            }
+        }
+        if is_terminal {
+            run.current_tool = None;
+        }
+        events.push(Event::Tool(tool.clone()));
+        true
+    }
+
+    fn omp_subagent_event(&mut self, payload: &Value, events: &mut Vec<Event>) -> bool {
+        let Some(id) = text(&payload["id"]) else {
+            return true;
+        };
+        let event = &payload["event"];
+        let parent_hint = text(&payload["parentToolCallId"]).or_else(|| text(&payload["parentId"]));
+        let Some(parent) = self.resolve_omp_parent(id, parent_hint) else {
+            return true;
+        };
+        let Some(tool) = self.tools.get_mut(&parent) else {
+            return true;
+        };
+        let Some(run) = tool.agent_mut() else {
+            return true;
+        };
+        match event["type"].as_str() {
+            Some("tool_execution_start") => {
+                let step_id = text(&event["toolCallId"]).unwrap_or("tool-start");
+                let tool_name = text(&event["toolName"]).unwrap_or("Tool");
+                run.current_tool = Some(tool_name.into());
+                let step = AgentStep {
+                    id: step_id.into(),
+                    kind: "tool".into(),
+                    text: tool_name.into(),
+                    state: Some(ToolState::Running),
+                    tool_kind: Some(tool_name.into()),
+                    intent: text(&event["intent"]).map(str::to_owned),
+                    args: text(&event["args"])
+                        .map(str::to_owned)
+                        .or_else(|| Some(event["args"].to_string())),
+                    ..AgentStep::default()
+                };
+                run.upsert(step);
+            }
+            Some("tool_execution_update") => {
+                if let Some(step_id) = text(&event["toolCallId"]) {
+                    if let Some(step) = run.steps.iter_mut().find(|s| s.id == step_id) {
+                        step.detail = acp::content_text(&event["partialResult"]);
+                    }
+                }
+            }
+            Some("tool_execution_end") => {
+                let step_id = text(&event["toolCallId"]).unwrap_or("tool-end");
+                let tool_name = text(&event["toolName"]).unwrap_or("Tool");
+                let is_err = event["isError"] == true;
+                let step = AgentStep {
+                    id: step_id.into(),
+                    kind: "tool".into(),
+                    text: tool_name.into(),
+                    state: Some(if is_err {
+                        ToolState::Failed
+                    } else {
+                        ToolState::Completed
+                    }),
+                    tool_kind: Some(tool_name.into()),
+                    is_error: Some(is_err),
+                    detail: acp::content_text(&event["result"]),
+                    ..AgentStep::default()
+                };
+                if run.current_tool.as_deref() == Some(tool_name) {
+                    run.current_tool = None;
+                }
+                run.upsert(step);
+            }
+            Some("message_update") => {
+                let update_event = &event["assistantMessageEvent"];
+                match update_event["type"].as_str() {
+                    Some("thinking_delta") => {
+                        let delta = text(&update_event["delta"])
+                            .or_else(|| text(&update_event["delta"]["text"]))
+                            .unwrap_or("");
+                        if !delta.is_empty() {
+                            let mut current = run.thinking.take().unwrap_or_default();
+                            current.push_str(delta);
+                            crate::tool::tasks::bound(&mut current, 16 * 1024);
+                            run.thinking = Some(current);
+                        }
+                    }
+                    Some("text_delta") => {
+                        let delta = text(&update_event["delta"])
+                            .or_else(|| text(&update_event["delta"]["text"]))
+                            .unwrap_or("");
+                        if !delta.is_empty() {
+                            let step_id = format!("{id}:prose");
+                            let mut prose_text = String::new();
+                            if let Some(existing) = run.steps.iter().find(|s| s.id == step_id) {
+                                prose_text.clone_from(&existing.text);
+                            }
+                            prose_text.push_str(delta);
+                            crate::tool::tasks::bound(&mut prose_text, 16 * 1024);
+                            let step = AgentStep {
+                                id: step_id,
+                                kind: "prose".into(),
+                                text: prose_text,
+                                state: None,
+                                detail: String::new(),
+                                ..AgentStep::default()
+                            };
+                            run.upsert(step);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_end") => {
+                if let Some(content) = event["message"]["content"].as_array() {
+                    let mut text_acc = String::new();
+                    let mut think_acc = String::new();
+                    for part in content {
+                        if part["type"] == "text" {
+                            if let Some(t) = text(&part["text"]) {
+                                text_acc.push_str(t);
+                            }
+                        } else if part["type"] == "thinking" {
+                            if let Some(t) = text(&part["thinking"]) {
+                                think_acc.push_str(t);
+                            }
+                        }
+                    }
+                    if !text_acc.is_empty() {
+                        let step = AgentStep {
+                            id: format!("{id}:prose"),
+                            kind: "prose".into(),
+                            text: text_acc,
+                            state: None,
+                            detail: String::new(),
+                            ..AgentStep::default()
+                        };
+                        run.upsert(step);
+                    }
+                    if !think_acc.is_empty() {
+                        run.thinking = Some(think_acc);
+                    }
+                }
+            }
+            Some("agent_end") => {
+                run.status = Some("completed".into());
+                // Child completion must NEVER finish main turn!
+            }
+            _ => {}
+        }
+        events.push(Event::Tool(tool.clone()));
+        true
+    }
+
+    fn omp_agent_registry_update(&mut self, value: &Value, events: &mut Vec<Event>) -> bool {
+        let items: Vec<&Value> = if let Some(arr) = value["agents"]
+            .as_array()
+            .or_else(|| value["subagents"].as_array())
+        {
+            arr.iter().collect()
+        } else if let Some(arr) = value["payload"].as_array() {
+            arr.iter().collect()
+        } else if value.get("payload").is_some_and(Value::is_object) {
+            vec![&value["payload"]]
+        } else if value.get("id").is_some() {
+            vec![value]
+        } else {
+            return true;
+        };
+
+        for item in items {
+            let Some(id) = text(&item["id"]) else {
+                continue;
+            };
+            let parent_hint = text(&item["parentId"])
+                .or_else(|| text(&item["parent_id"]))
+                .or_else(|| text(&item["parentToolCallId"]));
+            let Some(parent) = self.resolve_omp_parent(id, parent_hint) else {
+                continue;
+            };
+            let Some(tool) = self.tools.get_mut(&parent) else {
+                continue;
+            };
+            let status = text(&item["status"]);
+            if let Some(s) = status.and_then(|s| match s {
+                "completed" => Some(ToolState::Completed),
+                "failed" => Some(ToolState::Failed),
+                "aborted" => Some(ToolState::Cancelled),
+                _ => None,
+            }) {
+                tool.state = s;
+            }
+            let Some(run) = tool.agent_mut() else {
+                continue;
+            };
+            if !run.ids.iter().any(|existing| existing == id) {
+                run.ids.push(id.into());
+            }
+            run.task_id = Some(id.into());
+            if let Some(parent_id) = parent_hint {
+                run.parent_id = Some(parent_id.into());
+            }
+            if let Some(model) = text(&item["model"])
+                .or_else(|| text(&item["resolvedModel"]))
+                .or_else(|| text(&item["history"]["resolvedModel"]))
+            {
+                run.model = Some(model.into());
+            }
+            if let Some(session_id) = text(&item["sessionId"])
+                .or_else(|| text(&item["session_id"]))
+                .or_else(|| text(&item["sessionFile"]))
+            {
+                run.session_id = Some(session_id.into());
+            }
+            if let Some(task_path) = text(&item["taskPath"])
+                .or_else(|| text(&item["task_path"]))
+                .or_else(|| text(&item["agentPath"]))
+                .or_else(|| text(&item["sessionFile"]))
+            {
+                run.task_path = Some(task_path.into());
+            }
+            if let Some(status) = text(&item["status"]) {
+                run.status = Some(status.into());
+            }
+            // state already updated above
+            if let Some(thinking) = text(&item["thinking"])
+                .or_else(|| text(&item["thought"]))
+                .or_else(|| text(&item["statusText"]))
+                .or_else(|| text(&item["activity"]))
+            {
+                run.thinking = Some(thinking.into());
+            }
+            if let Some(agent_type) = text(&item["agent"])
+                .or_else(|| text(&item["agentType"]))
+                .or_else(|| text(&item["displayName"]))
+            {
+                run.agent_type = Some(agent_type.into());
+                if run.name.is_none() {
+                    run.name = Some(agent_type.into());
+                }
+            }
+            if let Some(brief) = text(&item["task"])
+                .or_else(|| text(&item["description"]))
+                .or_else(|| text(&item["brief"]))
+            {
+                if run.brief.is_empty() {
+                    run.brief = brief.into();
+                }
+            }
+            if let Some(steps) = item["steps"].as_array() {
+                for step_val in steps {
+                    if let Some(step_id) = text(&step_val["id"]) {
+                        let step = AgentStep {
+                            id: step_id.into(),
+                            kind: text(&step_val["kind"]).unwrap_or("tool").into(),
+                            text: text(&step_val["text"]).unwrap_or("").into(),
+                            state: text(&step_val["status"]).and_then(state),
+                            detail: text(&step_val["detail"]).unwrap_or("").into(),
+                            tool_kind: text(&step_val["toolKind"]).map(str::to_owned),
+                            intent: text(&step_val["intent"]).map(str::to_owned),
+                            args: text(&step_val["args"]).map(str::to_owned),
+                            is_error: step_val["isError"].as_bool(),
+                            duration_ms: step_val["durationMs"].as_u64(),
+                            ..AgentStep::default()
+                        };
+                        run.upsert(step);
+                    }
+                }
+            }
+            if let Some(recent) = item["recentTools"]
+                .as_array()
+                .or_else(|| item["recent_tools"].as_array())
+            {
+                for (idx, r) in recent.iter().enumerate() {
+                    let Some(tool_name) = text(&r["tool"]) else {
+                        continue;
+                    };
+                    let end_ms = r["endMs"].as_u64().unwrap_or(idx as u64);
+                    let args = text(&r["args"]).unwrap_or("");
+                    let is_err = r["isError"].as_bool().unwrap_or(false);
+                    let step = AgentStep {
+                        id: format!("{id}-tool-{end_ms}"),
+                        kind: "tool".into(),
+                        text: format!("{tool_name} {args}").trim().into(),
+                        state: Some(if is_err {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Completed
+                        }),
+                        tool_kind: Some(tool_name.into()),
+                        intent: text(&r["intent"]).map(str::to_owned),
+                        args: Some(args.into()),
+                        is_error: Some(is_err),
+                        ..AgentStep::default()
+                    };
+                    run.upsert(step);
+                }
+            }
+            events.push(Event::Tool(tool.clone()));
+        }
+        true
+    }
+
+    fn omp_todo_update(&mut self, value: &Value, events: &mut Vec<Event>) -> bool {
+        let data = if value["type"] == "response" {
+            &value["data"]
+        } else if value.get("payload").is_some() {
+            &value["payload"]
+        } else {
+            value
+        };
+        let Some(list) = TaskList::from_value(data) else {
+            return false;
+        };
+        let turn = self.active_turn.as_deref().unwrap_or("current");
+        let id = format!("todo:{turn}");
+        let tool = self
+            .tools
+            .entry(id.clone())
+            .or_insert_with(|| ToolCall::new(&id, "todo"));
+        tool.input = serde_json::to_string(data).unwrap_or_default();
+        tool.panel = Some(Panel::Tasks(list));
+        tool.state = ToolState::Completed;
+        events.push(Event::Tool(tool.clone()));
+        true
+    }
+
+    fn omp_activity(&mut self, value: &Value, events: &mut Vec<Event>) -> bool {
+        let kind = value["type"].as_str().unwrap_or("");
+        match kind {
+            "subagent_lifecycle" => {
+                self.omp_subagent_lifecycle(value.get("payload").unwrap_or(value), events)
+            }
+            "subagent_progress" => {
+                self.omp_subagent_progress(value.get("payload").unwrap_or(value), events)
+            }
+            "subagent_event" => {
+                self.omp_subagent_event(value.get("payload").unwrap_or(value), events)
+            }
+            "agent_registry_update" => self.omp_agent_registry_update(value, events),
+            "todo_update" | "todos_update" | "set_todos" | "user_todo_edit" | "todo" => {
+                self.omp_todo_update(value, events)
+            }
+            "response"
+                if value["command"] == "get_state" && value["data"].get("todoPhases").is_some() =>
+            {
+                self.omp_todo_update(value, events);
+                // This is also the connection handshake. Preserve the task
+                // snapshot, but let pi_frame configure and start the prompt.
+                false
+            }
+            "response" if value["command"] == "set_todos" => self.omp_todo_update(value, events),
+            _ => {
+                if matches!(
+                    kind,
+                    "tool_execution_start" | "tool_execution_update" | "tool_execution_end"
+                ) && matches!(
+                    value["toolName"]
+                        .as_str()
+                        .or_else(|| value["tool"].as_str()),
+                    Some("todo")
+                ) {
+                    let id = text(&value["toolCallId"]).unwrap_or("todo");
+                    let tool = self
+                        .tools
+                        .entry(id.into())
+                        .or_insert_with(|| ToolCall::new(id, "todo"));
+                    if let Some(args) = value.get("args").or_else(|| value.get("arguments")) {
+                        tool.input = args.to_string();
+                    }
+                    let details = &value["result"]["details"];
+                    let source = if details.is_object() {
+                        details
+                    } else if value.get("details").is_some() {
+                        &value["details"]
+                    } else {
+                        &value["args"]
+                    };
+                    if let Some(list) = TaskList::from_value(source) {
+                        tool.panel = Some(Panel::Tasks(list));
+                    }
+                    if kind == "tool_execution_end" {
+                        tool.state = ToolState::Completed;
+                    } else {
+                        tool.state = ToolState::Running;
+                    }
+                    events.push(Event::Tool(tool.clone()));
+                    return true;
+                }
+                if (value.get("todoPhases").is_some() || value.get("phases").is_some())
+                    && value.get("agents").is_none()
+                    && self.omp_todo_update(value, events)
+                {
+                    return true;
+                }
+                let subagent_id = text(&value["subagentId"])
+                    .or_else(|| text(&value["agentId"]).filter(|id| *id != "main"));
+                if let Some(id) = subagent_id {
+                    let payload = json!({
+                        "id": id,
+                        "event": value
+                    });
+                    self.omp_subagent_event(&payload, events)
+                } else {
+                    false
+                }
+            }
+        }
+    }
 }
 fn is_agent_task(task_type: Option<&str>) -> bool {
     matches!(
@@ -699,6 +1368,7 @@ fn text_content(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::tasks::TaskStatus;
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
             kind,
@@ -1011,5 +1681,454 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tick(&mut p), Some(Vec::new()));
+    }
+    #[test]
+    fn omp_subagent_lifecycle_and_progress_track_metadata_and_steps() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+
+        // 1. Parent starts a task tool
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"call_task_1","toolName":"task","args":{"task":"explore"}}),
+            &mut out,
+        )
+        .unwrap();
+
+        // 2. Subagent lifecycle started
+        let events = p
+            .frame(
+                json!({
+                    "type": "subagent_lifecycle",
+                    "payload": {
+                        "id": "scout-1",
+                        "agent": "scout",
+                        "parentToolCallId": "call_task_1",
+                        "sessionFile": "/tmp/scout-1.jsonl",
+                        "description": "Explore authentication",
+                        "status": "started"
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+
+        assert!(!events.is_empty());
+        let call1 = tool(&events);
+        let run = call1
+            .panel()
+            .and_then(|p| match p {
+                Panel::Agent(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(run.task_id.as_deref(), Some("scout-1"));
+        assert_eq!(run.parent_id.as_deref(), Some("call_task_1"));
+        assert_eq!(run.session_id.as_deref(), Some("/tmp/scout-1.jsonl"));
+        assert_eq!(run.task_path.as_deref(), Some("/tmp/scout-1.jsonl"));
+        assert_eq!(run.agent_type.as_deref(), Some("scout"));
+        assert_eq!(run.brief, "Explore authentication");
+        assert_eq!(run.status.as_deref(), Some("started"));
+
+        // 3. Subagent progress with resolvedModel, cost, tools
+        let events = p
+            .frame(
+                json!({
+                    "type": "subagent_progress",
+                    "payload": {
+                        "index": 1,
+                        "agent": "scout",
+                        "parentToolCallId": "call_task_1",
+                        "sessionFile": "/tmp/scout-1.jsonl",
+                        "progress": {
+                            "id": "scout-1",
+                            "status": "running",
+                            "resolvedModel": "claude-3-5-sonnet",
+                            "lastIntent": "Inspecting auth.rs",
+                            "currentTool": "read",
+                            "currentToolArgs": "{\"path\":\"src/auth.rs\"}",
+                            "currentToolArgsKey": "src/auth.rs",
+                            "toolCount": 2,
+                            "durationMs": 1500,
+                            "cost": 0.0035,
+                            "recentTools": [
+                                {
+                                    "tool": "grep",
+                                    "args": "auth",
+                                    "intent": "Find auth references",
+                                    "isError": false,
+                                    "endMs": 100
+                                }
+                            ]
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+
+        let call2 = tool(&events);
+        let run = call2
+            .panel()
+            .and_then(|p| match p {
+                Panel::Agent(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(run.model.as_deref(), Some("claude-3-5-sonnet"));
+        assert_eq!(run.last_intent.as_deref(), Some("Inspecting auth.rs"));
+        assert_eq!(run.thinking.as_deref(), Some("Inspecting auth.rs"));
+        assert_eq!(run.tool_count, Some(2));
+        assert_eq!(run.duration_ms, Some(1500));
+        assert_eq!(run.cost.as_deref(), Some("0.0035"));
+        assert!(run.steps.iter().any(|s| s.text.contains("grep auth")));
+
+        // 4. Subagent event: text delta does not leak to main conversation
+        let events = p
+            .frame(
+                json!({
+                    "type": "subagent_event",
+                    "payload": {
+                        "id": "scout-1",
+                        "event": {
+                            "type": "message_update",
+                            "assistantMessageEvent": {
+                                "type": "text_delta",
+                                "delta": "Child reasoning text"
+                            }
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+
+        // No Event::Text emitted for main conversation!
+        assert!(!events.iter().any(|e| matches!(e, Event::Text(_))));
+        let call3 = tool(&events);
+        let run = call3
+            .panel()
+            .and_then(|p| match p {
+                Panel::Agent(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert!(run
+            .steps
+            .iter()
+            .any(|s| s.text.contains("Child reasoning text")));
+
+        // 5. Subagent completion does not finish main turn
+        p.frame(
+            json!({
+                "type": "subagent_lifecycle",
+                "payload": {
+                    "id": "scout-1",
+                    "status": "completed"
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+
+        assert!(!p.is_finishing());
+        assert!(!p.done);
+    }
+
+    #[test]
+    fn omp_agent_registry_update_v2_extracts_metadata_and_unknown_schema_does_not_fabricate() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+
+        p.frame(
+            json!({"type":"tool_execution_start","toolCallId":"call_parent","toolName":"task"}),
+            &mut out,
+        )
+        .unwrap();
+
+        // Unknown / malformed schema without IDs must not fabricate state
+        let events = p
+            .frame(
+                json!({"type":"agent_registry_update","unrecognized_field": 42}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+
+        // Valid v2 agent_registry_update
+        let events = p
+            .frame(
+                json!({
+                    "type": "agent_registry_update",
+                    "agents": [
+                        {
+                            "id": "agent-v2",
+                            "parentId": "call_parent",
+                            "agent": "reviewer",
+                            "resolvedModel": "gpt-4o",
+                            "sessionFile": "/path/to/transcript.jsonl",
+                            "taskPath": "/path/to/transcript.jsonl",
+                            "status": "running",
+                            "thinking": "Deep analysis",
+                            "task": "Review security",
+                            "recentTools": [
+                                {
+                                    "tool": "search",
+                                    "args": "eval",
+                                    "intent": "check eval usage",
+                                    "endMs": 500
+                                }
+                            ]
+                        }
+                    ]
+                }),
+                &mut out,
+            )
+            .unwrap();
+
+        assert!(!events.is_empty());
+        let call4 = tool(&events);
+        let run = call4
+            .panel()
+            .and_then(|p| match p {
+                Panel::Agent(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(run.task_id.as_deref(), Some("agent-v2"));
+        assert_eq!(run.parent_id.as_deref(), Some("call_parent"));
+        assert_eq!(run.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(run.session_id.as_deref(), Some("/path/to/transcript.jsonl"));
+        assert_eq!(run.task_path.as_deref(), Some("/path/to/transcript.jsonl"));
+        assert_eq!(run.thinking.as_deref(), Some("Deep analysis"));
+        assert_eq!(run.status.as_deref(), Some("running"));
+        assert_eq!(run.brief, "Review security");
+        assert!(run.steps.iter().any(|s| s.text.contains("search eval")));
+    }
+    #[test]
+    fn omp_todo_protocol_fixture_phase_updates_current_task_and_blockers() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+
+        let todo_payload = json!({
+            "type": "todo_update",
+            "phases": [
+                {
+                    "name": "Audit",
+                    "tasks": [
+                        {"content": "Review current code", "status": "completed"},
+                        {"content": "Legacy task to skip", "status": "abandoned"}
+                    ]
+                },
+                {
+                    "name": "Refactor",
+                    "tasks": [
+                        {"content": "Rewrite parsing", "status": "in_progress"},
+                        {"content": "Benchmark tests", "status": "blocked", "blocker": "Waiting on test cluster"}
+                    ]
+                }
+            ]
+        });
+
+        let events = p.frame(todo_payload, &mut out).unwrap();
+        assert!(!events.is_empty());
+        let t = tool(&events);
+        assert_eq!(t.name, "todo");
+        let Some(Panel::Tasks(list)) = t.panel() else {
+            panic!("expected Tasks panel");
+        };
+
+        assert_eq!(list.phases.len(), 2);
+        assert_eq!(list.items.len(), 4);
+        assert_eq!(list.current_phase.as_deref(), Some("Refactor"));
+        assert_eq!(list.current_task.as_deref(), Some("Rewrite parsing"));
+
+        let abandoned = list
+            .items
+            .iter()
+            .find(|i| i.text == "Legacy task to skip")
+            .unwrap();
+        assert_eq!(abandoned.status, TaskStatus::Abandoned);
+        assert_ne!(abandoned.status, TaskStatus::Completed);
+        assert_ne!(abandoned.status, TaskStatus::Pending);
+
+        let blocked = list
+            .items
+            .iter()
+            .find(|i| i.text == "Benchmark tests")
+            .unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        assert_eq!(blocked.blocker.as_deref(), Some("Waiting on test cluster"));
+
+        // RPC response for set_todos also updates task state
+        let rpc_response = json!({
+            "type": "response",
+            "command": "set_todos",
+            "success": true,
+            "data": {
+                "todoPhases": [
+                    {
+                        "name": "Refactor",
+                        "tasks": [
+                            {"content": "Rewrite parsing", "status": "completed"}
+                        ]
+                    }
+                ]
+            }
+        });
+        let events2 = p.frame(rpc_response, &mut out).unwrap();
+        let t2 = tool(&events2);
+        let Some(Panel::Tasks(list2)) = t2.panel() else {
+            panic!("expected Tasks panel");
+        };
+        assert_eq!(list2.items.len(), 1);
+        assert_eq!(list2.items[0].status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn omp_subagent_terminal_child_never_revived_on_late_progress() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+
+        // 1. Child lifecycle started
+        p.frame(
+            json!({
+                "type": "subagent_lifecycle",
+                "payload": {
+                    "id": "child-term-1",
+                    "agent": "worker",
+                    "status": "started",
+                    "description": "Short task"
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+
+        // 2. Child completes (terminal)
+        let events = p
+            .frame(
+                json!({
+                    "type": "subagent_lifecycle",
+                    "payload": {
+                        "id": "child-term-1",
+                        "status": "completed"
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        let t = tool(&events);
+        assert_eq!(t.state, ToolState::Completed);
+        let run = t
+            .panel()
+            .and_then(|p| match p {
+                Panel::Agent(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(run.status.as_deref(), Some("completed"));
+        assert!(run.current_tool.is_none());
+
+        // 3. Stale progress arrives with running status and currentTool
+        let events_stale = p
+            .frame(
+                json!({
+                    "type": "subagent_progress",
+                    "payload": {
+                        "id": "child-term-1",
+                        "progress": {
+                            "id": "child-term-1",
+                            "status": "running",
+                            "currentTool": "late_bash",
+                            "currentToolArgs": "-c 'echo late'"
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+
+        let t_stale = tool(&events_stale);
+        // Tool state MUST remain Completed, NEVER revived to Running!
+        assert_eq!(t_stale.state, ToolState::Completed);
+        let run_stale = t_stale
+            .panel()
+            .and_then(|p| match p {
+                Panel::Agent(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(run_stale.status.as_deref(), Some("completed"));
+        assert!(run_stale.current_tool.is_none());
+
+        // 4. Stale lifecycle "started" arrives late
+        let events_stale_life = p
+            .frame(
+                json!({
+                    "type": "subagent_lifecycle",
+                    "payload": {
+                        "id": "child-term-1",
+                        "status": "started"
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        let t_stale_life = tool(&events_stale_life);
+        assert_eq!(t_stale_life.state, ToolState::Completed);
+    }
+
+    #[test]
+    fn omp_subagent_never_infers_progress_from_prose() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+
+        p.frame(
+            json!({
+                "type": "subagent_lifecycle",
+                "payload": {
+                    "id": "child-prose-1",
+                    "agent": "coder",
+                    "status": "started",
+                    "description": "Code review"
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+
+        // Assistant emits prose claiming work is done
+        let events = p
+            .frame(
+                json!({
+                    "type": "subagent_event",
+                    "payload": {
+                        "id": "child-prose-1",
+                        "event": {
+                            "type": "message_update",
+                            "assistantMessageEvent": {
+                                "type": "text_delta",
+                                "delta": "I have completed all the work successfully. 100% done."
+                            }
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+
+        let t = tool(&events);
+        // State must NOT be inferred as Completed from prose! It remains Running.
+        assert_eq!(t.state, ToolState::Running);
+        let run = t
+            .panel()
+            .and_then(|p| match p {
+                Panel::Agent(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(run.status.as_deref(), Some("started"));
+        let prose_step = run.steps.iter().find(|s| s.kind == "prose").unwrap();
+        assert!(prose_step.state.is_none());
     }
 }

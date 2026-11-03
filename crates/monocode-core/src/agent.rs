@@ -90,9 +90,16 @@ impl AccessMode {
 pub struct Settings {
     /// Exact imported provider binding; never silently fall back to a new chat.
     pub external_session: Option<crate::session_discovery::Binding>,
+    /// Copied-context sessions send this once, until a new binding is saved.
+    pub fork_context: Option<String>,
     /// Native remote control invocation, never saved as provider configuration.
     #[serde(skip)]
     pub remote_action: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub rewind_target: Option<crate::provider::RewindTarget>,
+    /// Application-owned goal continuation; providers must not start a second driver.
+    #[serde(skip)]
+    pub local_goal_id: Option<String>,
     pub account: crate::accounts::Profile,
     pub usage_limit: Option<crate::usage::Limit>,
     /// Isolated background text jobs; never persisted as conversation settings.
@@ -175,6 +182,8 @@ pub struct TurnInfo {
     pub model: String,
     pub model_id: Option<String>,
     pub duration_ms: u64,
+    /// End-to-end latency from submission to the first reported text/reasoning token.
+    pub first_token_ms: Option<u64>,
     /// Distinguishes a measured zero from a legacy turn without timing.
     pub duration_known: bool,
     pub started_at: Option<u64>,

@@ -1,8 +1,20 @@
 //! The same live model catalogs the React model picker queries. No inference.
 mod claude;
+pub mod insights;
+pub mod probe;
+
 use crate::{
     process,
     provider::{self, Kind},
+};
+pub use insights::{
+    export_performance_observations, hydrate_observations_from_path, persist_observations_to_path,
+    record_local_performance, record_local_performance_with_ttft, LocalPerformanceObservation,
+    MeasuredSpeed, ModelCapabilities, ModelLimits, ModelPricing,
+};
+pub use probe::{
+    check_model, check_model_with_cancel, parse_probe_json, run_probe_command, ModelCheckItem,
+    ModelCheckResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const CATALOG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Installed providers and their project-specific catalogs on a remote host.
 /// The host owns discovery, credentials, catalog caching, and model defaults.
@@ -160,6 +172,7 @@ fn remote_catalog_response(value: &Value, providers: Vec<Kind>) -> Result<Remote
                             _ => {}
                         }
                     }
+                    model.metadata = insights::parse_catalog_metadata(row, "Remote");
                     Some(model)
                 })
                 .collect();
@@ -188,6 +201,8 @@ pub struct Model {
     pub tiers: Vec<(String, String)>,
     #[serde(default)]
     pub controls: Vec<ModelControl>,
+    #[serde(default)]
+    pub metadata: Option<insights::ModelMetadata>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelControl {
@@ -333,6 +348,7 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
                     default: row["isDefault"] == true,
                     tiers,
                     controls: Vec::new(),
+                    metadata: insights::parse_catalog_metadata(row, kind.label()),
                 })
             })
             .collect()
@@ -379,6 +395,7 @@ fn model(id: &str, name: &str) -> Model {
         default: false,
         tiers: Vec::new(),
         controls: Vec::new(),
+        metadata: None,
     }
 }
 fn leaves<'a>(values: &'a Value, out: &mut Vec<&'a Value>) {
@@ -560,6 +577,7 @@ fn acp_models(value: &Value) -> Vec<Model> {
                     })
                 })
                 .collect();
+            model.metadata = insights::parse_catalog_metadata(row, "OpenCode");
             model.default = current == Some(id);
             Some(model)
         })
@@ -633,27 +651,86 @@ fn cli_json(kind: Kind, args: &[&str]) -> Result<Value, String> {
 }
 fn pi_models(kind: Kind, value: &Value) -> Vec<Model> {
     let mut seen = std::collections::HashSet::new();
-    let mut models: Vec<_> = value
+    let rows_val = value
         .get("models")
-        .unwrap_or(value)
-        .as_array()
-        .into_iter()
-        .flatten()
+        .or_else(|| value.get("result").and_then(|r| r.get("models")))
+        .or_else(|| value.get("data"))
+        .unwrap_or(value);
+    let rows_iter: Box<dyn Iterator<Item = &Value>> = if let Some(arr) = rows_val.as_array() {
+        Box::new(arr.iter())
+    } else if let Some(obj) = rows_val.as_object() {
+        Box::new(obj.values())
+    } else {
+        Box::new(std::iter::empty())
+    };
+
+    let mut models: Vec<_> = rows_iter
         .filter_map(|row| {
-            let id = row["id"].as_str()?;
-            let provider = row["provider"].as_str()?;
-            let id = format!("{provider}/{id}");
+            if row["hidden"] == true || row["disabled"] == true {
+                return None;
+            }
+            let id = if let Some(selector) = row["selector"].as_str() {
+                selector.to_string()
+            } else if let Some(id_str) = row["id"].as_str() {
+                if let Some(prov) = row["provider"].as_str() {
+                    if id_str.starts_with(&format!("{prov}/")) {
+                        id_str.to_string()
+                    } else {
+                        format!("{prov}/{id_str}")
+                    }
+                } else {
+                    id_str.to_string()
+                }
+            } else {
+                return None;
+            };
             if !seen.insert(id.clone()) {
                 return None;
             }
             let mut model = model(&id, row["name"].as_str().unwrap_or(&id));
-            if row["reasoning"] == true {
+            if let Some(thinking_arr) = row["thinking"].as_array() {
+                let efforts: Vec<String> = thinking_arr
+                    .iter()
+                    .filter_map(|e| e.as_str().map(str::to_owned))
+                    .collect();
+                if !efforts.is_empty() {
+                    model.efforts = efforts;
+                    model.thinking = true;
+                    model.default_effort = model
+                        .efforts
+                        .iter()
+                        .find(|e| *e == "medium" || *e == "high")
+                        .cloned()
+                        .or_else(|| model.efforts.first().cloned());
+                }
+            } else if let Some(efforts_arr) = row["supportedEffortLevels"]
+                .as_array()
+                .or_else(|| row["supportedEfforts"].as_array())
+            {
+                let efforts: Vec<String> = efforts_arr
+                    .iter()
+                    .filter_map(|e| e.as_str().map(str::to_owned))
+                    .collect();
+                if !efforts.is_empty() {
+                    model.efforts = efforts;
+                    model.thinking = true;
+                    model.default_effort = model
+                        .efforts
+                        .iter()
+                        .find(|e| *e == "medium" || *e == "high")
+                        .cloned()
+                        .or_else(|| model.efforts.first().cloned());
+                }
+            } else if row["reasoning"] == true {
                 model.efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
                     .map(str::to_owned)
                     .to_vec();
                 model.default_effort = Some("medium".into());
+                model.thinking = true;
             }
             model.fast = kind == Kind::Omp;
+            model.metadata =
+                insights::parse_catalog_metadata(row, if kind == Kind::Omp { "OMP" } else { "Pi" });
             Some(model)
         })
         .collect();
@@ -943,5 +1020,56 @@ mod tests {
         assert_eq!(rows[0].controls.len(), 2);
         assert_eq!(rows[0].controls[0].current, "false");
         assert_eq!(rows[0].controls[1].choices[1], ("1m".into(), "1M".into()));
+    }
+    #[test]
+    fn omp_rpc_v2_catalog_handles_selectors_thinking_pricing_status_and_large_payload() {
+        let mut models_json = Vec::new();
+        for i in 0..500 {
+            models_json.push(json!({
+                "provider": "openrouter",
+                "id": format!("provider/model-{}", i),
+                "selector": format!("openrouter/provider/model-{}", i),
+                "name": format!("Model {}", i),
+                "thinking": ["low", "medium", "high"],
+                "cost": {
+                    "input": 1.5,
+                    "output": 5.0,
+                    "cacheRead": 0.15,
+                    "cacheWrite": 1.875
+                },
+                "pricingStatus": "fixed",
+                "contextWindow": 128000,
+                "maxTokens": 4096,
+                "input": ["text", "image"]
+            }));
+        }
+
+        let payload = json!({
+            "result": {
+                "models": models_json
+            }
+        });
+
+        let rows = pi_models(Kind::Omp, &payload);
+        assert_eq!(rows.len(), 500);
+        let first = &rows[0];
+        assert!(first.id.starts_with("openrouter/"));
+        assert_eq!(first.efforts, vec!["low", "medium", "high"]);
+        assert_eq!(first.default_effort.as_deref(), Some("medium"));
+        assert!(first.thinking);
+        assert!(first.fast);
+
+        let meta = first.metadata.as_ref().expect("metadata present");
+        let pricing = meta.pricing.as_ref().expect("pricing present");
+        assert_eq!(pricing.input, Some(1.5));
+        assert_eq!(pricing.output, Some(5.0));
+        assert_eq!(meta.pricing_status.as_deref(), Some("fixed"));
+
+        let limits = meta.limits.as_ref().expect("limits present");
+        assert_eq!(limits.context, Some(128000));
+        assert_eq!(limits.output, Some(4096));
+
+        let caps = meta.capabilities.as_ref().expect("capabilities present");
+        assert!(caps.vision);
     }
 }

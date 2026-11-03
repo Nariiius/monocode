@@ -12,11 +12,14 @@ use std::time::Duration;
 pub(crate) mod contributions;
 #[cfg(all(test, unix))]
 mod follow_up_tests;
+#[cfg(all(test, unix))]
+mod fork_tests;
 mod handoff;
 #[cfg(all(test, unix))]
 mod handoff_tests;
 mod persistence;
 pub(crate) mod remote;
+mod usage_history;
 mod visual_discovery;
 #[cfg(all(test, unix))]
 mod visual_tests;
@@ -125,6 +128,8 @@ fn run_turn_using(
             .and_then(|s| s.data_dir().map(std::path::Path::to_path_buf));
     }
     let source_account = settings.account.id.clone();
+    let response_clock = std::time::Instant::now();
+    let usage_settings = settings.clone();
     let user_request = prompt.clone();
     let mut transcript = Transcript::default();
     let mut history_loaded = false;
@@ -434,6 +439,11 @@ fn run_turn_using(
         // These providers parse slash arguments themselves. App context before
         // the command would turn it into an ordinary message instead.
         let prompt = settings.prepared_prompt.take().unwrap_or(prompt);
+        let prompt = if let Some(context) = &settings.fork_context {
+            format!("{context}\n\n[New user request]\n{prompt}")
+        } else {
+            prompt
+        };
         let raw_native_command = matches!(kind, Kind::Omp | Kind::Devin)
             && provider::native_prompt(kind, &prompt)
                 .trim_start()
@@ -491,7 +501,7 @@ fn run_turn_using(
             format!("{intro}\n\n{brief}\n\n<local_time>{now}</local_time>\n{prompt}")
         } else if let Some(handoff) = &settings.handoff {
             monocode_core::response::wrap_handoff_prompt(&handoff.from, &handoff.brief, &prompt)
-        } else if provider_id.is_none() && turn_start > 0 {
+        } else if provider_id.is_none() && turn_start > 0 && settings.fork_context.is_none() {
             let mut history = String::new();
             for row in transcript.rows[..turn_start]
                 .iter()
@@ -642,6 +652,16 @@ fn run_turn_using(
                         Event::Ready => {
                             turn_ready = true;
                             boundary = true;
+                            let persistence_store = locked(&store)?;
+                            let mut persisted = persistence_store
+                                .agent_settings(summary.id)?
+                                .unwrap_or_default();
+                            if persisted.account.id == source_account
+                                && persisted.fork_context.take().is_some()
+                            {
+                                persistence_store.save_agent_settings(summary.id, &persisted)?;
+                            }
+                            drop(persistence_store);
                             if prepared_handoff.is_some() && !handoff_accepted {
                                 handoff_accepted = true;
                                 handoff = Some(None);
@@ -704,6 +724,14 @@ fn run_turn_using(
                             }
                         }
                         Event::Text(text) => {
+                            if !text.is_empty()
+                                && let Some((_, info)) = &mut turn_receipt
+                            {
+                                info.first_token_ms.get_or_insert(
+                                    response_clock.elapsed().as_millis().min(u64::MAX as u128)
+                                        as u64,
+                                );
+                            }
                             if transcript.rows.last().is_none_or(|r| r.role != "assistant") {
                                 start = start.min(transcript.begin("assistant"));
                             }
@@ -712,6 +740,14 @@ fn run_turn_using(
                             pending.changed(at);
                         }
                         Event::Reasoning(text) => {
+                            if !text.is_empty()
+                                && let Some((_, info)) = &mut turn_receipt
+                            {
+                                info.first_token_ms.get_or_insert(
+                                    response_clock.elapsed().as_millis().min(u64::MAX as u128)
+                                        as u64,
+                                );
+                            }
                             if text.is_empty() {
                                 continue;
                             }
@@ -763,7 +799,12 @@ fn run_turn_using(
                                 changed_id = Some(id);
                             }
                         }
-                        Event::Model(id) => model = Some(id),
+                        Event::Model(id) => {
+                            if let Some((_, info)) = &mut turn_receipt {
+                                info.model_id = Some(id.clone());
+                            }
+                            model = Some(id);
+                        }
                         Event::ConfigChanged {
                             model: changed_model,
                             model_settings,
@@ -1051,6 +1092,16 @@ fn run_turn_using(
         info.duration_ms = info.started_at.map_or(0, |at| completed.saturating_sub(at));
         info.duration_known = true;
         info.completed_at = info.started_at.map(|_| completed);
+        if let Err(error) = usage_history::record_turn(
+            &store,
+            &summary,
+            &usage_settings,
+            provider_id.as_deref(),
+            turn,
+            &info,
+        ) {
+            status = format!("{status} · Recording usage failed: {error}");
+        }
         if let Err(error) = persistence::save_turn_receipt(&store, summary.id, turn, info) {
             status = format!("{status} · Saving turn metadata failed: {error}");
         }

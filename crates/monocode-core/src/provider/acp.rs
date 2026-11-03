@@ -581,7 +581,7 @@ impl Protocol {
                     Kind::Devin => !timed_out && devin_missing,
                     _ => false,
                 };
-                if replace && self.request.settings.external_session.is_none() {
+                if replace && self.request.required_session_id().is_none() {
                     return self.acp_new(stdin);
                 }
             }
@@ -857,6 +857,13 @@ impl Protocol {
                     .filter(|id| !id.is_empty())
                     .ok_or("Provider returned no session id")?
                     .into();
+                if self
+                    .request
+                    .required_session_id()
+                    .is_some_and(|expected| self.acp.session != expected)
+                {
+                    return Err("Provider resumed a different session; no prompt was sent".into());
+                }
                 if self.probe {
                     self.catalog_result = Some(result.clone());
                     if self.request.kind == Kind::Devin {
@@ -1706,6 +1713,52 @@ mod tests {
 #[cfg(test)]
 mod imported_history_tests {
     use super::*;
+    #[test]
+    fn goal_resume_never_replaces_missing_or_different_acp_sessions() {
+        for kind in [
+            Kind::Cursor,
+            Kind::Grok,
+            Kind::Fx,
+            Kind::Hermes,
+            Kind::Antigravity,
+            Kind::Devin,
+        ] {
+            for different_session in [false, true] {
+                let mut p = Protocol::new(Request {
+                    kind,
+                    binary: "unused".into(),
+                    cwd: "/tmp".into(),
+                    provider_id: Some("saved".into()),
+                    prompt: "test".into(),
+                    model: None,
+                    settings: Settings {
+                        local_goal_id: Some("goal".into()),
+                        ..Default::default()
+                    },
+                });
+                p.acp.stage = Stage::Load;
+                let mut out = Vec::new();
+                let result = if different_session {
+                    p.frame(
+                        json!({"id":p.acp.sequence,"result":{"sessionId":"replacement"}}),
+                        &mut out,
+                    )
+                    .map(|_| ())
+                } else {
+                    p.acp_failure(&json!({"message":"session not found"}), false, &mut out)
+                };
+                assert!(
+                    result.is_err(),
+                    "{kind:?}: resumed goal must keep its binding"
+                );
+                assert!(
+                    out.is_empty(),
+                    "{kind:?}: no new chat or prompt may be sent"
+                );
+                assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
+            }
+        }
+    }
     #[test]
     fn imported_acp_load_failure_never_creates_a_new_chat() {
         let source = crate::session_discovery::Source {

@@ -26,6 +26,7 @@ mod picker_preferences;
 mod project_rail;
 mod project_removal;
 mod project_settings;
+mod project_spaces;
 mod quick_composer;
 mod quick_open;
 mod rails;
@@ -133,6 +134,7 @@ actions!(
         OpenCommandPalette,
         OpenInbox,
         OpenNotes,
+        OpenUsage,
         CheckForUpdates,
         MinimizeWindow,
         ZoomWindow,
@@ -164,7 +166,7 @@ impl Render for Chrome {
             .update(cx, |shell, cx| match kind {
                 ChromeKind::Sidebar => {
                     let sidebar = shell.sidebar(cx);
-                    if shell.spaces_nudge.is_some() || shell.classic_tabs.animating() {
+                    if shell.classic_tabs.animating() {
                         window.request_animation_frame();
                     }
                     sidebar
@@ -190,6 +192,7 @@ pub(crate) struct ActivateTab(pub isize);
 /// The workspace's keys, after TitleBar/App's `tabCommand` and the settings
 /// keybinding table: tabs, history, sessions, projects and the sidebar.
 pub(crate) fn bind_keys(cx: &mut App) {
+    crate::conversation::navigation::bind(cx);
     session_groups::bind(cx);
     session_folders::bind(cx);
     let modifier = if cfg!(target_os = "macos") {
@@ -694,6 +697,7 @@ pub(crate) struct Shell {
     notes: Option<Entity<Notes>>,
     inbox: Option<Entity<crate::inbox::Inbox>>,
     automations: Option<Entity<crate::automations::Automations>>,
+    pub(crate) usage_dashboard: Option<Entity<crate::usage_dashboard::UsageDashboardView>>,
     active_app_view: Option<app_views::AppView>,
     app_view_events: Vec<Subscription>,
     automation_state: automation_runs::State,
@@ -752,9 +756,6 @@ pub(crate) struct Shell {
     tab_shifts: HashMap<TitleTab, TabShift>,
     pane_ticks: HashMap<i64, PaneTick>,
     skip_tab_click: bool,
-    spaces_start: usize,
-    /// The spaces bar's short nudge after a chevron pages it.
-    spaces_nudge: Option<(f32, std::time::Instant)>,
     /// The space under the pointer, whose name and shortcuts show above it.
     hovered_space: Option<String>,
     space_anchor: AnchorSlot,
@@ -773,6 +774,8 @@ pub(crate) struct Shell {
     review_slide: Option<(i64, PaneSlide, Entity<crate::review::ReviewPane>)>,
     /// A session review card's Review, opened beside its pane next frame.
     pending_review: Option<(i64, crate::review::ReviewTab)>,
+    pending_agent_session: Option<i64>,
+    pending_session_fork: Option<crate::conversation::session_fork::ForkCreated>,
     pending_composer_focus: Option<i64>,
     review_focused: bool,
     review_drag: bool,
@@ -980,7 +983,18 @@ impl Shell {
             orchestration_summaries: sidebar_metadata.orchestrations,
             started_by: sidebar_metadata.started_by,
             rails: Default::default(),
-            usage_footer: cx.new(|cx| UsageFooter::new(active_kind, cx)),
+            usage_footer: {
+                let history_path = locked(&store)
+                    .ok()
+                    .map(|s| s.discovery_data_dir().join("usage-history.sqlite"));
+                cx.new(|cx| {
+                    let mut footer = UsageFooter::new(active_kind, cx);
+                    if let Some(path) = history_path {
+                        footer.set_history_path(path);
+                    }
+                    footer
+                })
+            },
             resources,
             sidebar_frame,
             projects_frame,
@@ -1056,6 +1070,7 @@ impl Shell {
             notes: None,
             inbox: None,
             automations: None,
+            usage_dashboard: None,
             active_app_view: None,
             app_view_events: Vec::new(),
             automation_state: Default::default(),
@@ -1104,8 +1119,6 @@ impl Shell {
             tab_shifts: HashMap::new(),
             pane_ticks: HashMap::new(),
             skip_tab_click: false,
-            spaces_start: 0,
-            spaces_nudge: None,
             hovered_space: None,
             space_anchor: AnchorSlot::default(),
             error: None,
@@ -1120,6 +1133,8 @@ impl Shell {
             reviews: HashMap::new(),
             review_slide: None,
             pending_review: None,
+            pending_agent_session: None,
+            pending_session_fork: None,
             pending_composer_focus: None,
             review_focused: false,
             review_drag: false,
@@ -1182,6 +1197,18 @@ impl Shell {
                 cx,
             )
         });
+        let usage_footer_entity = this.usage_footer.clone();
+        this.observations.push(cx.subscribe(
+            &usage_footer_entity,
+            |_, _, _: &crate::usage_footer::OpenUsageDashboard, cx| {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.open_usage(window, cx);
+                    });
+                })
+                .detach();
+            },
+        ));
         this.observations.push(
             cx.subscribe(&monos, |this, _, _: &crate::monos::Changed, cx| {
                 this.sync_mono_search(cx);
@@ -1264,6 +1291,17 @@ impl Shell {
         this.apply_preferences(cx);
         this.poll_reminders(cx);
         this.initialize_automations(cx);
+        if let Ok(store) = locked(&this.store) {
+            let data_dir = store.discovery_data_dir();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = monocode_core::catalog::insights::hydrate_observations_once_for_root(
+                        &data_dir.join("model-performance.json"),
+                        &data_dir,
+                    );
+                })
+                .detach();
+        }
         if this.workspace.active.is_none() {
             cx.spawn(async move |this, cx| {
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -1392,6 +1430,20 @@ impl Shell {
                 let tab = event.0.clone();
                 // The card's pane takes focus, so its review opens beside it.
                 this.pending_review = Some((id, tab));
+                cx.notify();
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, event: &crate::conversation::monitor::OpenAgentSession, cx| {
+                this.pending_agent_session = Some(event.0);
+                cx.notify();
+            },
+        ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, event: &crate::conversation::session_fork::ForkCreated, cx| {
+                this.pending_session_fork = Some(event.clone());
                 cx.notify();
             },
         ));
@@ -4256,13 +4308,7 @@ impl Shell {
         }
         self.workspace.project = path.clone();
         self.workspace.active = None;
-        if let Some(ix) = self.workspace.projects.iter().position(|p| p == &path) {
-            if ix < self.spaces_start {
-                self.spaces_start = ix;
-            } else if ix >= self.spaces_start + 5 {
-                self.spaces_start = ix - 4;
-            }
-        }
+        self.reveal_project_space(&path);
         self.workspace.collapsed.remove(&path);
         // Original-layout project buttons leave the standalone Mono/app view.
         // The new layout restores each project's selected tab, including Monos.
@@ -6530,13 +6576,7 @@ impl Shell {
     }
     /// Saves a new project order and keeps the moved project in view.
     fn project_order_changed(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(ix) = self.workspace.projects.iter().position(|p| p == path) {
-            if ix < self.spaces_start {
-                self.spaces_start = ix;
-            } else if ix >= self.spaces_start + 5 {
-                self.spaces_start = ix - 4;
-            }
-        }
+        self.reveal_project_space(path);
         self.persist(cx);
         self.invalidate_chrome(cx);
         self.projects_frame.update(cx, |_, cx| cx.notify());
@@ -6799,201 +6839,6 @@ impl Shell {
                 )
             })
             .into_any()
-    }
-
-    fn project_spaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // Sidebar.tsx's ProjectSpacesBar: five equal spaces, paged by chevrons.
-        let shown = self.workspace.projects.len().min(5);
-        let last = self.workspace.projects.len().saturating_sub(shown);
-        self.spaces_start = self.spaces_start.min(last);
-        let first = self.spaces_start;
-        let projects: Vec<_> = self
-            .space_reorder
-            .order(&self.workspace.projects)
-            .into_iter()
-            .enumerate()
-            .skip(first)
-            .take(shown)
-            .collect();
-        if self
-            .hovered_space
-            .as_ref()
-            .is_some_and(|hovered| !projects.iter().any(|(_, path)| path == hovered))
-        {
-            self.hovered_space = None;
-        }
-        let prefs = &self.workspace.preferences;
-        let shortcuts = ["Project: Previous", "Project: Next"]
-            .into_iter()
-            .filter_map(|command| crate::settings::command_shortcut(prefs, command))
-            .collect::<Vec<_>>()
-            .join(" / ");
-        // A short slide in from the side the new spaces come from.
-        let (nudge_x, nudge_opacity) = match self.spaces_nudge {
-            Some((direction, start)) => {
-                let t = start.elapsed().as_secs_f32() / 0.2;
-                if t >= 1. {
-                    self.spaces_nudge = None;
-                    (0., 1.)
-                } else {
-                    let eased = crate::reveal::bezier(t, 0.32, 0.72, 0., 1.);
-                    (direction * 12. * (1. - eased), 0.4 + 0.6 * eased)
-                }
-            }
-            None => (0., 1.),
-        };
-        let tooltip = self.hovered_space.clone().map(|path| {
-            popover(
-                "project-space-tooltip",
-                Anchor::Slot(self.space_anchor.clone()),
-            )
-            .side(Side::Top)
-            .align(Align::Center)
-            .gap(8.)
-            .padding(8.)
-            .without_animation()
-            .allow_outside_press()
-            .child(
-                div()
-                    .id("project-space-tip")
-                    .role(Role::Tooltip)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .whitespace_nowrap()
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(content(1.))
-                            .child(self.project_label(&path)),
-                    )
-                    .when(!shortcuts.is_empty(), |d| {
-                        d.child(div().text_color(content(0.55)).child(shortcuts.clone()))
-                    }),
-            )
-        });
-        div()
-            .h(px(30.))
-            .flex_shrink_0()
-            .px_2()
-            .pb_0p5()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                icon_button("previous-projects", "Previous projects", "chevron-left")
-                    .size(px(20.))
-                    .opacity(if first == 0 { 0.3 } else { 1. })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.spaces_start > 0 {
-                            this.spaces_start -= 1;
-                            this.nudge_spaces(-1., cx);
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .relative()
-                    .left(px(nudge_x))
-                    .opacity(nudge_opacity)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(self.space_reorder.strip.probe())
-                    .children(projects.into_iter().map(|(ix, path)| {
-                        let active = path == self.workspace.project;
-                        let hovered = self.hovered_space.as_ref() == Some(&path);
-                        let dragging = self.space_reorder.dragging(&path);
-                        let offset = self.space_reorder.offset(&path, ix, first);
-                        div()
-                            .id(("project-space", ix))
-                            .debug_selector(move || format!("project-space-{ix}"))
-                            .group("project-space")
-                            .role(Role::Tab)
-                            .aria_label(format!("Project {}", self.project_label(&path)))
-                            .aria_description(path.clone())
-                            .aria_selected(active)
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(20.))
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .relative()
-                            .left(px(offset))
-                            .opacity(if active || dragging { 1. } else { 0.45 })
-                            .when(active || dragging, |d| d.bg(content(0.1)))
-                            .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
-                            .hover(|s| s.opacity(1.).bg(content(if active { 0.1 } else { 0.05 })))
-                            .child(self.project_mark(&path, 12.))
-                            .when(hovered, |d| d.child(self.space_anchor.probe()))
-                            .on_hover({
-                                let path = path.clone();
-                                cx.listener(move |this, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        this.hovered_space = Some(path.clone());
-                                    } else if this.hovered_space.as_ref() == Some(&path) {
-                                        this.hovered_space = None;
-                                    } else {
-                                        return;
-                                    }
-                                    this.invalidate_chrome(cx);
-                                })
-                            })
-                            .on_mouse_down(MouseButton::Left, {
-                                let path = path.clone();
-                                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                                    this.start_space_drag(&path, event);
-                                })
-                            })
-                            .on_mouse_down(MouseButton::Right, {
-                                let path = path.clone();
-                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    let anchor = Anchor::Point(event.position);
-                                    // Spaces have no pins or groups to offer.
-                                    let target = MenuTarget::Project {
-                                        path: path.clone(),
-                                        rail: false,
-                                    };
-                                    this.open_menu(target, anchor, window, cx);
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.space_reorder.take_click() {
-                                    return;
-                                }
-                                // The tip steps aside once a space is clicked.
-                                this.hovered_space = None;
-                                this.select_project(path.clone(), window, cx)
-                            }))
-                    })),
-            )
-            .child(
-                icon_button("more-projects", "More projects", "chevron-right")
-                    .size(px(20.))
-                    .opacity(if first >= last { 0.3 } else { 1. })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.spaces_start < last {
-                            this.spaces_start += 1;
-                            this.nudge_spaces(1., cx);
-                        }
-                    })),
-            )
-            .children(tooltip)
-            .into_any()
-    }
-
-    fn nudge_spaces(&mut self, direction: f32, cx: &mut Context<Self>) {
-        if !cx.reduce_motion() {
-            self.spaces_nudge = Some((direction, std::time::Instant::now()));
-        }
-        self.invalidate_chrome(cx);
     }
 
     /// App.tsx's toTitleTab with TitleBar's tabCopy: a split tab, or a chat
@@ -8248,6 +8093,19 @@ fn enter_from(leaf: &LayoutLeaf) -> (Edge, Rect) {
 }
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(event) = self.pending_session_fork.take() {
+            let id = event.session.id;
+            self.add(event.session, cx);
+            self.open(id, window, cx);
+            if let Some(view) = self.sessions.get(&id) {
+                view.update(cx, |view, cx| {
+                    view.install_fork_draft(event.draft, event.attachments, event.portable, cx)
+                });
+            }
+        }
+        if let Some(id) = self.pending_agent_session.take() {
+            self.activate_session(id, window, cx);
+        }
         self.keep_visible_idle_agents(cx);
         self.sync_ui_scale(window, cx);
         if self.mono_panes_unsettled(cx) {
@@ -8572,6 +8430,7 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &OpenInbox, window, cx| this.open_inbox(window, cx)))
             .on_action(cx.listener(|this, _: &OpenNotes, window, cx| this.open_notes(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenUsage, window, cx| this.open_usage(window, cx)))
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
                 this.notification_state
                     .updater

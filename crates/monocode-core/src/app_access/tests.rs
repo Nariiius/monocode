@@ -4,6 +4,7 @@ use std::path::Path;
 
 fn model() -> Model {
     Model {
+        metadata: None,
         id: "test-model".into(),
         name: "Test model".into(),
         alias_target: None,

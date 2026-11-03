@@ -11,9 +11,15 @@ use monocode_core::usage::{FetchError, Snapshot};
 use monocode_core::{provider::Kind, usage};
 use std::time::{Duration, Instant};
 
+mod history;
 mod resets;
 
 actions!(usage_footer, [DismissUsage, ToggleUsage, RefreshUsage]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenUsageDashboard;
+
+impl gpui::EventEmitter<OpenUsageDashboard> for UsageFooter {}
 pub(crate) fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", DismissUsage, Some("UsageDetails")),
@@ -61,6 +67,13 @@ pub(crate) struct UsageFooter {
     classic: bool,
     show_remaining: bool,
     _clock: gpui::Task<()>,
+    history_path: Option<std::path::PathBuf>,
+    history_period: monocode_core::usage_history::UsagePeriod,
+    history_project_only: bool,
+    history_summary: Option<monocode_core::usage_history::UsageSummary>,
+    history_loading: bool,
+    history_error: Option<String>,
+    history_generation: u64,
 }
 impl UsageFooter {
     pub(crate) fn context(
@@ -73,9 +86,14 @@ impl UsageFooter {
         cx: &mut Context<Self>,
     ) {
         let key = Key::new(kind, profile, model);
+        let project_changed = self.project != project;
         self.project = project;
         self.session = session;
         if self.key != key {
+            self.history_generation = self.history_generation.wrapping_add(1);
+            self.history_summary = None;
+            self.history_error = None;
+            self.history_loading = false;
             self.kind = kind;
             self.key = key;
             self.open = false;
@@ -84,6 +102,8 @@ impl UsageFooter {
             self.cache[index(kind)] = Default::default();
             self.refresh(false, cx);
             cx.notify();
+        } else if project_changed && self.open && self.history_project_only {
+            self.refresh_history(cx);
         }
     }
     pub(crate) fn new(kind: Kind, cx: &mut Context<Self>) -> Self {
@@ -153,9 +173,19 @@ impl UsageFooter {
             classic: false,
             show_remaining: false,
             _clock: clock,
+            history_path: None,
+            history_period: monocode_core::usage_history::UsagePeriod::Today,
+            history_project_only: false,
+            history_summary: None,
+            history_loading: false,
+            history_error: None,
+            history_generation: 0,
         };
         this.refresh(false, cx);
         this
+    }
+    pub(crate) fn set_history_path(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.history_path = Some(path.into());
     }
     pub(crate) fn set_remaining(&mut self, remaining: bool, cx: &mut Context<Self>) {
         if self.show_remaining != remaining {
@@ -251,6 +281,7 @@ impl UsageFooter {
             self.previous_focus = window.focused(cx).filter(|f| *f != self.trigger);
             self.open = true;
             self.show_accounts = false;
+            self.refresh_history(cx);
             if let Some(center) = crate::accounts::get(cx) {
                 let kind = self.kind;
                 let key = self.key.clone();
@@ -578,6 +609,7 @@ impl UsageFooter {
             )
             .children(self.suggestion(cx))
             .children(self.banked_resets(cx))
+            .child(self.history_section(cx))
             .into_any()
     }
     /// The active account under the title: "Default account Pro · email ›".
@@ -953,8 +985,8 @@ impl Render for UsageFooter {
                     popover("usage-details", Anchor::Slot(self.anchor.clone()))
                         .side(Side::Top)
                         .gap(7.)
-                        .width(if self.show_accounts { 340. } else { 300. })
-                        .max_height(460.)
+                        .width(if self.show_accounts { 340. } else { 310. })
+                        .max_height(560.)
                         .padding(if !self.show_accounts && self.login_view(cx) {
                             0.
                         } else {
@@ -1054,5 +1086,94 @@ mod tests {
         assert!(state.snapshot.is_none());
         state.complete(Ok(Snapshot::default()));
         assert!(state.error.is_none());
+    }
+
+    #[gpui::test]
+    fn history_defaults_and_filters(cx: &mut gpui::TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Claude, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |footer, _w, cx| {
+                assert_eq!(
+                    footer.history_period,
+                    monocode_core::usage_history::UsagePeriod::Today
+                );
+                assert!(!footer.history_project_only);
+                assert!(footer.history_path.is_none());
+
+                // Toggle project filter
+                footer.toggle_history_project(cx);
+                assert!(footer.history_project_only);
+
+                // Change period
+                footer.set_history_period(monocode_core::usage_history::UsagePeriod::Last7Days, cx);
+                assert_eq!(
+                    footer.history_period,
+                    monocode_core::usage_history::UsagePeriod::Last7Days
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn switching_accounts_discards_pending_usage_totals(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-footer-usage-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage-history.sqlite");
+        let ledger = monocode_core::usage_history::Ledger::open(&path).unwrap();
+        ledger
+            .record(&monocode_core::usage_history::UsageReceipt {
+                id: "receipt".into(),
+                provider: "codex".into(),
+                model: "model".into(),
+                account_id: Some("default".into()),
+                input_tokens: 100,
+                session_id: None,
+                project: None,
+                model_id: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: None,
+            })
+            .unwrap();
+        let footer = cx.new(|cx| UsageFooter::new(Kind::Codex, cx));
+        footer.update(cx, |footer, cx| {
+            footer.set_history_path(path);
+            footer.set_history_period(monocode_core::usage_history::UsagePeriod::AllTime, cx);
+            footer.refresh_history(cx);
+            footer.context(
+                Kind::Codex,
+                monocode_core::accounts::Profile::new("different-account", &dir),
+                None,
+                "/project".into(),
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        footer.update(cx, |footer, cx| {
+            assert!(
+                footer.history_summary.is_none(),
+                "late totals from another account cannot be painted"
+            );
+            footer.refresh_history(cx);
+        });
+        cx.run_until_parked();
+        footer.update(cx, |footer, _| {
+            assert_eq!(footer.history_summary.as_ref().unwrap().receipt_count, 0)
+        });
+        drop(ledger);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

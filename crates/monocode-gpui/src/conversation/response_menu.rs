@@ -430,6 +430,7 @@ mod tests {
 
     fn model(id: &str, name: &str) -> Model {
         Model {
+            metadata: None,
             id: id.into(),
             name: name.into(),
             alias_target: None,

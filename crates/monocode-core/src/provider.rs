@@ -51,8 +51,10 @@ pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Pat
 }
 mod questions;
 mod rewind;
+mod session_fork;
+pub use session_fork::{fork_session, omp_todos, supports_session_fork, ForkBinding};
 mod tasks;
-pub use rewind::{rewind_last_turn, supports_rewind, RewindError};
+pub use rewind::{rewind_last_turn, supports_rewind, RewindError, RewindTarget};
 #[cfg(all(test, unix))]
 mod text_tests;
 pub use kind::Kind;
@@ -69,6 +71,22 @@ pub struct Request {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub settings: Settings,
+}
+
+impl Request {
+    /// Imported histories and resumed goals must retain their exact context.
+    fn required_session_id(&self) -> Option<&str> {
+        self.settings
+            .external_session
+            .as_ref()
+            .map(|binding| binding.session_id.as_str())
+            .or_else(|| {
+                self.settings
+                    .local_goal_id
+                    .as_ref()
+                    .and(self.provider_id.as_deref())
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -423,24 +441,17 @@ impl Protocol {
             return Ok(events);
         }
         let mut started_turn = None;
-        if self.request.kind == Kind::Codex {
-            if v["id"] == 2 {
-                if let Some(id) = v["result"]["thread"]["id"].as_str() {
-                    self.request.provider_id = Some(id.into());
+        if self.request.kind == Kind::Codex && (v["method"] == "turn/started" || v["id"] == 3) {
+            let turn = if v["id"] == 3 {
+                &v["result"]["turn"]
+            } else {
+                &v["params"]["turn"]
+            };
+            if let Some(id) = turn["id"].as_str() {
+                if self.active_turn.as_deref() != Some(id) {
+                    started_turn = Some(id.to_owned());
                 }
-            }
-            if v["method"] == "turn/started" || v["id"] == 3 {
-                let turn = if v["id"] == 3 {
-                    &v["result"]["turn"]
-                } else {
-                    &v["params"]["turn"]
-                };
-                if let Some(id) = turn["id"].as_str() {
-                    if self.active_turn.as_deref() != Some(id) {
-                        started_turn = Some(id.to_owned());
-                    }
-                    self.active_turn = Some(id.into());
-                }
+                self.active_turn = Some(id.into());
             }
         }
         if (self.request.kind == Kind::Claude && v["type"] == "system" && v["subtype"] == "init")
@@ -483,7 +494,7 @@ impl Protocol {
                     let message = codex_error(error, "RPC request failed");
                     if v["id"] == 2
                         && self.request.provider_id.is_some()
-                        && self.request.settings.external_session.is_none()
+                        && self.request.required_session_id().is_none()
                         && lifecycle::recoverable_codex_resume(&message)
                     {
                         if self.request.settings.mono.is_some() {
@@ -558,13 +569,16 @@ impl Protocol {
                         let id = v["result"]["thread"]["id"]
                             .as_str()
                             .ok_or("Codex returned no thread id")?;
-                        if let Some(binding) = &self.request.settings.external_session {
-                            if id != binding.session_id {
-                                return Err(
-                                    "Codex resumed a different thread; no prompt was sent".into()
-                                );
-                            }
+                        if self
+                            .request
+                            .required_session_id()
+                            .is_some_and(|expected| id != expected)
+                        {
+                            return Err(
+                                "Codex resumed a different thread; no prompt was sent".into()
+                            );
                         }
+                        self.request.provider_id = Some(id.into());
                         events.push(Event::SessionId(id.into()));
                         if let Some(model) = v["result"]["model"].as_str() {
                             events.push(Event::Model(model.into()));
@@ -631,7 +645,10 @@ impl Protocol {
                         if usage["last"].is_object() && (total == 0 || total != self.usage_total) {
                             self.usage_total = total;
                             let last = &usage["last"];
-                            self.metrics.input_tokens += last["inputTokens"].as_u64().unwrap_or(0);
+                            self.metrics.input_tokens += last["inputTokens"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .saturating_sub(last["cachedInputTokens"].as_u64().unwrap_or(0));
                             self.metrics.output_tokens +=
                                 last["outputTokens"].as_u64().unwrap_or(0);
                             self.metrics.cache_read_tokens +=
@@ -640,11 +657,17 @@ impl Protocol {
                                 last["cacheWriteInputTokens"].as_u64().unwrap_or(0);
                             if (last.get("cachedInputTokens").is_some()
                                 || last.get("cacheWriteInputTokens").is_some())
-                                && self.metrics.input_tokens > 0
+                                && self
+                                    .metrics
+                                    .input_tokens
+                                    .saturating_add(self.metrics.cache_read_tokens)
+                                    .saturating_add(self.metrics.cache_write_tokens)
+                                    > 0
                             {
                                 self.metrics.cache_hit_percent = Some(
                                     self.metrics.cache_read_tokens as f64
                                         / (self.metrics.input_tokens
+                                            + self.metrics.cache_read_tokens
                                             + self.metrics.cache_write_tokens)
                                             as f64
                                         * 100.,
@@ -2026,6 +2049,48 @@ mod tests {
             used: Some(2050),
             window: Some(200000)
         }));
+    }
+    #[test]
+    fn codex_inclusive_input_is_disjoint_and_fully_cached_prompts_report_a_hit_rate() {
+        let mut codex = protocol(Kind::Codex);
+        let frame = json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+            "last":{"inputTokens":1000,"cachedInputTokens":800,"outputTokens":50,"totalTokens":1050},
+            "total":{"totalTokens":1050}
+        }}});
+        let events = codex.frame(frame.clone(), &mut Vec::new()).unwrap();
+        assert!(events.iter().any(|event|matches!(event, Event::Metrics(m) if
+            m.input_tokens==200 && m.cache_read_tokens==800 && m.output_tokens==50 && m.cache_hit_percent==Some(80.0))));
+        assert!(
+            !codex
+                .frame(frame, &mut Vec::new())
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Event::Metrics(_))),
+            "repeated cumulative updates must not duplicate spend"
+        );
+        let mut cached = protocol(Kind::Codex);
+        let events=cached.frame(json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+            "last":{"inputTokens":1000,"cachedInputTokens":1000,"outputTokens":20,"totalTokens":1020},
+            "total":{"totalTokens":1020}
+        }}}), &mut Vec::new()).unwrap();
+        assert!(events.iter().any(|event|matches!(event, Event::Metrics(m) if m.input_tokens==0 && m.cache_hit_percent==Some(100.0))));
+    }
+    #[test]
+    fn goal_resume_rejects_missing_and_different_codex_threads_before_prompting() {
+        for response in [
+            json!({"id":2,"error":{"message":"thread not found"}}),
+            json!({"id":2,"result":{"thread":{"id":"replacement"}}}),
+        ] {
+            let mut p = protocol(Kind::Codex);
+            p.request.provider_id = Some("saved".into());
+            p.request.settings.local_goal_id = Some("goal".into());
+            let mut out = Vec::new();
+            p.frame(json!({"id":1,"result":{}}), &mut out).unwrap();
+            out.clear();
+            assert!(p.frame(response, &mut out).is_err());
+            assert!(out.is_empty(), "no new thread or prompt may be sent");
+            assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
+        }
     }
     #[test]
     fn codex_handshake_stream_snapshot_and_resume() {

@@ -7,13 +7,25 @@ use serde_json::Value;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Panel {
     Tasks(TaskList),
-    Agent(AgentRun),
+    Agent(Box<AgentRun>),
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskList {
     pub items: Vec<Task>,
     #[serde(default)]
     pub explanation: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<TaskPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task: Option<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPhase {
+    pub name: String,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -21,6 +33,14 @@ pub struct Task {
     pub id: Option<String>,
     pub text: String,
     pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,12 +49,16 @@ pub enum TaskStatus {
     InProgress,
     Completed,
     Cancelled,
+    Abandoned,
+    Blocked,
 }
 impl TaskStatus {
     pub fn parse(value: &str) -> Self {
         match value.to_lowercase().replace([' ', '-', '_'], "").as_str() {
             "completed" | "complete" | "done" => Self::Completed,
             "inprogress" | "active" | "running" => Self::InProgress,
+            "abandoned" | "dropped" => Self::Abandoned,
+            "blocked" => Self::Blocked,
             "cancelled" | "canceled" | "skipped" => Self::Cancelled,
             _ => Self::Pending,
         }
@@ -45,6 +69,8 @@ impl TaskStatus {
             Self::InProgress => "In progress",
             Self::Completed => "Completed",
             Self::Cancelled => "Cancelled",
+            Self::Abandoned => "Abandoned",
+            Self::Blocked => "Blocked",
         }
     }
 }
@@ -58,7 +84,7 @@ impl TaskList {
         let total = self
             .items
             .iter()
-            .filter(|t| t.status != TaskStatus::Cancelled)
+            .filter(|t| !matches!(t.status, TaskStatus::Cancelled | TaskStatus::Abandoned))
             .count();
         if total > 0 && done == total {
             "Complete".into()
@@ -70,30 +96,188 @@ impl TaskList {
         }
     }
     pub fn from_value(value: &Value) -> Option<Self> {
-        let rows = value
-            .get("todos")
-            .or_else(|| value.get("plan"))
-            .or_else(|| value.get("items"))?
-            .as_array()?;
-        let items = rows
-            .iter()
-            .filter_map(|row| {
-                let text = ["content", "activeForm", "text", "step"]
-                    .iter()
-                    .find_map(|key| string(&row[*key]))?;
-                let id = string(&row["id"]).or_else(|| row["id"].as_i64().map(|id| id.to_string()));
-                Some(Task {
-                    id,
-                    text,
-                    status: TaskStatus::parse(row["status"].as_str().unwrap_or("pending")),
-                })
+        let explanation = string(&value["explanation"]).unwrap_or_default();
+        let mut phases = Vec::new();
+        let mut items = Vec::new();
+
+        let raw_phases = value
+            .get("phases")
+            .or_else(|| value.get("todoPhases"))
+            .or_else(|| value.get("todo_phases"))
+            .or_else(|| value.get("details").and_then(|d| d.get("phases")))
+            .or_else(|| {
+                value
+                    .get("data")
+                    .and_then(|d| d.get("todoPhases").or_else(|| d.get("phases")))
             })
-            .collect();
+            .and_then(Value::as_array)
+            .or_else(|| {
+                value.as_array().filter(|arr| {
+                    !arr.is_empty()
+                        && arr.iter().all(|el| {
+                            el.is_object()
+                                && (el.get("name").is_some() || el.get("phase").is_some())
+                        })
+                })
+            });
+
+        if let Some(phase_rows) =
+            raw_phases.filter(|rows| !rows.is_empty() || !value["items"].is_array())
+        {
+            for phase_row in phase_rows {
+                let name = string(&phase_row["name"])
+                    .or_else(|| string(&phase_row["phase"]))
+                    .unwrap_or_else(|| "Tasks".into());
+                let task_rows = phase_row
+                    .get("tasks")
+                    .or_else(|| phase_row.get("items"))
+                    .and_then(Value::as_array);
+                let mut phase_tasks = Vec::new();
+                if let Some(tasks) = task_rows {
+                    for row in tasks {
+                        if let Some(task) = parse_task(row, Some(&name)) {
+                            items.push(task.clone());
+                            phase_tasks.push(task);
+                        }
+                    }
+                }
+                phases.push(TaskPhase {
+                    name,
+                    tasks: phase_tasks,
+                });
+            }
+        } else if let Some(init_list) = value.get("list").and_then(Value::as_array) {
+            for phase_row in init_list {
+                let name = string(&phase_row["phase"])
+                    .or_else(|| string(&phase_row["name"]))
+                    .unwrap_or_else(|| "Tasks".into());
+                let mut phase_tasks = Vec::new();
+                if let Some(items_arr) = phase_row
+                    .get("items")
+                    .or_else(|| phase_row.get("tasks"))
+                    .and_then(Value::as_array)
+                {
+                    for row in items_arr {
+                        if let Some(task) = parse_task(row, Some(&name)) {
+                            items.push(task.clone());
+                            phase_tasks.push(task);
+                        }
+                    }
+                }
+                phases.push(TaskPhase {
+                    name,
+                    tasks: phase_tasks,
+                });
+            }
+        } else {
+            let rows = value
+                .get("todos")
+                .or_else(|| value.get("plan"))
+                .or_else(|| value.get("items"))
+                .or_else(|| value.get("tasks"))
+                .or_else(|| value.get("taskList").and_then(|t| t.get("items")))
+                .and_then(Value::as_array)
+                .or_else(|| {
+                    value.as_array().filter(|arr| {
+                        arr.is_empty()
+                            || arr.iter().all(|el| {
+                                el.is_string()
+                                    || (el.is_object()
+                                        && ["content", "text", "activeForm", "step", "task"]
+                                            .iter()
+                                            .any(|k| el.get(*k).is_some()))
+                            })
+                    })
+                })?;
+            for row in rows {
+                if let Some(task) = parse_task(row, None) {
+                    items.push(task);
+                }
+            }
+        }
+
+        let explicit_task = string(&value["current_task"])
+            .or_else(|| string(&value["currentTask"]))
+            .or_else(|| string(&value["activeTask"]));
+        let explicit_phase = string(&value["current_phase"])
+            .or_else(|| string(&value["currentPhase"]))
+            .or_else(|| string(&value["activePhase"]));
+
+        let (computed_phase, computed_task) = {
+            let in_progress = items.iter().find(|t| t.status == TaskStatus::InProgress);
+            let target =
+                in_progress.or_else(|| items.iter().find(|t| t.status == TaskStatus::Pending));
+            (
+                target.and_then(|t| t.phase.clone()),
+                target.map(|t| t.text.clone()),
+            )
+        };
+
+        let current_task = explicit_task.or(computed_task);
+        let current_phase = explicit_phase.or(computed_phase);
+
         Some(Self {
             items,
-            explanation: string(&value["explanation"]).unwrap_or_default(),
+            explanation,
+            phases,
+            current_phase,
+            current_task,
         })
     }
+}
+
+fn parse_task(row: &Value, phase_name: Option<&str>) -> Option<Task> {
+    let text = if let Some(s) = row.as_str() {
+        s.to_string()
+    } else {
+        ["content", "activeForm", "text", "step", "task"]
+            .iter()
+            .find_map(|key| string(&row[*key]))?
+    };
+    let id = if row.is_object() {
+        string(&row["id"]).or_else(|| row["id"].as_i64().map(|id| id.to_string()))
+    } else {
+        None
+    };
+    let status = if row.is_object() {
+        TaskStatus::parse(row["status"].as_str().unwrap_or("pending"))
+    } else {
+        TaskStatus::Pending
+    };
+    let blocker = if row.is_object() {
+        string(&row["blocker"]).or_else(|| string(&row["reason"]))
+    } else {
+        None
+    };
+    let details = if row.is_object() {
+        string(&row["details"])
+    } else {
+        None
+    };
+    let notes = if row.is_object() {
+        row["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let phase = if row.is_object() {
+        string(&row["phase"]).or_else(|| phase_name.map(str::to_owned))
+    } else {
+        phase_name.map(str::to_owned)
+    };
+    Some(Task {
+        id,
+        text,
+        status,
+        blocker,
+        details,
+        notes,
+        phase,
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +295,28 @@ pub struct AgentRun {
     pub brief: String,
     #[serde(default)]
     pub steps: Vec<AgentStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStep {
@@ -131,6 +337,14 @@ pub struct AgentStep {
     /// Provider arguments and display metadata needed by normal tool rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 impl AgentStep {
     /// Mirror a child call without reducing its file/command metadata to prose.
@@ -170,6 +384,7 @@ impl AgentStep {
                 .cloned(),
             detail_omitted,
             display: Some(display),
+            ..Self::default()
         }
     }
 
@@ -248,10 +463,41 @@ impl AgentRun {
                 .or_else(|| string(&input["agentName"]))
                 .or_else(|| agent_path_name(input)),
             model: string(&input["model"]),
-            agent_type: string(&input["subagent_type"]),
+            agent_type: string(&input["subagent_type"])
+                .or_else(|| string(&input["agent"]))
+                .or_else(|| string(&input["agentType"])),
             brief: string(&input["description"])
                 .or_else(|| string(&input["prompt"]))
+                .or_else(|| string(&input["task"]))
                 .unwrap_or_default(),
+            parent_id: string(&input["parent_id"])
+                .or_else(|| string(&input["parentId"]))
+                .or_else(|| string(&input["parentToolCallId"])),
+            task_id: string(&input["task_id"])
+                .or_else(|| string(&input["taskId"]))
+                .or_else(|| string(&input["id"])),
+            session_id: string(&input["session_id"])
+                .or_else(|| string(&input["sessionId"]))
+                .or_else(|| string(&input["sessionFile"])),
+            task_path: string(&input["task_path"])
+                .or_else(|| string(&input["taskPath"]))
+                .or_else(|| string(&input["agentPath"]))
+                .or_else(|| string(&input["sessionFile"])),
+            status: string(&input["status"]),
+            thinking: string(&input["thinking"]).or_else(|| string(&input["thought"])),
+            last_intent: string(&input["last_intent"]).or_else(|| string(&input["lastIntent"])),
+            current_tool: string(&input["current_tool"]).or_else(|| string(&input["currentTool"])),
+            tool_count: input["tool_count"]
+                .as_u64()
+                .or_else(|| input["toolCount"].as_u64())
+                .map(|v| v as usize),
+            duration_ms: input["duration_ms"]
+                .as_u64()
+                .or_else(|| input["durationMs"].as_u64()),
+            cost: input["cost"]
+                .as_f64()
+                .map(|c| format!("{:.4}", c))
+                .or_else(|| string(&input["cost"])),
             ..Self::default()
         }
     }
@@ -369,6 +615,18 @@ impl AgentRun {
             }
             if step.state.is_none() {
                 step.state.clone_from(&old.state);
+            }
+            if step.intent.is_none() {
+                step.intent.clone_from(&old.intent);
+            }
+            if step.args.is_none() {
+                step.args.clone_from(&old.args);
+            }
+            if step.is_error.is_none() {
+                step.is_error.clone_from(&old.is_error);
+            }
+            if step.duration_ms.is_none() {
+                step.duration_ms.clone_from(&old.duration_ms);
             }
             step.preview = merge_metadata(old.preview.as_ref(), step.preview.as_ref());
             step.display = merge_metadata(old.display.as_ref(), step.display.as_ref());
@@ -553,11 +811,29 @@ impl ToolCall {
         }
         let input: Value = serde_json::from_str(&self.input).unwrap_or_default();
         let name = self.name.to_lowercase().replace([' ', '-', '_'], "");
-        if ["todowrite", "writetodos", "updatetodos", "updateplan"]
-            .iter()
-            .any(|suffix| name == *suffix || name.ends_with(&format!(":{suffix}")))
+        if [
+            "todo",
+            "todos",
+            "settodos",
+            "todowrite",
+            "writetodos",
+            "updatetodos",
+            "updateplan",
+        ]
+        .iter()
+        .any(|suffix| name == *suffix || name.ends_with(&format!(":{suffix}")))
         {
-            return TaskList::from_value(&input).map(Panel::Tasks);
+            if let Some(list) = self.display.as_ref().and_then(TaskList::from_value) {
+                return Some(Panel::Tasks(list));
+            }
+            if let Some(list) = TaskList::from_value(&input) {
+                return Some(Panel::Tasks(list));
+            }
+            if let Ok(output_val) = serde_json::from_str::<Value>(&self.output) {
+                if let Some(list) = TaskList::from_value(&output_val) {
+                    return Some(Panel::Tasks(list));
+                }
+            }
         }
         let display = self.display.as_ref().unwrap_or(&input["__desktop"]);
         let title = display["title"].as_str().unwrap_or(&self.name);
@@ -574,7 +850,7 @@ impl ToolCall {
             if run.name.is_none() && run.brief.is_empty() {
                 run.brief = title.into();
             }
-            return Some(Panel::Agent(run));
+            return Some(Panel::Agent(Box::new(run)));
         }
         None
     }
@@ -711,9 +987,10 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
                 .as_object()
                 .is_some_and(|fields| !fields.is_empty())
                 .then_some(display),
+            ..Default::default()
         });
     }
-    Some(Panel::Agent(run))
+    Some(Panel::Agent(Box::new(run)))
 }
 
 pub fn desktop_agent(run: &AgentRun) -> Value {
@@ -844,5 +1121,141 @@ mod tests {
             serde_json::from_str::<ToolCall>(&serde_json::to_string(&call).unwrap()).unwrap(),
             call
         );
+    }
+    #[test]
+    fn agent_run_metadata_and_steps_roundtrip_backward_compatibly() {
+        let mut run = AgentRun {
+            ids: vec!["child-1".into()],
+            name: Some("Scout".into()),
+            model: Some("claude-3-5-sonnet".into()),
+            agent_type: Some("scout".into()),
+            brief: "Explore codebase".into(),
+            parent_id: Some("call-parent".into()),
+            task_id: Some("task-123".into()),
+            session_id: Some("session-abc".into()),
+            task_path: Some("/tmp/session.jsonl".into()),
+            status: Some("running".into()),
+            thinking: Some("Analyzing auth flow".into()),
+            last_intent: Some("Reading main.rs".into()),
+            current_tool: Some("read".into()),
+            tool_count: Some(5),
+            duration_ms: Some(1250),
+            cost: Some("0.0042".into()),
+            ..Default::default()
+        };
+        let step = AgentStep {
+            id: "step-1".into(),
+            kind: "tool".into(),
+            text: "read src/main.rs".into(),
+            state: Some(ToolState::Running),
+            detail: String::new(),
+            tool_kind: Some("read".into()),
+            intent: Some("Read source".into()),
+            args: Some(r#"{"path":"src/main.rs"}"#.into()),
+            is_error: Some(false),
+            duration_ms: Some(250),
+            ..Default::default()
+        };
+        run.upsert(step);
+        let serialized = serde_json::to_string(&run).unwrap();
+        let deserialized: AgentRun = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(run, deserialized);
+    }
+    #[test]
+    fn structured_omp_todo_phases_current_task_blockers_and_abandoned() {
+        let payload = json!({
+            "phases": [
+                {
+                    "name": "Discovery",
+                    "tasks": [
+                        {"content": "Audit codebase", "status": "completed"}
+                    ]
+                },
+                {
+                    "name": "Implementation",
+                    "tasks": [
+                        {"content": "Write migration", "status": "in_progress"},
+                        {"content": "Integration check", "status": "blocked", "blocker": "Waiting on PR #42"}
+                    ]
+                },
+                {
+                    "name": "Cleanup",
+                    "tasks": [
+                        {"content": "Drop legacy shim", "status": "abandoned"}
+                    ]
+                }
+            ]
+        });
+
+        let list = TaskList::from_value(&payload).unwrap();
+        assert_eq!(list.phases.len(), 3);
+        assert_eq!(list.items.len(), 4);
+        assert_eq!(list.current_phase.as_deref(), Some("Implementation"));
+        assert_eq!(list.current_task.as_deref(), Some("Write migration"));
+
+        // Abandoned must NOT be completed or pending!
+        let abandoned_task = list
+            .items
+            .iter()
+            .find(|t| t.text == "Drop legacy shim")
+            .unwrap();
+        assert_eq!(abandoned_task.status, TaskStatus::Abandoned);
+        assert_ne!(abandoned_task.status, TaskStatus::Completed);
+        assert_ne!(abandoned_task.status, TaskStatus::Pending);
+
+        // Blocked preserves blocker note
+        let blocked_task = list
+            .items
+            .iter()
+            .find(|t| t.text == "Integration check")
+            .unwrap();
+        assert_eq!(blocked_task.status, TaskStatus::Blocked);
+        assert_eq!(blocked_task.blocker.as_deref(), Some("Waiting on PR #42"));
+
+        // Progress: 1 completed out of 2 active (completed + in_progress; abandoned & cancelled excluded)
+        assert_eq!(list.progress(), "1 of 3");
+
+        // Roundtrip serialization preserves backward compatibility
+        let serialized = serde_json::to_string(&list).unwrap();
+        let roundtripped: TaskList = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(list, roundtripped);
+    }
+
+    #[test]
+    fn legacy_flat_task_payloads_claude_codex_opencode() {
+        // Claude todos format
+        let claude = json!({
+            "todos": [
+                {"content": "Write docs", "status": "completed"},
+                {"content": "Test edge cases", "status": "pending"}
+            ]
+        });
+        let claude_list = TaskList::from_value(&claude).unwrap();
+        assert_eq!(claude_list.items.len(), 2);
+        assert!(claude_list.phases.is_empty());
+        assert_eq!(claude_list.current_task.as_deref(), Some("Test edge cases"));
+
+        // Codex plan format
+        let codex = json!({
+            "plan": [
+                {"text": "Investigate bug", "status": "in_progress"},
+                {"text": "Ship fix", "status": "pending"}
+            ]
+        });
+        let codex_list = TaskList::from_value(&codex).unwrap();
+        assert_eq!(codex_list.items.len(), 2);
+        assert!(codex_list.phases.is_empty());
+        assert_eq!(codex_list.current_task.as_deref(), Some("Investigate bug"));
+
+        // OpenCode items format
+        let opencode = json!({
+            "items": [
+                {"content": "Step 1", "status": "completed"},
+                {"content": "Step 2", "status": "pending"}
+            ]
+        });
+        let opencode_list = TaskList::from_value(&opencode).unwrap();
+        assert_eq!(opencode_list.items.len(), 2);
+        assert!(opencode_list.phases.is_empty());
     }
 }

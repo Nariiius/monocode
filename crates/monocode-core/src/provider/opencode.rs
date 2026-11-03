@@ -736,8 +736,21 @@ pub(super) fn rewind(
     if candidates.iter().all(|(_, time)| time.is_some()) {
         candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     }
-    let message = candidates
-        .last()
+    let selected = request
+        .settings
+        .rewind_target
+        .as_ref()
+        .map(|target| {
+            if candidates.len() != target.user_count {
+                return Err("OpenCode history differs from the displayed conversation".to_owned());
+            }
+            candidates
+                .get(target.user_index)
+                .ok_or("Selected OpenCode user message is unavailable".to_owned())
+        })
+        .transpose()?;
+    let message = selected
+        .or_else(|| candidates.last())
         .map(|(id, _)| id)
         .ok_or("OpenCode did not expose the last user message")?;
     let result = client.revert(session, message);
@@ -748,4 +761,29 @@ pub(super) fn rewind(
     // A reverted history must never be resumed by the old warm generation.
     drop(server);
     Ok(session.into())
+}
+
+/// Copies the settled provider session; never resumes or reverts the original.
+pub(super) fn fork_session(request: &Request) -> Result<String, String> {
+    let cancel = AtomicBool::new(false);
+    let source = request
+        .provider_id
+        .as_deref()
+        .ok_or("No OpenCode session to copy")?;
+    let v2 = generation(request, &cancel)?;
+    let (client, server) = connect(request, &cancel, v2)?;
+    let result = client.request(
+        "POST",
+        &client.path(&format!("/session/{}/fork", client::encode(source))),
+        Some(json!({})),
+    )?;
+    let child = result["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && *id != source)
+        .ok_or("OpenCode did not confirm an independent fork")?
+        .to_owned();
+    if let Some(server) = server {
+        park(server, request, source.into());
+    }
+    Ok(child)
 }

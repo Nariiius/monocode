@@ -233,7 +233,7 @@ impl Conversation {
     /// session resumes on the new account; an idle one just waits for the
     /// next message there.
     pub(crate) fn switch_account(&mut self, profile: Profile, cx: &mut Context<Self>) {
-        if self.editing_last_turn.pending() {
+        if self.fork_pending || self.editing_last_turn.pending() {
             return;
         }
         if self.needs_history_restore() {

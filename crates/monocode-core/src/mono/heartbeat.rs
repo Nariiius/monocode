@@ -551,6 +551,7 @@ mod tests {
     #[test]
     fn heartbeat_model_prefers_cheap_catalog_entries_and_falls_back() {
         let m = |id: &str, efforts: &[&str]| crate::catalog::Model {
+            metadata: None,
             id: id.into(),
             name: id.into(),
             alias_target: None,

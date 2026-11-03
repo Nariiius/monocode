@@ -83,6 +83,7 @@ pub(super) fn models(rows: &Value) -> Vec<Model> {
                     choices: vec![("200k".into(), "200k".into()), ("1m".into(), "1M".into())],
                 });
             }
+            model.metadata = super::insights::parse_catalog_metadata(row, "Claude");
             Some(model)
         })
         .collect()

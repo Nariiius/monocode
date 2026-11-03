@@ -35,8 +35,13 @@ impl Protocol {
         if !self.request.kind.can_steer() || !self.ready() || self.done {
             return Ok(vec![Event::FollowUpFailed {
                 id: message.id,
-                error: "The provider is not ready for a follow-up. Resume the queue to retry."
-                    .into(),
+                error: if self.request.kind == Kind::Codex
+                    && (self.active_turn.is_none() || self.done)
+                {
+                    "No active turn to steer; keep this message as the next turn".into()
+                } else {
+                    "The provider is not ready for a follow-up. Resume the queue to retry.".into()
+                },
             }]);
         }
         let mut request = self.request.clone();
@@ -258,6 +263,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn codex_steer_idle_race_and_done_return_no_active_turn_error() {
+        let mut p = protocol(Kind::Codex);
+        p.active_turn = None;
+        let message = Message {
+            id: "idle-race".into(),
+            text: "steer after turn finished".into(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let events = p.steer(message.clone(), &mut out).unwrap();
+        assert!(out.is_empty(), "must not write to stdin if no active turn");
+        assert_eq!(
+            events,
+            vec![Event::FollowUpFailed {
+                id: "idle-race".into(),
+                error: "No active turn to steer; keep this message as the next turn".into(),
+            }]
+        );
+
+        p.active_turn = Some("turn-123".into());
+        p.done = true;
+        let events = p.steer(message.clone(), &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            events,
+            vec![Event::FollowUpFailed {
+                id: "idle-race".into(),
+                error: "No active turn to steer; keep this message as the next turn".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn unready_non_codex_provider_steer_returns_generic_not_ready_error() {
+        let mut p = protocol(Kind::Claude);
+        p.follow_up_ready = false;
+        let message = Message {
+            id: "claude-unready".into(),
+            text: "steer while claude not ready".into(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let events = p.steer(message.clone(), &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            events,
+            vec![Event::FollowUpFailed {
+                id: "claude-unready".into(),
+                error: "The provider is not ready for a follow-up. Resume the queue to retry."
+                    .into(),
+            }]
+        );
     }
 
     #[cfg(unix)]

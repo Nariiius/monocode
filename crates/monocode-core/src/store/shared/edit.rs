@@ -40,6 +40,7 @@ impl Store {
         &self,
         id: i64,
         expected: &[Row],
+        selected: usize,
         turn_id: Option<&str>,
     ) -> Result<EditSnapshot, String> {
         self.shared_writable()?;
@@ -64,10 +65,20 @@ impl Store {
         if rows != expected {
             return Err("Conversation changed; reopen it before editing".into());
         }
-        let latest = blocks
-            .iter()
-            .rposition(|b| b["role"] == "user" && b["internal"] != true && b["draft"] != true)
-            .ok_or("No user message to edit")?;
+        let mut offset = 0;
+        let mut latest = None;
+        for (index, block) in blocks.iter().enumerate() {
+            if offset == selected
+                && block["role"] == "user"
+                && block["internal"] != true
+                && block["draft"] != true
+            {
+                latest = Some(index);
+                break;
+            }
+            offset += blocks::project(std::slice::from_ref(block))?.len();
+        }
+        let latest = latest.ok_or("Selected message is not an editable user turn")?;
         let block = &blocks[latest];
         if ["secondOpinion", "noteCard", "ciContext"]
             .iter()

@@ -12,6 +12,8 @@ use std::sync::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
+    Duplicate,
+    DuplicateContext,
     New,
     Project,
     Model,
@@ -24,9 +26,16 @@ pub(crate) enum Command {
     Plan,
     Operator,
     Orchestrator,
+    Usage,
 }
 const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::New, "New conversation", "⌘N"),
+    (Command::Duplicate, "Duplicate session", ""),
+    (
+        Command::DuplicateContext,
+        "Duplicate session with copied context",
+        "",
+    ),
     (Command::Project, "Open project", "⌘O"),
     (Command::Model, "Switch model", "⌘."),
     (Command::Settings, "Open settings", "⌘,"),
@@ -42,6 +51,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Plan, "Toggle Plan mode", ""),
     (Command::Operator, "Toggle Operator", ""),
     (Command::Orchestrator, "Toggle Orchestrator", ""),
+    (Command::Usage, "Open usage dashboard", ""),
 ];
 pub(crate) enum Picked {
     File(String),

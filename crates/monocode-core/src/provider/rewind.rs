@@ -2,6 +2,13 @@
 //! The methods and message shapes mirror the checked-in Codex and Pi adapters.
 use super::*;
 
+#[derive(Clone, Debug)]
+pub struct RewindTarget {
+    pub user_index: usize,
+    pub user_count: usize,
+    pub prompt: String,
+}
+
 #[derive(Debug)]
 pub struct RewindError {
     pub message: String,
@@ -63,6 +70,12 @@ pub fn rewind_last_turn(
     crate::scm::shell::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
+    if let Some(binding) = &request.settings.external_session {
+        command.envs(binding.environment());
+        if request.kind == Kind::Omp {
+            command.env_remove("OMP_PROFILE");
+        }
+    }
     if request.kind == Kind::Codex {
         command.arg("app-server");
     } else {
@@ -82,15 +95,36 @@ pub fn rewind_last_turn(
     };
     if rpc.pi {
         let state = rpc.call("get_state", json!({}))?;
-        if pi_binding(&state).as_deref() != Some(session) {
+        let expected = request
+            .settings
+            .external_session
+            .as_ref()
+            .map(|binding| binding.session_id.as_str())
+            .unwrap_or(session);
+        if pi_binding(&state).as_deref() != Some(expected) {
             return Err("Pi resumed a different session; history was preserved".into());
         }
         if state["isStreaming"] == true || state["isCompacting"] == true {
             return Err("Stop the current turn before editing the last message".into());
         }
-        let messages = rpc.call("get_fork_messages", json!({}))?;
-        let entry = last_fork_entry(&messages)?;
-        let fork = rpc.call("fork", json!({"entryId":entry}))?;
+        let omp = request.kind == Kind::Omp;
+        let messages = rpc.call(
+            if omp {
+                "get_branch_messages"
+            } else {
+                "get_fork_messages"
+            },
+            json!({}),
+        )?;
+        let entry = if let Some(target) = &request.settings.rewind_target {
+            selected_fork_entry(&messages, target)?
+        } else {
+            last_fork_entry(&messages)?
+        };
+        let fork = rpc.call(
+            if omp { "branch" } else { "fork" },
+            json!({"entryId":entry}),
+        )?;
         if fork["cancelled"] == true {
             return Err("Edit cancelled".into());
         }
@@ -151,6 +185,28 @@ fn last_fork_entry(data: &Value) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or_else(|| "No user message to edit".into())
 }
+fn selected_fork_entry(data: &Value, target: &RewindTarget) -> Result<String, String> {
+    let messages = data["messages"]
+        .as_array()
+        .ok_or("Provider did not expose user message identities")?;
+    if messages.len() != target.user_count {
+        return Err(
+            "Provider history differs from the displayed conversation; history was preserved"
+                .into(),
+        );
+    }
+    let selected = messages
+        .get(target.user_index)
+        .ok_or("Selected provider message is unavailable")?;
+    if selected["text"].as_str() != Some(target.prompt.as_str()) {
+        return Err("Selected provider message no longer matches; history was preserved".into());
+    }
+    selected["entryId"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or("Provider did not expose the selected message identity".into())
+}
 fn pi_binding(state: &Value) -> Option<String> {
     let id = state["sessionId"]
         .as_str()
@@ -162,14 +218,29 @@ fn pi_binding(state: &Value) -> Option<String> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
     .then(|| id.to_owned())
 }
-struct Rpc<'a> {
-    wire: &'a mut parked::Wire,
-    serial: u64,
-    pi: bool,
+pub(super) struct Rpc<'a> {
+    pub(super) wire: &'a mut parked::Wire,
+    pub(super) serial: u64,
+    pub(super) pi: bool,
 }
 impl Rpc<'_> {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, RewindError> {
-        let mutating = method == "thread/revert";
+        self.call_inner(method, params, None)
+    }
+    pub(super) fn call_bounded(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RewindError> {
+        self.call_inner(method, params, Some(Duration::from_secs(45)))
+    }
+    fn call_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Option<Duration>,
+    ) -> Result<Value, RewindError> {
+        let mutating = matches!(method, "thread/revert" | "thread/fork" | "fork" | "branch");
         self.serial += 1;
         let id = if self.pi {
             json!(format!("native-edit-{}", self.serial))
@@ -188,9 +259,10 @@ impl Rpc<'_> {
             .map_err(|error| transport_error(error, mutating))?;
         let started = Instant::now();
         loop {
-            let timeout = self
-                .pi
-                .then(|| Duration::from_secs(if method == "get_state" { 45 } else { 15 }));
+            let timeout = deadline.or_else(|| {
+                self.pi
+                    .then(|| Duration::from_secs(if method == "get_state" { 45 } else { 15 }))
+            });
             if timeout.is_some_and(|timeout| started.elapsed() > timeout) {
                 return Err(transport_error(
                     format!("Provider did not confirm {method}; local history was preserved"),
@@ -255,6 +327,22 @@ impl Rpc<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_message_rewind_requires_exact_history_and_text() {
+        let data = json!({"messages":[{"entryId":"first","text":"same"},{"entryId":"second","text":"same"},{"entryId":"third","text":"last"}]});
+        let mut target = RewindTarget {
+            user_index: 1,
+            user_count: 3,
+            prompt: "same".into(),
+        };
+        assert_eq!(selected_fork_entry(&data, &target).unwrap(), "second");
+        target.user_count = 2;
+        assert!(selected_fork_entry(&data, &target).is_err());
+        target.user_count = 3;
+        target.prompt = "changed".into();
+        assert!(selected_fork_entry(&data, &target).is_err());
+        assert!(transport_error("lost branch confirmation".into(), true).provider_may_have_changed);
+    }
     #[test]
     fn lost_destructive_confirmation_requires_recovery_but_explicit_rejection_does_not() {
         assert!(transport_error("Lost reply".into(), true).provider_may_have_changed);

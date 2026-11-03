@@ -113,6 +113,8 @@ fn task_list(list: &TaskList, start: usize) -> AnyElement {
                                 TaskStatus::Completed => ("check", rgb(0x6ee7b7).into()),
                                 TaskStatus::InProgress => ("circle-dashed", rgb(0x7dd3fc).into()),
                                 TaskStatus::Cancelled => ("minus", content(0.35)),
+                                TaskStatus::Abandoned => ("minus", content(0.35)),
+                                TaskStatus::Blocked => ("alert-circle", rgb(0xfbbf24).into()),
                                 TaskStatus::Pending => ("context-ring", content(0.35)),
                             };
                             div()
@@ -137,18 +139,48 @@ fn task_list(list: &TaskList, start: usize) -> AnyElement {
                                         .text_size(px(13.))
                                         .line_height(px(18.))
                                         .text_color(content(match task.status {
-                                            TaskStatus::Completed | TaskStatus::Cancelled => 0.4,
+                                            TaskStatus::Completed
+                                            | TaskStatus::Cancelled
+                                            | TaskStatus::Abandoned => 0.4,
                                             TaskStatus::InProgress => 0.85,
                                             _ => 0.6,
                                         }))
                                         .when(
                                             matches!(
                                                 task.status,
-                                                TaskStatus::Completed | TaskStatus::Cancelled
+                                                TaskStatus::Completed
+                                                    | TaskStatus::Cancelled
+                                                    | TaskStatus::Abandoned
                                             ),
                                             |d| d.line_through(),
                                         )
-                                        .child(task.text.clone()),
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .when_some(
+                                            task.phase.clone().filter(|phase| {
+                                                index == 0
+                                                    || list.items[index - 1].phase.as_ref()
+                                                        != Some(phase)
+                                            }),
+                                            |d, phase| {
+                                                d.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(content(0.45))
+                                                        .child(phase),
+                                                )
+                                            },
+                                        )
+                                        .child(task.text.clone())
+                                        .when_some(task.blocker.clone(), |d, blocker| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(0xfbbf24))
+                                                    .child(format!("Blocked: {blocker}")),
+                                            )
+                                        }),
                                 )
                         }),
                 )

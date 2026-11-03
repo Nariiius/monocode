@@ -283,6 +283,8 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
                         tasks::TaskStatus::Completed => "x",
                         tasks::TaskStatus::InProgress => "~",
                         tasks::TaskStatus::Cancelled => "-",
+                        tasks::TaskStatus::Abandoned => "-",
+                        tasks::TaskStatus::Blocked => "!",
                         tasks::TaskStatus::Pending => " ",
                     },
                     item.text
@@ -316,6 +318,9 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
                 .collect::<Vec<_>>());
             block["taskList"]["nativeCallId"] = json!(call.id);
             block["taskList"]["explanation"] = json!(list.explanation);
+            block["taskList"]["phases"] = json!(list.phases);
+            block["taskList"]["current_phase"] = json!(list.current_phase);
+            block["taskList"]["current_task"] = json!(list.current_task);
             if old.is_none() {
                 block["sentAt"] = json!(rows[0].sent_at);
             }
@@ -557,7 +562,7 @@ mod notice_tests {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
-    use crate::tool::tasks::{AgentRun, AgentStep, Panel, TaskList};
+    use crate::tool::tasks::{AgentStep, Panel, TaskList};
     #[test]
     fn native_visuals_survive_chunking_storage_and_later_messages() {
         let document = crate::visual::VisualDocument {
@@ -617,6 +622,7 @@ mod panel_tests {
         let empty = TaskList {
             items: Vec::new(),
             explanation: "Explicit clear".into(),
+            ..Default::default()
         };
         call.panel = Some(Panel::Tasks(empty));
         let cleared = merge(&merged, 0, &[row(&call)]).unwrap();
@@ -651,7 +657,7 @@ mod panel_tests {
         assert_eq!(loaded.input, call.input);
         assert_eq!(loaded.panel(), call.panel());
         assert!(
-            matches!(loaded.panel(), Some(Panel::Agent(AgentRun { ids, .. })) if ids == vec!["actual-child-thread"])
+            matches!(loaded.panel(), Some(Panel::Agent(run)) if run.ids == vec!["actual-child-thread"])
         );
     }
 }

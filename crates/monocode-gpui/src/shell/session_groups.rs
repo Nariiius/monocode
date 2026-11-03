@@ -461,6 +461,32 @@ impl Shell {
                 .into(),
             ]);
         }
+        if !multiple {
+            let blocked = summary.cwd.starts_with("remote:")
+                || self.sessions.get(&id).is_some_and(|view| {
+                    let view = view.read(cx);
+                    view.fork_pending || (view.history_loaded() && !view.can_duplicate(cx))
+                });
+            let label =
+                if monocode_core::provider::supports_session_fork(Kind::from_id(&summary.provider))
+                {
+                    "Duplicate session"
+                } else {
+                    "Duplicate session (copied context)"
+                };
+            items.push(
+                MenuAction::new("duplicate-session", label)
+                    .disabled(blocked)
+                    .into(),
+            );
+            if monocode_core::provider::supports_session_fork(Kind::from_id(&summary.provider)) {
+                items.push(
+                    MenuAction::new("duplicate-session-context", "Duplicate with copied context")
+                        .disabled(blocked)
+                        .into(),
+                );
+            }
+        }
         items.extend([
             MenuAction::new("reminder", "Remind me")
                 .submenu(
@@ -524,6 +550,18 @@ impl Shell {
         let summary = self.session_metadata(id, cx).summary.clone();
         let ids = self.session_menu_ids(id, cx);
         match action {
+            "duplicate-session" | "duplicate-session-context" => {
+                self.open(id, window, cx);
+                if let Some(view) = self.ensure_session(id, cx) {
+                    view.update(cx, |view, cx| {
+                        if action == "duplicate-session-context" {
+                            view.duplicate_session_as_context(cx);
+                        } else {
+                            view.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx);
+                        }
+                    });
+                }
+            }
             "copy-harness-session-id" | "copy-monocode-session-id" => {
                 let text = if action == "copy-harness-session-id" {
                     summary.provider_id

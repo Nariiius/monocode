@@ -2625,6 +2625,7 @@ mod tests {
     #[test]
     fn model_choices_use_the_same_ids_as_session_cards_and_normalize_back_for_the_cli() {
         let model = monocode_core::catalog::Model {
+            metadata: None,
             alias_target: None,
             id: "claude-opus-5-5".into(),
             name: "Claude Opus 5.5".into(),

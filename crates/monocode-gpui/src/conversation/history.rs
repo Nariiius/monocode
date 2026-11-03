@@ -5,7 +5,7 @@ pub(super) type HistoryAction = Box<dyn FnOnce(&mut Conversation, &mut Context<C
 
 impl Conversation {
     pub(crate) fn refresh_imported_history(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.loading || !self.loaded {
+        if self.busy || self.fork_pending || self.loading || !self.loaded {
             return;
         }
         self.history_unloaded = true;
@@ -67,8 +67,10 @@ impl Conversation {
     /// their history so row positions remain valid during background saves.
     pub(crate) fn unload_history(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.history_loaded()
+            || self.goal.active()
             || self.loading
             || self.busy
+            || self.fork_pending
             || self.stopping
             || self.editing_last_turn.pending()
             || self
@@ -209,6 +211,9 @@ mod tests {
             chat.busy = true;
             assert!(!chat.unload_history(cx));
             chat.busy = false;
+            chat.fork_pending = true;
+            assert!(!chat.unload_history(cx));
+            chat.fork_pending = false;
             chat.status = "Could not save history".into();
             assert!(!chat.unload_history(cx));
             chat.status = "Ready".into();

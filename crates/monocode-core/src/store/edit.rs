@@ -87,11 +87,30 @@ impl Store {
         expected: &[Row],
         turn_id: Option<&str>,
     ) -> Result<EditSnapshot, String> {
+        let selected = expected
+            .iter()
+            .rposition(|r| r.first && r.role == "user")
+            .ok_or("No user message to edit")?;
+        self.prepare_edit_turn(id, expected, selected, turn_id)
+    }
+    pub fn prepare_edit_turn(
+        &self,
+        id: i64,
+        expected: &[Row],
+        selected: usize,
+        turn_id: Option<&str>,
+    ) -> Result<EditSnapshot, String> {
+        if !expected
+            .get(selected)
+            .is_some_and(|row| row.first && row.role == "user")
+        {
+            return Err("Select an original user message to rewind".into());
+        }
         if let Some(reason) = self.edit_recovery_reason(id)? {
             return Err(reason);
         }
         if self.shared.is_some() {
-            return self.shared_prepare_edit(id, expected, turn_id);
+            return self.shared_prepare_edit(id, expected, selected, turn_id);
         }
         let session = self
             .sessions()?
@@ -106,10 +125,7 @@ impl Store {
             return Err("Conversation changed; reopen it before editing".into());
         }
         self.edit_queue_empty(id)?;
-        let latest = rows
-            .iter()
-            .rposition(|r| r.role == "user" && r.first)
-            .ok_or("No user message to edit")?;
+        let latest = selected;
         let end = (latest + 1..rows.len())
             .find(|&i| rows[i].first)
             .unwrap_or(rows.len());
@@ -214,6 +230,7 @@ impl Store {
         self.mark_edit_recovery_required(id)?;
         if self.shared.is_some() {
             self.shared_finish_edit(id, edit, provider_id)?;
+            self.rebind_edited_import(id, provider_id)?;
             return self.clear_edit_recovery(id);
         }
         let start = i64::try_from(edit.start)
@@ -242,13 +259,76 @@ impl Store {
         }
         self.save_context_usage(id, &Default::default())?;
         tx.commit().map_err(|e| e.to_string())?;
+        self.rebind_edited_import(id, provider_id)?;
         self.clear_edit_recovery(id)
+    }
+    fn rebind_edited_import(&self, id: i64, provider_id: &str) -> Result<(), String> {
+        let Some(mut settings) = self.agent_settings(id)? else {
+            return Ok(());
+        };
+        let Some(binding) = settings.external_session.as_mut() else {
+            return Ok(());
+        };
+        if binding.session_id == provider_id {
+            return Ok(());
+        }
+        binding.session_id = provider_id.into();
+        binding.resume_id = provider_id.into();
+        let key = serde_json::to_string(&(binding.source.key(), provider_id))
+            .map_err(|e| e.to_string())?;
+        self.save_agent_settings(id, &settings)?;
+        self.save_setting(&format!("external-origin:{id}"), &key)?;
+        // The old terminal snapshot belongs to the old branch. Never replay it
+        // into the newly confirmed provider fork.
+        self.save_setting(&format!("external-entries:{id}"), "[]")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_earlier_turn_is_prepared_without_truncation_then_commits_confirmed_prefix() {
+        for shared in [false, true] {
+            let mut store = if shared {
+                Store::open_monocode(Path::new(":memory:")).unwrap()
+            } else {
+                Store::open(Path::new(":memory:")).unwrap()
+            };
+            let session = store.create("omp", "/project").unwrap();
+            store.provider_id(session.id, "original").unwrap();
+            let mut transcript = Transcript::default();
+            for (role, text) in [
+                ("user", "one"),
+                ("assistant", "first answer"),
+                ("user", "two"),
+                ("assistant", "second answer"),
+                ("user", "three"),
+            ] {
+                transcript.begin(role);
+                transcript.append(text);
+            }
+            store.write_rows(session.id, 0, &transcript.rows).unwrap();
+            let before = store.load(session.id).unwrap().rows;
+            let edit = store
+                .prepare_edit_turn(session.id, &before, 2, None)
+                .unwrap();
+            assert_eq!(edit.prompt, "two");
+            assert_eq!(edit.start, 2);
+            assert_eq!(store.load(session.id).unwrap().rows, before);
+            store
+                .finish_edit_last_turn(session.id, &edit, "branched")
+                .unwrap();
+            assert_eq!(store.load(session.id).unwrap().rows, before[..2]);
+            assert_eq!(
+                store.sessions().unwrap()[0].provider_id.as_deref(),
+                Some("branched")
+            );
+            assert!(store
+                .prepare_edit_turn(session.id, &before, 2, None)
+                .is_err());
+        }
+    }
     fn fixture() -> (Store, i64, Vec<Row>) {
         let mut store = Store::open(Path::new(":memory:")).unwrap();
         let session = store.create("codex", "/project").unwrap();

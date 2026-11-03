@@ -258,6 +258,31 @@ impl Conversation {
         }
     }
     pub(super) fn fail_follow_up(&mut self, id: &str, error: String, cx: &mut Context<Self>) {
+        // The provider may finish between painting Steer and receiving it.
+        // Preserve that exact message as the next turn, not a paused failure.
+        if Kind::from_id(&self.summary.provider) == Kind::Codex
+            && error.to_ascii_lowercase().contains("no active turn")
+            && let Some(message) = self
+                .follow_ups
+                .state
+                .messages
+                .iter_mut()
+                .find(|m| m.id == id)
+        {
+            message.steer = false;
+            message.error = None;
+            message.sent_at = None;
+            self.follow_ups.state.paused = false;
+            if self.follow_ups.sending.as_deref() == Some(id) {
+                self.follow_ups.sending = None;
+            }
+            if self.follow_ups.requested.as_deref() == Some(id) {
+                self.follow_ups.requested = None;
+            }
+            self.follow_ups.continuations.retain(|queued| queued != id);
+            self.save_follow_ups(cx);
+            return;
+        }
         if let Some(message) = self
             .follow_ups
             .state
@@ -266,6 +291,7 @@ impl Conversation {
             .find(|m| m.id == id)
         {
             message.error = Some(error);
+            message.sent_at = None;
             self.follow_ups.state.paused = true;
             if self
                 .follow_ups
@@ -285,7 +311,7 @@ impl Conversation {
         }
     }
     pub(super) fn pump_follow_ups(&mut self, cx: &mut Context<Self>) {
-        if self.editing_last_turn.pending() || self.stopping {
+        if (self.fork_pending || self.editing_last_turn.pending()) || self.stopping {
             return;
         }
         if !self.history_ready() {
@@ -891,6 +917,151 @@ mod tests {
                     view.follow_ups.state.messages[0].error.as_deref(),
                     Some("Rejected by provider")
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn codex_no_active_turn_falls_back_to_queued_turn_preserving_attachments_and_unpausing(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "steer".into()
+            });
+        });
+        let (controls, received) = std::sync::mpsc::channel();
+        let attachment = std::path::PathBuf::from("/tmp/attachment.txt");
+        window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.controls = Some(controls);
+                view.follow_ups.ready = true;
+                view.attachments.push(attachment.clone());
+                view.input.update(cx, |input, cx| {
+                    input.set_text("steer then queue".into(), cx)
+                });
+                view.send(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let control = received.try_recv().unwrap();
+        let id = control.id;
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.follow_ups.sending.as_deref(), Some(id.as_str()));
+                assert!(view.follow_ups.state.messages[0].steer);
+                assert_eq!(
+                    view.follow_ups.state.messages[0].attachments,
+                    vec![attachment.clone()]
+                );
+                view.fail_follow_up(
+                    &id,
+                    "No active turn to steer; keep this message as the next turn".into(),
+                    cx,
+                );
+                assert!(!view.follow_ups.state.paused);
+                assert!(view.follow_ups.sending.is_none());
+                assert!(view.follow_ups.requested.is_none());
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+                let message = &view.follow_ups.state.messages[0];
+                assert_eq!(message.id, id);
+                assert_eq!(message.text, "steer then queue");
+                assert_eq!(message.attachments, vec![attachment.clone()]);
+                assert!(!message.steer);
+                assert_eq!(message.error, None);
+                assert_eq!(message.sent_at, None);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.follow_up_delivered(&id, cx);
+                assert!(view.follow_ups.state.messages.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn unrelated_error_or_non_codex_provider_keeps_queue_paused_for_retry(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "steer".into()
+            });
+        });
+        let (controls, received) = std::sync::mpsc::channel();
+        let attachment = std::path::PathBuf::from("/tmp/doc.txt");
+        window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.controls = Some(controls);
+                view.follow_ups.ready = true;
+                view.attachments.push(attachment.clone());
+                view.input.update(cx, |input, cx| {
+                    input.set_text("steer with error".into(), cx)
+                });
+                view.send(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let control = received.try_recv().unwrap();
+        let id = control.id;
+
+        window
+            .update(cx, |view, _, cx| {
+                view.fail_follow_up(&id, "Rate limit exceeded".into(), cx);
+                assert!(view.follow_ups.state.paused);
+                assert!(view.follow_ups.sending.is_none());
+                assert_eq!(
+                    view.follow_ups.state.messages[0].error.as_deref(),
+                    Some("Rate limit exceeded")
+                );
+                assert_eq!(
+                    view.follow_ups.state.messages[0].attachments,
+                    vec![attachment.clone()]
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "claude".into();
+                view.fail_follow_up(&id, "No active turn to steer".into(), cx);
+                assert!(view.follow_ups.state.paused);
+                assert_eq!(
+                    view.follow_ups.state.messages[0].error.as_deref(),
+                    Some("No active turn to steer")
+                );
+                assert_eq!(
+                    view.follow_ups.state.messages[0].attachments,
+                    vec![attachment]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn stale_attempt_id_does_not_double_deliver_or_drop_queued_message(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.follow_ups.state.messages.push(Message {
+                    id: "attempt-1".into(),
+                    text: "queued message".into(),
+                    steer: false,
+                    ..Default::default()
+                });
+                view.follow_up_delivered("stale-attempt-99", cx);
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+                assert_eq!(view.follow_ups.state.messages[0].id, "attempt-1");
+
+                view.fail_follow_up("stale-attempt-99", "Failed late".into(), cx);
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+                assert_eq!(view.follow_ups.state.messages[0].error, None);
             })
             .unwrap();
     }

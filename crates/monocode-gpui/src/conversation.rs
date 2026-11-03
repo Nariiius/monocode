@@ -9,13 +9,18 @@ mod composer_shelf;
 mod edit_last_turn;
 mod follow_up;
 pub(crate) mod git_actions;
+mod goal;
 mod history;
 mod mobile;
+pub(crate) mod monitor;
 mod mono;
+pub(crate) mod navigation;
 mod notifications;
+pub(crate) mod omp_tasks;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
+pub(crate) mod session_fork;
 #[cfg(test)]
 mod submission_tests;
 mod title;
@@ -127,7 +132,11 @@ pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct Conversation {
+    goal: goal::State,
+    monitor: monitor::State,
+    pub(crate) omp_tasks: omp_tasks::State,
     editing_last_turn: edit_last_turn::State,
+    pub(crate) fork_pending: bool,
     btw: Option<Entity<btw::Btw>>,
     /// The composer box the /btw sheet morphs out of, and how visible the
     /// composer is under the sheet.
@@ -583,7 +592,11 @@ impl Conversation {
             })
         });
         Self {
+            goal: Default::default(),
+            monitor: Default::default(),
+            omp_tasks: Default::default(),
             editing_last_turn: Default::default(),
+            fork_pending: false,
             btw: None,
             btw_home: (AnchorSlot::default(), 1.),
             _btw_observer: None,
@@ -847,7 +860,7 @@ impl Conversation {
         settings: Settings,
         cx: &mut Context<Self>,
     ) {
-        if self.editing_last_turn.pending() {
+        if self.fork_pending || self.editing_last_turn.pending() {
             self.defer_edit_transfer(settings, Some(prompt), cx);
             return;
         }
@@ -878,6 +891,9 @@ impl Conversation {
     /// `invert` sends a mid-turn message the opposite way from the follow-up
     /// preference: queued when it steers, steering when it queues.
     fn send_follow_up(&mut self, invert: bool, cx: &mut Context<Self>) {
+        if self.fork_pending {
+            return;
+        }
         if self.is_remote() && self.remote_send_guard(cx) {
             return;
         }
@@ -900,6 +916,9 @@ impl Conversation {
         }
         if self.handle_local_command(cx) {
             return;
+        }
+        if self.input.read(cx).has_message_text() {
+            self.pause_goal("Paused for your message", cx);
         }
         if self.settings.mono.is_some() {
             if self.attaching || self.input.read(cx).is_composing() {
@@ -1037,6 +1056,11 @@ impl Conversation {
         )
     }
     fn launch_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if self.fork_pending {
+            self.status = "Wait for session duplication to finish".into();
+            cx.notify();
+            return;
+        }
         if self.stopping {
             let mode = if self.settings.orchestrator {
                 Some("orchestrator")
@@ -1271,6 +1295,12 @@ impl Conversation {
                         if let Some(id) = update.provider_turn_id {
                             this.transcript
                                 .update(cx, |view, _| view.record_provider_turn(id));
+                        }
+                        if source_selected
+                            && update.turn_ready
+                            && this.settings.fork_context.take().is_some()
+                        {
+                            this.save_settings(cx);
                         }
                         if let Some(id) = update.provider_id {
                             if let Some(pending) = this.settings.pending_provider_switch.as_mut()
@@ -1515,6 +1545,12 @@ impl Conversation {
                             this.settings.turns = this.transcript.read(cx).window_turns();
                             this.save_settings(cx);
                             this.refresh_git(cx);
+                            this.goal_finished(
+                                !stopping
+                                    && this.status == "Ready"
+                                    && this.settings.usage_limit.is_none(),
+                                cx,
+                            );
                             this.run_history_actions(cx);
                             this.mono_flush_external(cx);
                             cx.emit(SessionChanged);
@@ -1572,7 +1608,7 @@ impl Conversation {
         prompt: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.editing_last_turn.pending() {
+        if self.fork_pending || self.editing_last_turn.pending() {
             self.defer_edit_transfer(settings, prompt, cx);
             return;
         }
@@ -2231,7 +2267,10 @@ impl Conversation {
         picked: &ModelPicked,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.editing_last_turn.pending() || self.status == "Preparing handoff…" {
+        if self.fork_pending
+            || self.editing_last_turn.pending()
+            || self.status == "Preparing handoff…"
+        {
             return false;
         }
         let changed_model = self.summary.provider != picked.0.id() || self.model != picked.1;
@@ -2716,6 +2755,7 @@ impl Conversation {
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.pause_goal("Stopped by you", cx);
         if !self.busy || self.stopping {
             return;
         }
@@ -3126,6 +3166,8 @@ impl Conversation {
             .pt(px(6.))
             .px(px(15.))
             .child(workspace)
+            .child(self.monitor_button(cx))
+            .when(self.is_omp(), |d| d.child(self.omp_tasks_button(cx)))
             .when_some(branch, |d, branch| {
                 let detached = !new && self.git.as_ref().is_some_and(|s| s.detached);
                 let label = if detached {
@@ -3719,6 +3761,7 @@ mod composer_motion_tests {
 }
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_goal();
         if self._input_focus.is_none() {
             let focus = self.input.focus_handle(cx);
             self._input_focus = Some([
@@ -3742,9 +3785,61 @@ impl Render for Conversation {
             return self.empty(window, cx);
         }
         self.attachment_drop_target("session-chat", cx)
+            .key_context(if self.transcript.read(cx).browsing() {
+                "TranscriptBrowse"
+            } else {
+                "Session"
+            })
+            .on_action(
+                cx.listener(|this, _: &navigation::PreviousMessage, window, cx| {
+                    this.browse(-1, false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &navigation::NextMessage, window, cx| {
+                    this.browse(1, false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &navigation::FirstMessage, window, cx| {
+                    this.browse(-1, true, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &navigation::LastMessage, window, cx| {
+                    this.browse(1, true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &navigation::CopyMessage, _, cx| this.copy_browse(cx)))
+            .on_action(
+                cx.listener(|this, _: &navigation::RecallMessage, window, cx| {
+                    this.recall_browse(false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &navigation::EditMessage, window, cx| {
+                    this.recall_browse(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &navigation::ForkMessage, _, cx| this.fork_browse(cx)))
+            .on_action(cx.listener(|this, _: &navigation::ExitBrowse, window, cx| {
+                this.exit_browse(window, cx)
+            }))
             .relative()
             .capture_action(
                 cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
+                    if this.omp_tasks.open {
+                        this.close_omp_tasks(cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.monitor.open {
+                        this.monitor.open = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.close_remote_plan(cx) {
                         cx.stop_propagation();
                         return;
@@ -3832,6 +3927,10 @@ impl Render for Conversation {
                             }),
                     ),
             )
+            .children(self.navigation_hint(cx))
+            .children(self.goal_bar(cx))
+            .children(self.monitor_panel(cx))
+            .children(self.omp_tasks_panel(cx))
             .when_some(self.btw.as_ref(), |d, sheet| d.child(sheet.clone()))
             .children(self.remote_plan_reader(cx))
             .into_any()
@@ -3929,7 +4028,7 @@ fn send_button(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 // GitPickerTrigger: the quiet `h-6` controls in the bar under the box.
-fn bar_trigger(
+pub(super) fn bar_trigger(
     id: &'static str,
     path: &'static str,
     label: SharedString,
@@ -4026,6 +4125,7 @@ mod menu_tests {
                 view.model = Some("gpt-6.1-sol".into());
                 view.settings.effort = Some("xhigh".into());
                 view.catalog = vec![Model {
+                    metadata: None,
                     alias_target: None,
                     id: "gpt-6.1-sol".into(),
                     name: "GPT-6.1 Sol".into(),
@@ -4081,6 +4181,7 @@ mod menu_tests {
                 assert_eq!(view.model_label(), "GPT-6.1-Sol");
                 assert_eq!(view.trigger_effort_label().as_deref(), Some("Extra High"));
                 view.catalog.push(Model {
+                    metadata: None,
                     alias_target: None,
                     id: "gpt-6.1-sol".into(),
                     name: "GPT-6.1 Sol".into(),
@@ -4171,6 +4272,7 @@ mod menu_tests {
                     )
                 });
                 let model = Model {
+                    metadata: None,
                     alias_target: None,
                     id: "gpt-review".into(),
                     name: "Review model".into(),

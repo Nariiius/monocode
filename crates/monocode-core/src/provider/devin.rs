@@ -456,6 +456,7 @@ pub(crate) fn catalog_models(raw: &Value) -> Vec<crate::catalog::Model> {
                 .unwrap_or_else(|| thought(raw));
             let fusion = family.variants.len() > 1 && fallback.fusion.is_some();
             let mut model = Model {
+                metadata: None,
                 alias_target: None,
                 id: if family.variants.len() == 1 {
                     fallback.value.clone()

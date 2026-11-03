@@ -618,6 +618,7 @@ impl Shell {
                     ("Inbox", "inbox"),
                     ("Notes", "file"),
                     ("Automations", "zap"),
+                    ("Usage", "chart-square"),
                 ]
                 .into_iter()
                 .filter(|(label, _)| match *label {
@@ -666,6 +667,7 @@ impl Shell {
                             "Inbox" => this.open_inbox(w, cx),
                             "Notes" => this.open_notes(w, cx),
                             "Automations" => this.open_automations(w, cx),
+                            "Usage" => this.open_usage(w, cx),
                             _ => (),
                         }))
                 }),
@@ -845,6 +847,7 @@ impl Shell {
                         workspace::AppView::Automations,
                         self.workspace.sidebar_automations_visible,
                     ),
+                    (workspace::AppView::Usage, true),
                 ]
                 .into_iter()
                 .filter(|(_, v)| *v)
@@ -860,6 +863,7 @@ impl Shell {
                             workspace::AppView::Inbox => "rail-inbox",
                             workspace::AppView::Notes => "rail-notes",
                             workspace::AppView::Automations => "rail-automations",
+                            workspace::AppView::Usage => "rail-usage",
                         },
                         view.label(),
                         glyph,
@@ -886,6 +890,7 @@ impl Shell {
                                 workspace::AppView::Inbox => this.open_inbox(w, cx),
                                 workspace::AppView::Notes => this.open_notes(w, cx),
                                 workspace::AppView::Automations => this.open_automations(w, cx),
+                                workspace::AppView::Usage => this.open_usage(w, cx),
                             }
                         }
                     }))

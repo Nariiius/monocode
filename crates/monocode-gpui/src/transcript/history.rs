@@ -234,6 +234,7 @@ impl TranscriptView {
     }
     /// Renumber every source-indexed piece of state; `None` drops it.
     fn shift_rows(&mut self, f: &dyn Fn(usize) -> Option<usize>) {
+        self.shift_browse(f);
         fn map<V>(map: &mut HashMap<usize, V>, f: &dyn Fn(usize) -> Option<usize>) {
             *map = std::mem::take(map)
                 .into_iter()
@@ -324,6 +325,7 @@ impl TranscriptView {
     }
 
     pub(crate) fn replace_history(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
+        self.browse_exit(false, cx);
         let len = rows.len();
         self.drop_older_history();
         self.selection.clear();

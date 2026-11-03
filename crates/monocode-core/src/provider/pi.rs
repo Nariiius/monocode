@@ -8,7 +8,7 @@ pub(super) struct State {
     window: Option<u64>,
     retrying: bool,
     compacting: bool,
-    finishing: bool,
+    pub(super) finishing: bool,
     error: Option<String>,
     deadlines: HashMap<&'static str, Instant>,
     cancelling: bool,
@@ -20,6 +20,7 @@ pub(super) struct State {
     catalog_poll: Option<Instant>,
     catalog_signature: String,
     catalog_models: HashMap<String, Value>,
+    pub(super) provider_owns_continuation: bool,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
@@ -63,6 +64,14 @@ pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
     }
 }
 impl Protocol {
+    #[cfg(test)]
+    pub fn set_provider_owns_continuation(&mut self, enabled: bool) {
+        self.pi.provider_owns_continuation = enabled;
+    }
+    #[cfg(test)]
+    pub fn is_finishing(&self) -> bool {
+        self.pi.finishing
+    }
     fn pi_send(
         &mut self,
         id: &'static str,
@@ -190,8 +199,13 @@ impl Protocol {
     }
     pub(super) fn pi_start(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         let generation = self.pi.generation + 1;
+        let provider_owns_continuation = self.request.kind == Kind::Omp
+            && (self.request.settings.plan
+                || self.request.settings.operator
+                || self.request.settings.orchestrator);
         self.pi = State {
             generation,
+            provider_owns_continuation,
             ..State::default()
         };
         if self.command_probe {
@@ -368,11 +382,16 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
-                    if let Some(binding) = &self.request.settings.external_session {
+                    if self.request.settings.local_goal_id.is_some()
+                        && v["data"]["goal"]["enabled"] == true
+                    {
+                        return Err("Pause OMP's native goal before starting an app-managed goal; no prompt was sent".into());
+                    }
+                    if let Some(expected) = self.request.required_session_id() {
                         let actual = v["data"]["sessionId"]
                             .as_str()
                             .or_else(|| v["data"]["session_id"].as_str());
-                        if actual != Some(binding.session_id.as_str()) {
+                        if actual != Some(expected) {
                             return Err(
                                 "Provider resumed a different session; no prompt was sent".into()
                             );
@@ -675,15 +694,28 @@ impl Protocol {
                 };
                 self.compaction(None, state, &mut events);
             }
-            "agent_end" if v["willRetry"] == true => self.pi.error = None,
+            "session_settled" if !self.pi.finishing => self.pi_settle(stdin)?,
             "agent_settled" if !self.pi.finishing => self.pi_settle(stdin)?,
-            "agent_end"
-                if !self.pi.finishing
-                    && !self.pi.retrying
-                    && !self.pi.compacting
-                    && v["isTerminal"] != false =>
-            {
-                self.pi_settle(stdin)?;
+            "agent_end" => {
+                if v["willRetry"] == true {
+                    self.pi.error = None;
+                } else {
+                    let is_child = v["subagentId"].is_string()
+                        || v["parentId"].is_string()
+                        || v["agentId"].as_str().is_some_and(|id| id != "main");
+                    if !is_child
+                        && !self.pi.finishing
+                        && !self.pi.retrying
+                        && !self.pi.compacting
+                        && v["isTerminal"] != false
+                        && !self.pi.provider_owns_continuation
+                    {
+                        self.pi_settle(stdin)?;
+                    }
+                }
+            }
+            "goal_updated" | "goal_state" if self.request.kind == Kind::Omp => {
+                self.pi.provider_owns_continuation = true;
             }
             "prompt_result"
                 if self.request.kind == Kind::Omp
@@ -782,6 +814,45 @@ mod tests {
         })
     }
     #[test]
+    fn structured_todo_state_does_not_swallow_the_omp_handshake() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        out.clear();
+        let events=p.frame(json!({"type":"response","command":"get_state","id":"native-state","success":true,"data":{"sessionId":"saved","todoPhases":[],"goal":null,"model":{"provider":"openai","id":"model"}}}),&mut out).unwrap();
+        assert!(events.contains(&Event::SessionId("saved".into())));
+        assert!(events.iter().any(|event| matches!(event, Event::Tool(_))));
+        assert!(
+            String::from_utf8_lossy(&out).contains("set_fast_mode"),
+            "handshake must advance toward the prompt"
+        );
+    }
+    #[test]
+    fn goal_resume_rejects_different_or_missing_pi_session_before_prompting() {
+        for kind in [Kind::Pi, Kind::Omp] {
+            for id in [Some("replacement"), None] {
+                let mut p = protocol(kind);
+                p.request.provider_id = Some("saved".into());
+                p.request.settings.local_goal_id = Some("goal".into());
+                let mut out = Vec::new();
+                p.pi_start(&mut out).unwrap();
+                out.clear();
+                assert!(p.frame(json!({"type":"response","id":"native-state","success":true,"data":{"sessionId":id,"goal":null}}), &mut out).is_err());
+                assert!(out.is_empty(), "no prompt or configuration may be sent");
+            }
+        }
+    }
+    #[test]
+    fn an_existing_native_goal_cannot_compete_with_the_app_goal_driver() {
+        let mut p = protocol(Kind::Omp);
+        p.request.settings.local_goal_id = Some("app-goal".into());
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        out.clear();
+        assert!(p.frame(json!({"type":"response","command":"get_state","id":"native-state","success":true,"data":{"sessionId":"saved","todoPhases":[],"goal":{"enabled":true}}}),&mut out).is_err());
+        assert!(!String::from_utf8_lossy(&out).contains("\"type\":\"prompt\""));
+    }
+    #[test]
     fn prompt_acknowledgements_do_not_finish_a_turn_and_retries_are_kept_alive() {
         for kind in [Kind::Pi, Kind::Omp] {
             let mut p = protocol(kind);
@@ -846,5 +917,36 @@ mod tests {
             )
             .unwrap_err()
             .contains("Unauthorized"));
+    }
+    #[test]
+    fn session_settled_vs_agent_end_and_continuation_ownership() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+
+        // 1. Child agent_end must never finish main turn
+        p.frame(
+            json!({"type":"agent_end","agentId":"child-1","subagentId":"child-1","isTerminal":true}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi.finishing);
+
+        // 2. Provider owns continuation: agent_end does not cut off turn; session_settled settles it
+        p.set_provider_owns_continuation(true);
+        p.frame(json!({"type":"agent_end","isTerminal":true}), &mut out)
+            .unwrap();
+        assert!(!p.pi.finishing);
+
+        p.frame(json!({"type":"session_settled"}), &mut out)
+            .unwrap();
+        assert!(p.pi.finishing);
+
+        // 3. Legacy Pi supports agent_settled
+        let mut legacy = protocol(Kind::Pi);
+        let mut out_legacy = Vec::new();
+        legacy
+            .frame(json!({"type":"agent_settled"}), &mut out_legacy)
+            .unwrap();
+        assert!(legacy.pi.finishing);
     }
 }

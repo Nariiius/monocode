@@ -1,6 +1,6 @@
 //! Last-turn editing recalls first, and rewinds only when the user resubmits.
 use super::*;
-use monocode_core::{provider, store::EditSnapshot, transcript::Row};
+use monocode_core::{provider, store::EditSnapshot};
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -17,9 +17,6 @@ impl State {
     }
 }
 
-fn latest_user(rows: &[Row]) -> Option<usize> {
-    rows.iter().rposition(|row| row.first && row.role == "user")
-}
 impl Conversation {
     pub(super) fn cancel_edit_last_turn(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editing_last_turn.active || self.editing_last_turn.blocked {
@@ -58,7 +55,7 @@ impl Conversation {
         self.history_ready()
             && !self.busy
             && !self.stopping
-            && !self.editing_last_turn.pending()
+            && !(self.fork_pending || self.editing_last_turn.pending())
             && self.settings.mono.is_none()
             && !self.settings.worktree_removed
             && provider::supports_rewind(Kind::from_id(&self.summary.provider))
@@ -86,6 +83,7 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pause_goal("Paused for message rewind", cx);
         if self.is_remote() {
             self.status = "Editing the last message is not supported by this remote host.".into();
             cx.notify();
@@ -97,14 +95,21 @@ impl Conversation {
             return;
         }
         let rows = self.transcript.read(cx).source_rows().to_vec();
-        if latest_user(&rows) != Some(turn) {
+        if !rows
+            .get(turn)
+            .is_some_and(|row| row.first && row.role == "user")
+        {
             return;
         }
+        let next_user = (turn + 1..rows.len())
+            .find(|&i| rows[i].first && rows[i].role == "user")
+            .unwrap_or(rows.len());
         let exact = self
             .settings
             .turns
             .iter()
-            .max_by_key(|(row, _)| **row)
+            .filter(|(row, _)| **row >= turn && **row < next_user)
+            .min_by_key(|(row, _)| **row)
             .and_then(|(_, info)| info.provider_turn_id.clone());
         self.editing_last_turn.active = true;
         self.status = "Preparing edit…".into();
@@ -113,7 +118,7 @@ impl Conversation {
         let id = self.summary.id;
         let binding = self.summary.provider_id.clone();
         let work = cx.background_executor().spawn(async move {
-            locked(&store)?.prepare_edit_last_turn(id, &rows, exact.as_deref())
+            locked(&store)?.prepare_edit_turn(id, &rows, turn, exact.as_deref())
         });
         window.focus(&self.input.focus_handle(cx), cx);
         cx.spawn(async move |this, cx| {
@@ -133,7 +138,8 @@ impl Conversation {
                             .update(cx, |input, cx| input.set_text(edit.prompt.clone(), cx));
                         this.attachments = edit.attachments.clone();
                         this.editing_last_turn.prepared = Some(edit);
-                        this.status = "Editing last message — send to replace its turn".into();
+                        this.status =
+                            "Editing message — sending rewinds this turn and later turns".into();
                     }
                     Ok(_) => {
                         this.status = "Composer or conversation changed; edit cancelled".into()
@@ -235,6 +241,18 @@ impl Conversation {
         };
         self.attach_account(cx);
         let mut settings = self.settings.clone();
+        settings.rewind_target = Some(provider::RewindTarget {
+            user_index: edit.rows[..edit.start]
+                .iter()
+                .filter(|row| row.first && row.role == "user")
+                .count(),
+            user_count: edit
+                .rows
+                .iter()
+                .filter(|row| row.first && row.role == "user")
+                .count(),
+            prompt: edit.prompt.clone(),
+        });
         settings.environment.extend(self.app_environment.clone());
         let request = provider::Request {
             kind,
@@ -284,7 +302,11 @@ impl Conversation {
                 match result {
                     Ok((edit,binding)) => {
                         this.editing_last_turn.prepared = None;
-                        this.summary.provider_id = Some(binding);
+                        this.summary.provider_id = Some(binding.clone());
+                        if let Some(external) = this.settings.external_session.as_mut() {
+                            external.session_id = binding.clone();
+                            external.resume_id = binding;
+                        }
                         this.settings.turns.retain(|&row,_| row < edit.start);
                         this.transcript.update(cx,|view,cx| view.replace_history(edit.rows[..edit.start].to_vec(),cx));
                         this.summary.has_messages = edit.start > 0;

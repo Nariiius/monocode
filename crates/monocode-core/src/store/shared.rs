@@ -191,6 +191,7 @@ pub(super) fn project_turns(
                         model: model["name"].as_str().unwrap_or("").into(),
                         model_id: model["id"].as_str().map(str::to_owned),
                         duration_ms: duration.unwrap_or(0),
+                        first_token_ms: block["firstTokenMs"].as_u64(),
                         duration_known: duration.is_some(),
                         started_at,
                         completed_at: started_at
@@ -782,7 +783,11 @@ impl Store {
     /// Preference-only updates for validated operations which already preserve
     /// their source transcript inside a surrounding transaction (rewind and
     /// worktree cleanup). These must not re-save or re-index turn receipts.
-    fn shared_save_agent_preferences(&self, id: i64, settings: &Settings) -> Result<(), String> {
+    pub(in crate::store) fn shared_save_agent_preferences(
+        &self,
+        id: i64,
+        settings: &Settings,
+    ) -> Result<(), String> {
         let current = self.shared_agent(id)?.unwrap_or_default();
         let mut controls = current.model_settings;
         controls.extend(settings.model_settings.clone());
@@ -893,6 +898,9 @@ impl Store {
                     });
                 }
                 fields.push(("turnModel", model));
+            }
+            if let Some(ms) = info.first_token_ms {
+                fields.push(("firstTokenMs", json!(ms)));
             }
             if info.has_duration() {
                 fields.push(("durationMs", json!(info.duration_ms)));

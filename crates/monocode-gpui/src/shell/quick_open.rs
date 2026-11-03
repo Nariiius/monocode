@@ -45,6 +45,25 @@ impl Shell {
                     );
                 }
                 Picked::Command(command) => match command {
+                    Command::Duplicate => {
+                        if let Some(id) = this.workspace.active
+                            && let Some(view) = this.ensure_session(id, cx)
+                        {
+                            view.update(cx, |view, cx| {
+                                view.duplicate_session(
+                                    monocode_core::store::ForkBoundary::Whole,
+                                    cx,
+                                )
+                            });
+                        }
+                    }
+                    Command::DuplicateContext => {
+                        if let Some(id) = this.workspace.active
+                            && let Some(view) = this.ensure_session(id, cx)
+                        {
+                            view.update(cx, |view, cx| view.duplicate_session_as_context(cx));
+                        }
+                    }
                     Command::New => window.dispatch_action(Box::new(NewCodex), cx),
                     Command::Project => window.dispatch_action(Box::new(OpenProject), cx),
                     Command::Model => window.dispatch_action(Box::new(SwitchModel), cx),
@@ -71,6 +90,9 @@ impl Shell {
                                 )
                             });
                         }
+                    }
+                    Command::Usage => {
+                        this.open_usage(window, cx);
                     }
                 },
                 Picked::Dismiss => (),
