@@ -132,12 +132,12 @@ impl Store {
         let provider_turn_id = turn_id
             .filter(|id| !id.trim().is_empty())
             .map(str::to_owned);
-        if session.provider == "codex" && provider_turn_id.is_none() {
-            return Err("Codex did not expose an exact user turn to edit".into());
-        }
         let settings = self.agent_settings(id)?.unwrap_or_default();
-        let start = if session.provider == "codex" {
-            codex_turn_start(&rows, &settings, provider_turn_id.as_deref().unwrap())
+        let start = if let Some(turn) = provider_turn_id
+            .as_deref()
+            .filter(|_| session.provider == "codex")
+        {
+            codex_turn_start(&rows, &settings, turn)
                 .or_else(|| {
                     (rows
                         .iter()
@@ -148,6 +148,8 @@ impl Store {
                 })
                 .ok_or("Codex user-turn boundaries are unavailable; history was preserved")?
         } else {
+            // Missing local Codex receipts are resolved against full provider
+            // history by rewind_last_turn before any history is changed.
             latest
         };
         let prompt: String = rows[latest..end].iter().map(|r| r.text.as_str()).collect();
@@ -216,6 +218,34 @@ impl Store {
         }
         self.edit_queue_empty(id)?;
         Ok(())
+    }
+    /// Provider history counts the complete conversation, including turns
+    /// archived outside the visible store window.
+    pub fn edit_rewind_target(
+        &self,
+        id: i64,
+        edit: &EditSnapshot,
+    ) -> Result<crate::provider::RewindTarget, String> {
+        self.validate_edit_last_turn(id, edit)?;
+        let rows = if self.shared.is_some() {
+            shared::blocks::project(&self.shared_all_blocks(id)?)?
+        } else {
+            edit.rows.clone()
+        };
+        if !rows.ends_with(&edit.rows) {
+            return Err("Conversation changed; reopen it before editing".into());
+        }
+        let selected = rows.len() - edit.rows.len() + edit.start;
+        let users = |rows: &[Row]| {
+            rows.iter()
+                .filter(|row| row.first && row.role == "user")
+                .count()
+        };
+        Ok(crate::provider::RewindTarget {
+            user_index: users(&rows[..selected]),
+            user_count: users(&rows),
+            prompt: edit.prompt.clone(),
+        })
     }
     /// Call only after `rewind_last_turn` confirms. This is a compare-and-swap,
     /// preserving an independently changed conversation instead of deleting it.
@@ -364,6 +394,36 @@ mod tests {
         assert_eq!(edit.start, 2);
         assert_eq!(edit.prompt, "Edit me");
         assert_eq!(store.load(id).unwrap().rows, rows);
+    }
+    #[test]
+    fn missing_codex_turn_receipts_can_be_prepared_for_provider_history_verification() {
+        for mut store in [
+            Store::open(Path::new(":memory:")).unwrap(),
+            Store::open_monocode(Path::new(":memory:")).unwrap(),
+        ] {
+            let session = store.create("codex", "/project").unwrap();
+            store.provider_id(session.id, "saved-thread").unwrap();
+            let mut history = Transcript::default();
+            for (role, text) in [
+                ("user", "Earlier"),
+                ("assistant", "Kept"),
+                ("user", "Edit me"),
+                ("assistant", "Replace"),
+            ] {
+                history.begin(role);
+                history.append(text);
+            }
+            store.write_rows(session.id, 0, &history.rows).unwrap();
+            let rows = store.load(session.id).unwrap().rows;
+            let edit = store
+                .prepare_edit_last_turn(session.id, &rows, None)
+                .unwrap();
+            assert!(edit.provider_turn_id.is_none());
+            assert_eq!(edit.prompt, "Edit me");
+            assert_eq!(edit.start, 2);
+            assert_eq!(store.load(session.id).unwrap().rows, rows);
+            store.validate_edit_last_turn(session.id, &edit).unwrap();
+        }
     }
     #[test]
     fn confirmed_edit_truncates_exactly_the_last_turn_and_rebinds_forks() {

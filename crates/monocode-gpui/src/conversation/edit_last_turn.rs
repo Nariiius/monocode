@@ -1,12 +1,48 @@
-//! Last-turn editing recalls first, and rewinds only when the user resubmits.
+//! Message editing prepares a draft; provider history changes only on submission.
 use super::*;
-use monocode_core::{provider, store::EditSnapshot};
+use monocode_core::{
+    provider,
+    store::{EditSnapshot, ForkBoundary, ForkTarget, SessionForkSnapshot},
+};
 use std::path::PathBuf;
+
+enum Submission {
+    Rewound(Box<EditSnapshot>, String),
+    Copied(Box<SessionForkSnapshot>),
+}
+#[derive(Clone)]
+enum Prepared {
+    Native(Box<EditSnapshot>),
+    Copied(Box<SessionForkSnapshot>),
+}
+impl Prepared {
+    fn prompt(&self) -> &str {
+        match self {
+            Self::Native(edit) => &edit.prompt,
+            Self::Copied(edit) => edit.draft.as_deref().unwrap_or_default(),
+        }
+    }
+    fn attachments(&self) -> &[PathBuf] {
+        match self {
+            Self::Native(edit) => &edit.attachments,
+            Self::Copied(edit) => &edit.attachments,
+        }
+    }
+    fn matches(&self, view: &crate::transcript::TranscriptView) -> bool {
+        match self {
+            Self::Native(edit) => edit.matches(view.source_rows()),
+            Self::Copied(edit) => {
+                view.history_complete() && edit.matches_source(view.history_rows())
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
     active: bool,
-    prepared: Option<EditSnapshot>,
+    prepared: Option<Prepared>,
+    original_draft: Option<(String, Vec<PathBuf>)>,
     /// A confirmed provider mutation followed by a storage conflict requires a
     /// history reload, rather than silently appending to inconsistent context.
     blocked: bool,
@@ -25,10 +61,54 @@ impl Conversation {
         if self.editing_last_turn.prepared.take().is_none() {
             return false;
         }
+        self.restore_edit_draft(cx);
         self.status = "Ready".into();
         self.run_history_actions(cx);
         cx.notify();
         true
+    }
+    fn restore_edit_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some((text, attachments)) = self.editing_last_turn.original_draft.take() {
+            self.input.update(cx, |input, cx| input.set_text(text, cx));
+            self.attachments = attachments;
+        }
+    }
+    fn restore_displaced_edit_draft(&mut self, cx: &mut Context<Self>) {
+        let Some((text, attachments)) = self.editing_last_turn.original_draft.take() else {
+            return;
+        };
+        if self.input.read(cx).content.is_empty() && self.attachments.is_empty() {
+            self.input.update(cx, |input, cx| input.set_text(text, cx));
+            self.attachments = attachments;
+        } else if !text.is_empty() || !attachments.is_empty() {
+            let at = self.transcript.read(cx).source_rows().len();
+            self.preserve_interrupted_edit(text, attachments, at, cx);
+        }
+    }
+    fn finish_rewound_submission(
+        &mut self,
+        prompt: String,
+        attachments: Vec<PathBuf>,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input.read(cx).content.as_str() == prompt && self.attachments == attachments {
+            self.send(cx);
+            // A late account/worktree change can reject Send after it takes
+            // the composer. Retain that replacement instead of losing it when
+            // restoring the draft displaced by Edit.
+            if !self.busy
+                && !self.sends_as_follow_up()
+                && self.input.read(cx).content.is_empty()
+                && (self.attachments.is_empty() || self.attachments == attachments)
+            {
+                self.attachments.clear();
+                self.preserve_interrupted_edit(prompt, attachments, at, cx);
+            }
+        } else {
+            self.preserve_interrupted_edit(prompt, attachments, at, cx);
+        }
+        self.restore_displaced_edit_draft(cx);
     }
     pub(super) fn defer_edit_transfer(
         &mut self,
@@ -51,14 +131,18 @@ impl Conversation {
         self.status = "Finish or cancel the current message edit to continue".into();
         cx.notify();
     }
-    fn can_prepare_edit(&self, cx: &gpui::App) -> bool {
+    pub(super) fn can_prepare_edit(&self, cx: &gpui::App) -> bool {
         self.history_ready()
             && !self.busy
             && !self.stopping
-            && !(self.fork_pending || self.editing_last_turn.pending())
+            && !self.fork_pending
+            && !self.editing_last_turn.pending()
             && self.settings.mono.is_none()
             && !self.settings.worktree_removed
-            && provider::supports_rewind(Kind::from_id(&self.summary.provider))
+            && !self.is_remote()
+            && !self.goal.active()
+            && self.background.tasks.is_empty()
+            && self.settings.pending_provider_switch.is_none()
             && !self.account_switching
             && !self.preparing_worktree
             && !self.attaching
@@ -73,9 +157,7 @@ impl Conversation {
             && self.follow_ups.sending.is_none()
             && self.follow_ups.requested.is_none()
             && self.follow_ups.state.revision == self.follow_ups.persisted
-            && self.input.read(cx).content.is_empty()
             && !self.input.read(cx).is_composing()
-            && self.attachments.is_empty()
     }
     pub(super) fn begin_edit_last_turn(
         &mut self,
@@ -83,34 +165,57 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pause_goal("Paused for message rewind", cx);
+        if self.in_room() {
+            self.status = "Earlier messages are shared by the room's agents; send a follow-up to correct them.".into();
+            cx.notify();
+            return;
+        }
         if self.is_remote() {
-            self.status = "Editing the last message is not supported by this remote host.".into();
+            self.status = "Message editing is not supported by this remote host.".into();
             cx.notify();
             return;
         }
         // The action is tied to a painted source row. A history restoration may
         // replace that row, so never replay this intent against an empty cache.
         if !self.can_prepare_edit(cx) {
+            self.status = "Edit requires an idle conversation with no pending work".into();
+            cx.notify();
             return;
         }
         let rows = self.transcript.read(cx).source_rows().to_vec();
-        if !rows
+        let history = self.transcript.read(cx).history_rows().to_vec();
+        if !history
             .get(turn)
             .is_some_and(|row| row.first && row.role == "user")
         {
             return;
         }
-        let next_user = (turn + 1..rows.len())
-            .find(|&i| rows[i].first && rows[i].role == "user")
-            .unwrap_or(rows.len());
-        let exact = self
-            .settings
-            .turns
+        // Actions use displayed row indices, including loaded older pages.
+        // Store snapshots and saved turn receipts use window-relative indices.
+        let window_turn = turn.checked_sub(history.len() - rows.len());
+        let exact = window_turn.and_then(|selected| {
+            let next_user = (selected + 1..rows.len())
+                .find(|&i| rows[i].first && rows[i].role == "user")
+                .unwrap_or(rows.len());
+            self.settings
+                .turns
+                .iter()
+                .filter(|(row, _)| **row >= selected && **row < next_user)
+                .min_by_key(|(row, _)| **row)
+                .and_then(|(_, info)| info.provider_turn_id.clone())
+        });
+        let native = self.has_native_rewind() && window_turn.is_some();
+        if !native && !self.transcript.read(cx).history_complete() {
+            self.status = "Load all older history before editing with copied context".into();
+            cx.notify();
+            return;
+        }
+        let user_index = history[..turn]
             .iter()
-            .filter(|(row, _)| **row >= turn && **row < next_user)
-            .min_by_key(|(row, _)| **row)
-            .and_then(|(_, info)| info.provider_turn_id.clone());
+            .filter(|row| row.first && row.role == "user")
+            .count();
+        let original_text = self.input.read(cx).content.to_string();
+        let original_attachments = self.attachments.clone();
         self.editing_last_turn.active = true;
         self.status = "Preparing edit…".into();
         self.response_menu = None;
@@ -118,7 +223,21 @@ impl Conversation {
         let id = self.summary.id;
         let binding = self.summary.provider_id.clone();
         let work = cx.background_executor().spawn(async move {
-            locked(&store)?.prepare_edit_turn(id, &rows, turn, exact.as_deref())
+            let store = locked(&store)?;
+            if let Some(selected) = window_turn.filter(|_| native) {
+                let edit = store.prepare_edit_turn(id, &rows, selected, exact.as_deref())?;
+                // A steered message can share a provider turn with an earlier
+                // prompt. Copy at the selected message instead of losing it.
+                if edit.start == selected {
+                    return Ok(Prepared::Native(Box::new(edit)));
+                }
+            }
+            let snapshot =
+                store.prepare_session_fork(id, ForkBoundary::BeforeUser { user_index })?;
+            if !snapshot.matches_source(&history) {
+                return Err("Conversation changed; reopen it before editing".into());
+            }
+            Ok::<_, String>(Prepared::Copied(Box::new(snapshot)))
         });
         window.focus(&self.input.focus_handle(cx), cx);
         cx.spawn(async move |this, cx| {
@@ -128,23 +247,26 @@ impl Conversation {
                 match result {
                     Ok(edit)
                         if this.summary.provider_id == binding
-                            && edit.matches(this.transcript.read(cx).source_rows())
-                            && this.input.read(cx).content.is_empty()
-                            && this.attachments.is_empty()
+                            && edit.matches(this.transcript.read(cx))
+                            && this.input.read(cx).content.as_str() == original_text
+                            && this.attachments == original_attachments
                             && !this.busy
                             && !this.input.read(cx).is_composing() =>
                     {
                         this.input
-                            .update(cx, |input, cx| input.set_text(edit.prompt.clone(), cx));
-                        this.attachments = edit.attachments.clone();
+                            .update(cx, |input, cx| input.set_text(edit.prompt().to_owned(), cx));
+                        this.attachments = edit.attachments().to_vec();
+                        this.editing_last_turn.original_draft = Some((original_text, original_attachments));
+                        this.status = match &edit {
+                            Prepared::Native(_) => "Editing message — sending replaces this message and later turns",
+                            Prepared::Copied(_) => "Editing message — sending continues in a new branch with copied context",
+                        }.into();
                         this.editing_last_turn.prepared = Some(edit);
-                        this.status =
-                            "Editing message — sending rewinds this turn and later turns".into();
                     }
                     Ok(_) => {
                         this.status = "Composer or conversation changed; edit cancelled".into()
                     }
-                    Err(error) => this.status = format!("Could not edit last message: {error}"),
+                    Err(error) => this.status = format!("Could not edit message: {error}"),
                 }
                 if !this.editing_last_turn.pending() {
                     this.run_history_actions(cx);
@@ -187,16 +309,22 @@ impl Conversation {
         if self.input.read(cx).content.is_empty() && self.attachments.is_empty() {
             // Clearing the recalled prompt cancels the edit without touching
             // either provider or history. The next new prompt sends normally.
-            self.editing_last_turn.prepared = None;
-            self.status = "Ready".into();
-            self.run_history_actions(cx);
-            cx.notify();
+            self.cancel_edit_last_turn(cx);
             return true;
         }
         let text = self.input.read(cx).content.trim();
-        if text.eq_ignore_ascii_case("/compact")
-            || text.eq_ignore_ascii_case("/mcp")
-            || ["btw", "draft", "add-to-folder"]
+        if self.attachments.is_empty()
+            && ["plan", "operator", "orchestrator"].iter().any(|mode| {
+                monocode_core::composer::consume_command(text, mode)
+                    .is_some_and(|prompt| prompt.trim().is_empty())
+            })
+        {
+            self.status = "Enter a replacement message before sending the edit".into();
+            cx.notify();
+            return true;
+        }
+        if self.local_command(text, cx).is_some()
+            || ["draft", "add-to-folder"]
                 .iter()
                 .any(|command| monocode_core::composer::consume_command(text, command).is_some())
             || self.draft_active(cx)
@@ -220,16 +348,47 @@ impl Conversation {
             || self.follow_ups.edit.is_some()
             || self.follow_ups.sending.is_some()
             || self.follow_ups.state.revision != self.follow_ups.persisted
-            || !edit.matches(self.transcript.read(cx).source_rows())
-            || self.summary.provider_id.as_deref() != Some(edit.provider_id.as_str())
-            || self.summary.provider != edit.provider()
-            || self.settings.account.id != edit.account_id
-            || self.execution_cwd() != edit.cwd
+            || self.follow_ups.requested.is_some()
+            || self.settings.pending_provider_switch.is_some()
+            || !edit.matches(self.transcript.read(cx))
         {
             self.status = "Conversation changed; cancel the edit before sending".into();
             cx.notify();
             return true;
         }
+        let (provider, binding, account, cwd) = match &edit {
+            Prepared::Native(edit) => (
+                edit.provider(),
+                Some(edit.provider_id.as_str()),
+                edit.account_id.as_str(),
+                edit.cwd.as_str(),
+            ),
+            Prepared::Copied(edit) => (
+                edit.source.provider.as_str(),
+                edit.source.provider_id.as_deref(),
+                edit.settings.account.id.as_str(),
+                edit.settings
+                    .worktree_cwd
+                    .as_deref()
+                    .unwrap_or(&edit.source.cwd),
+            ),
+        };
+        if self.summary.provider != provider
+            || self.summary.provider_id.as_deref() != binding
+            || self.settings.account.id != account
+            || self.execution_cwd() != cwd
+        {
+            self.status = "Conversation changed; cancel the edit before sending".into();
+            cx.notify();
+            return true;
+        }
+        let edit = match edit {
+            Prepared::Copied(snapshot) => {
+                self.submit_copied_edit(*snapshot, cx);
+                return true;
+            }
+            Prepared::Native(edit) => *edit,
+        };
         let kind = Kind::from_id(&self.summary.provider);
         let Some(binary) = provider::resolve(kind) else {
             self.status = format!(
@@ -270,12 +429,16 @@ impl Conversation {
         // Keep the visible draft in place until confirmation, including on a
         // rejected RPC. IME composition was checked before making it read-only.
         self.input.update(cx, |input, _| input.set_read_only(true));
-        self.status = "Rewinding last turn…".into();
+        self.status = "Replacing message…".into();
         let store = self.store.clone();
         let id = self.summary.id;
         let work = cx.background_executor().spawn(async move {
             monocode_core::composer::validate_attachments(&checked_attachments)?;
             locked(&store)?.validate_edit_last_turn(id, &edit)?;
+            let mut request = request;
+            if edit.provider_turn_id.is_none() {
+                request.settings.rewind_target = Some(locked(&store)?.edit_rewind_target(id, &edit)?);
+            }
             let binding = match provider::rewind_last_turn(request, edit.provider_turn_id.as_deref()) {
                 Ok(binding)=>binding,
                 Err(error)=> {
@@ -283,24 +446,41 @@ impl Conversation {
                         locked(&store)?.mark_edit_recovery_required(id)?;
                         return Err(format!("Provider recovery required: {error}"));
                     }
+                    if error.allows_copied_edit() {
+                        let user_index=edit.rows[..edit.start].iter().filter(|row|row.first && row.role=="user").count();
+                        let store=locked(&store)?;
+                        let snapshot=store.prepare_session_fork(id,ForkBoundary::BeforeUser{user_index})?;
+                        if !snapshot.matches_source(&edit.rows) || snapshot.draft.as_deref()!=Some(edit.prompt.as_str()) {
+                            return Err("Conversation changed; reopen the message before editing".into());
+                        }
+                        return Ok(Submission::Copied(Box::new(snapshot)));
+                    }
                     return Err(error.to_string());
                 }
             };
             // Provider confirmation is the only path to the destructive write.
             match locked(&store)?.finish_edit_last_turn(id, &edit, &binding) {
-                Ok(()) => Ok((edit, binding)),
+                Ok(()) => Ok(Submission::Rewound(Box::new(edit), binding)),
                 Err(error) => Err(format!(
                     "Provider recovery required: Provider rewound, but local history changed: {error}"
                 )),
             }
         });
         cx.spawn(async move |this,cx| {
-            let result: Result<(EditSnapshot,String),String> = work.await;
+            let result: Result<Submission,String> = work.await;
             let _ = this.update(cx,|this,cx| {
                 this.editing_last_turn.active = false;
                 this.input.update(cx,|input,_| input.set_read_only(false));
                 match result {
-                    Ok((edit,binding)) => {
+                    Ok(Submission::Copied(snapshot)) => {
+                        if this.input.read(cx).content.as_str()==prompt && this.attachments==attachments {
+                            this.submit_copied_edit(*snapshot,cx);
+                        } else {
+                            this.editing_last_turn.prepared=Some(Prepared::Copied(snapshot));
+                            this.status="Original provider history preserved. Send continues the edit in a new copied-context branch.".into();
+                        }
+                    }
+                    Ok(Submission::Rewound(edit,binding)) => {
                         this.editing_last_turn.prepared = None;
                         this.summary.provider_id = Some(binding.clone());
                         if let Some(external) = this.settings.external_session.as_mut() {
@@ -311,15 +491,7 @@ impl Conversation {
                         this.transcript.update(cx,|view,cx| view.replace_history(edit.rows[..edit.start].to_vec(),cx));
                         this.summary.has_messages = edit.start > 0;
                         this.context = None;
-                        if this.input.read(cx).content.as_str() == prompt && this.attachments == attachments {
-                            // Normal submit still owns mode commands, attachments,
-                            // account checks, durable acceptance and failure recovery.
-                            this.send(cx);
-                        } else {
-                            // Programmatic composer updates can bypass read-only.
-                            // Preserve both the new composer and the accepted edit.
-                            this.preserve_interrupted_edit(prompt,attachments,edit.start,cx);
-                        }
+                        this.finish_rewound_submission(prompt, attachments, edit.start, cx);
                         this.run_history_actions(cx);
                     }
                     Err(error) => {
@@ -328,7 +500,7 @@ impl Conversation {
                             this.editing_last_turn.prepared = None;
                             this.status = format!("{error}. Start a new conversation; your edited draft is preserved here.");
                         } else {
-                            this.status = format!("Could not rewind last turn: {error}. Your edited prompt is preserved.");
+                            this.status = format!("Could not replace message: {error}. Your edited prompt is preserved.");
                         }
                     }
                 }
@@ -338,6 +510,100 @@ impl Conversation {
         cx.notify();
         true
     }
+    fn submit_copied_edit(&mut self, snapshot: SessionForkSnapshot, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).content.to_string();
+        let attachments = self.attachments.clone();
+        let mut message = self.message(text.clone(), attachments.clone(), None, cx);
+        for mode in ["plan", "operator", "orchestrator"] {
+            if let Some(prompt) = monocode_core::composer::consume_command(&text, mode) {
+                message.text = prompt.to_owned();
+                message.mode = Some(mode.into());
+                message.prepared_prompt = None;
+                break;
+            }
+        }
+        self.editing_last_turn.active = true;
+        self.input.update(cx, |input, _| input.set_read_only(true));
+        self.status = "Submitting edit with copied context…".into();
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            monocode_core::composer::validate_attachments(&message.attachments)?;
+            let store = locked(&store)?;
+            let child = store.finish_session_fork(&snapshot, ForkTarget::Portable)?;
+            let message_id = message.id.clone();
+            let mut queue = monocode_core::follow_up::State {
+                revision: 1,
+                messages: vec![message],
+                ..Default::default()
+            };
+            queue.retain_attachments(child.id, store.data_dir())?;
+            // Loading the child pumps this durable submission through ordinary
+            // send. It has no binding to the source provider's old history.
+            store.save_follow_ups(child.id, &queue)?;
+            store.save_setting(&format!("submitted-edit:{}", child.id), &message_id)?;
+            Ok::<_, String>(super::session_fork::ForkCreated {
+                source: snapshot.source.id,
+                groups: store.groups(&child.cwd)?,
+                session: child,
+                draft: None,
+                attachments: Vec::new(),
+                portable: true,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.editing_last_turn.active = false;
+                this.input.update(cx, |input, _| input.set_read_only(false));
+                match result {
+                    Ok(event) => {
+                        this.editing_last_turn.prepared = None;
+                        if this.input.read(cx).content.as_str() == text && this.attachments == attachments {
+                            this.input.update(cx, |input, cx| input.set_text(String::new(), cx));
+                            this.attachments.clear();
+                        }
+                        this.restore_displaced_edit_draft(cx);
+                        this.status = "Edit submitted in a new branch with copied context; original history preserved".into();
+                        cx.emit(event);
+                        this.run_history_actions(cx);
+                    }
+                    Err(error) => this.status = format!("Could not submit edit: {error}. Your edited draft is preserved."),
+                }
+                cx.emit(SessionChanged);
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+    /// Restored queues are paused by default. This one-shot intent belongs to
+    /// the Send that just created this branch, not a recalled composer draft.
+    pub(super) fn resume_submitted_edit(&mut self, cx: &mut Context<Self>) {
+        let result = locked(&self.store).and_then(|store| {
+            let key = format!("submitted-edit:{}", self.summary.id);
+            let id = store.setting(&key)?.filter(|id| !id.is_empty());
+            if id.is_some() {
+                store.save_setting(&key, "")?;
+            }
+            Ok(id)
+        });
+        match result {
+            Ok(Some(id))
+                if self
+                    .follow_ups
+                    .state
+                    .messages
+                    .iter()
+                    .any(|message| message.id == id) =>
+            {
+                self.follow_ups.requested = Some(id);
+            }
+            Err(error) => {
+                self.status = format!("Could not resume submitted edit: {error}");
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
     fn preserve_interrupted_edit(
         &mut self,
         text: String,
@@ -345,17 +611,8 @@ impl Conversation {
         at: usize,
         cx: &mut Context<Self>,
     ) {
-        let message = monocode_core::follow_up::Message {
-            id: format!(
-                "edited-{}-{}",
-                self.summary.id,
-                monocode_core::time::now_ms()
-            ),
-            text,
-            attachments,
-            at,
-            ..Default::default()
-        };
+        let mut message = self.message(text, attachments, None, cx);
+        message.at = at;
         if self.follow_ups.state.draft.is_none() {
             self.follow_ups.state.draft = Some(message);
         } else {
@@ -363,7 +620,7 @@ impl Conversation {
             self.follow_ups.state.messages.push(message);
         }
         self.save_follow_ups(cx);
-        self.status = "Last turn rewound; the edited prompt was saved as a draft because the composer changed".into();
+        self.status = "Unsent message saved; your current draft is preserved".into();
     }
 }
 
@@ -373,6 +630,209 @@ mod tests {
     use gpui::TestAppContext;
     use monocode_core::{store::Store, transcript::Transcript};
     use std::sync::Mutex;
+
+    #[gpui::test]
+    #[ignore = "Run with scripts/test-native-codex-workflows.py and its hermetic codex-workflow-provider"]
+    fn completed_codex_chat_edits_resends_and_forks_using_the_shared_store(
+        cx: &mut TestAppContext,
+    ) {
+        let binary = std::env::var_os("MONOCODE_CODEX_BINARY")
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == "codex-workflow-provider")
+            })
+            .expect("This test requires the hermetic codex-workflow-provider, never a real CLI");
+        let root = binary.parent().unwrap();
+        let store = Store::open_monocode(&root.join("app.db")).unwrap();
+        let summary = store.create("codex", root.to_str().unwrap()).unwrap();
+        let id = summary.id;
+        let db = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, db.clone(), cx))
+            })
+            .unwrap()
+        });
+        window.update(cx, |chat, _, cx| chat.load(cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, _, cx| {
+                chat.input.update(cx, |input, cx| {
+                    input.set_text("ORIGINAL_REQUEST".into(), cx)
+                });
+                chat.send(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, window, cx| {
+                assert!(!chat.busy, "{}", chat.status);
+                assert_eq!(chat.status, "Ready");
+                assert_eq!(
+                    chat.transcript.read(cx).source_rows(),
+                    locked(&db).unwrap().load(id).unwrap().rows
+                );
+                assert!(chat.can_prepare_edit(cx));
+                chat.begin_edit_last_turn(0, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, _, cx| {
+                assert!(chat.editing_last_turn.prepared.is_some(), "{}", chat.status);
+                assert_eq!(chat.input.read(cx).content, "ORIGINAL_REQUEST");
+                for command in [
+                    "/goal status",
+                    "/fork",
+                    "/fork-context",
+                    "/duplicate",
+                    "/duplicate-context",
+                    "/commit",
+                    "/stage",
+                    "/visualize chart",
+                    "/btw question",
+                    "/compact",
+                    "/mcp",
+                    "/draft saved",
+                    "/add-to-folder work",
+                ] {
+                    chat.input
+                        .update(cx, |input, cx| input.set_text(command.into(), cx));
+                    chat.send(cx);
+                    assert!(
+                        chat.status.contains("Cancel message editing"),
+                        "{command}: {}",
+                        chat.status
+                    );
+                    assert!(!chat.editing_last_turn.active, "{command} started a rewind");
+                    assert!(
+                        !root.join("reverted").exists(),
+                        "{command} rewound provider history"
+                    );
+                    assert_eq!(
+                        locked(&db).unwrap().load(id).unwrap().rows,
+                        chat.transcript.read(cx).source_rows()
+                    );
+                    assert_eq!(chat.input.read(cx).content, command);
+                }
+                chat.input
+                    .update(cx, |input, cx| input.set_text("EDITED_REQUEST".into(), cx));
+                chat.send(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, _, cx| {
+                assert!(!chat.busy, "{}", chat.status);
+                assert_eq!(chat.status, "Ready");
+                assert_eq!(
+                    chat.transcript.read(cx).source_rows(),
+                    locked(&db).unwrap().load(id).unwrap().rows
+                );
+                assert!(chat.can_duplicate(cx));
+                chat.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, _, _| {
+                assert!(!chat.fork_pending);
+                assert_eq!(chat.status, "Session forked; original history preserved");
+                let store = locked(&db).unwrap();
+                let sessions = store.sessions().unwrap();
+                assert_eq!(sessions.len(), 2);
+                let child = sessions.iter().find(|session| session.id != id).unwrap();
+                assert_eq!(child.provider_id.as_deref(), Some("workflow-child"));
+                let source = store.load(id).unwrap().rows;
+                assert_eq!(store.load(child.id).unwrap().rows, source);
+                let prompts: Vec<_> = source
+                    .iter()
+                    .filter(|row| row.first && row.role == "user")
+                    .map(|row| row.text.as_str())
+                    .collect();
+                assert_eq!(prompts, ["EDITED_REQUEST"]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn editing_after_loading_older_pages_uses_the_selected_window_prompt(cx: &mut TestAppContext) {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut session = store.create("codex", "/project").unwrap();
+        store.provider_id(session.id, "thread").unwrap();
+        session.provider_id = Some("thread".into());
+        let mut current = Transcript::default();
+        current.begin("user");
+        current.append("Selected current prompt");
+        current.begin("assistant");
+        current.append("Current answer");
+        store.write_rows(session.id, 0, &current.rows).unwrap();
+        let settings = Settings {
+            turns: std::collections::HashMap::from([(
+                1,
+                monocode_core::agent::TurnInfo {
+                    provider_turn_id: Some("current-turn".into()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        store.save_agent_settings(session.id, &settings).unwrap();
+        let mut older = Transcript::default();
+        older.begin("user");
+        older.append("Older prompt");
+        older.begin("assistant");
+        older.append("Older answer");
+        let pager: crate::transcript::HistoryPager = Arc::new(move |_, _| {
+            Ok(monocode_core::store::HistoryPage {
+                rows: older.rows.clone(),
+                turns: Default::default(),
+                before: None,
+            })
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut chat = Conversation::new(session, Arc::new(Mutex::new(store)), cx);
+                    chat.loaded = true;
+                    chat.settings = settings;
+                    chat.transcript.update(cx, |view, cx| {
+                        view.patch(0, current.rows, cx);
+                        view.set_history_pager(Some(2), Some(pager));
+                        view.reveal_saved_search(0, "Older", cx);
+                    });
+                    chat
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, window, cx| {
+                assert_eq!(chat.transcript.read(cx).history_rows().len(), 4);
+                assert_eq!(chat.transcript.read(cx).source_rows().len(), 2);
+                chat.begin_edit_last_turn(2, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, _, cx| {
+                assert_eq!(
+                    chat.input.read(cx).content,
+                    "Selected current prompt",
+                    "{}",
+                    chat.status
+                );
+                let Some(Prepared::Native(edit)) = &chat.editing_last_turn.prepared else {
+                    panic!("Expected the selected native edit: {}", chat.status);
+                };
+                assert_eq!(edit.start, 0);
+                assert_eq!(edit.provider_turn_id.as_deref(), Some("current-turn"));
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn cancelled_recall_preserves_history_and_native_provider_binding(cx: &mut TestAppContext) {
         let mut store = Store::open(Path::new(":memory:")).unwrap();
@@ -393,7 +853,7 @@ mod tests {
             chat.loaded = true;
             chat.transcript
                 .update(cx, |view, cx| view.patch(0, transcript.rows.clone(), cx));
-            chat.editing_last_turn.prepared = Some(edit);
+            chat.editing_last_turn.prepared = Some(Prepared::Native(Box::new(edit)));
             assert!(chat.submit_edited(cx));
             assert!(!chat.editing_last_turn.pending());
             assert_eq!(chat.transcript.read(cx).source_rows(), transcript.rows);
@@ -435,6 +895,132 @@ mod tests {
         });
     }
     #[gpui::test]
+    fn confirmed_rewind_keeps_new_composer_original_draft_and_edited_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        let id = session.id;
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.new(|cx| Conversation::new(session, db.clone(), cx));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.editing_last_turn.original_draft = Some(("Original draft".into(), vec![]));
+            chat.input
+                .update(cx, |input, cx| input.set_text("New composer".into(), cx));
+            chat.attachments = vec!["/tmp/current-only.png".into()];
+            chat.finish_rewound_submission("Replacement".into(), vec![], 0, cx);
+            assert_eq!(chat.input.read(cx).content, "New composer");
+            assert_eq!(
+                chat.attachments,
+                vec![PathBuf::from("/tmp/current-only.png")]
+            );
+            assert_eq!(
+                chat.follow_ups.state.draft.as_ref().unwrap().text,
+                "Replacement"
+            );
+            assert_eq!(chat.follow_ups.state.messages[0].text, "Original draft");
+            assert_ne!(
+                chat.follow_ups.state.draft.as_ref().unwrap().id,
+                chat.follow_ups.state.messages[0].id
+            );
+            assert!(chat.follow_ups.state.paused);
+        });
+        cx.run_until_parked();
+        let saved = locked(&db).unwrap().follow_ups(id).unwrap();
+        assert_eq!(saved.draft.unwrap().text, "Replacement");
+        assert_eq!(saved.messages[0].text, "Original draft");
+        assert!(saved.paused);
+    }
+
+    #[gpui::test]
+    fn rejected_send_after_rewind_keeps_replacement_and_restores_original_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.account_switching = true;
+            chat.editing_last_turn.original_draft = Some(("Original draft".into(), vec![]));
+            chat.input
+                .update(cx, |input, cx| input.set_text("Replacement".into(), cx));
+            let attachments = vec![PathBuf::from("/tmp/replacement.txt")];
+            chat.attachments = attachments.clone();
+            chat.finish_rewound_submission("Replacement".into(), attachments.clone(), 0, cx);
+            assert!(!chat.busy);
+            assert_eq!(chat.input.read(cx).content, "Original draft");
+            assert_eq!(
+                chat.follow_ups.state.draft.as_ref().unwrap().text,
+                "Replacement"
+            );
+            assert_eq!(
+                chat.follow_ups.state.draft.as_ref().unwrap().attachments,
+                attachments
+            );
+            assert!(chat.attachments.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn copied_edit_completion_preserves_a_newer_composer_and_displaced_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut session = store.create("claude", "/project").unwrap();
+        let id = session.id;
+        let mut transcript = Transcript::default();
+        transcript.begin("user");
+        transcript.append("Original prompt");
+        store.write_rows(id, 0, &transcript.rows).unwrap();
+        session.has_messages = true;
+        let snapshot = store
+            .prepare_session_fork(id, ForkBoundary::BeforeUser { user_index: 0 })
+            .unwrap();
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.new(|cx| Conversation::new(session, db.clone(), cx));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.transcript
+                .update(cx, |view, cx| view.patch(0, transcript.rows.clone(), cx));
+            chat.editing_last_turn.prepared = Some(Prepared::Copied(Box::new(snapshot)));
+            chat.editing_last_turn.original_draft = Some(("Original draft".into(), vec![]));
+            chat.input
+                .update(cx, |input, cx| input.set_text("Replacement".into(), cx));
+            assert!(chat.submit_edited(cx));
+            // Programmatic updates can arrive while the input is read-only.
+            chat.input
+                .update(cx, |input, cx| input.set_text("New composer".into(), cx));
+            chat.attachments = vec!["/tmp/current-only.png".into()];
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, cx| {
+            assert!(!chat.editing_last_turn.pending(), "{}", chat.status);
+            assert_eq!(chat.input.read(cx).content, "New composer");
+            assert_eq!(
+                chat.attachments,
+                vec![PathBuf::from("/tmp/current-only.png")]
+            );
+        });
+        let store = locked(&db).unwrap();
+        assert_eq!(
+            store.follow_ups(id).unwrap().draft.unwrap().text,
+            "Original draft"
+        );
+        let child = store
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id != id)
+            .unwrap();
+        assert_eq!(
+            store.follow_ups(child.id).unwrap().messages[0].text,
+            "Replacement"
+        );
+    }
+
+    #[gpui::test]
     fn local_commands_and_cancel_never_remove_recalled_history(cx: &mut TestAppContext) {
         let mut store = Store::open(Path::new(":memory:")).unwrap();
         let mut session = store.create("codex", "/project").unwrap();
@@ -454,12 +1040,42 @@ mod tests {
             chat.loaded = true;
             chat.transcript
                 .update(cx, |view, cx| view.patch(0, transcript.rows.clone(), cx));
-            chat.editing_last_turn.prepared = Some(edit);
+            chat.editing_last_turn.prepared = Some(Prepared::Native(Box::new(edit)));
+            for command in [
+                "/goal status",
+                "/fork",
+                "/fork-context",
+                "/duplicate",
+                "/duplicate-context",
+                "/commit",
+                "/stage",
+                "/Visualize chart",
+                "/btw question",
+                "/MCP",
+                "/compact",
+            ] {
+                chat.input
+                    .update(cx, |input, cx| input.set_text(command.into(), cx));
+                assert!(chat.submit_edited(cx));
+                assert!(chat.editing_last_turn.pending());
+                assert!(!chat.editing_last_turn.active);
+                assert!(
+                    chat.status.contains("Cancel message editing"),
+                    "{command}: {}",
+                    chat.status
+                );
+                assert_eq!(chat.input.read(cx).content, command);
+            }
+            for command in ["/plan", "/operator ", "/Orchestrator\n"] {
+                chat.input
+                    .update(cx, |input, cx| input.set_text(command.into(), cx));
+                assert!(chat.submit_edited(cx));
+                assert!(!chat.editing_last_turn.active);
+                assert!(chat.status.contains("Enter a replacement message"));
+                assert_eq!(chat.input.read(cx).content, command);
+            }
             chat.input
                 .update(cx, |input, cx| input.set_text("/compact".into(), cx));
-            assert!(chat.submit_edited(cx));
-            assert!(chat.editing_last_turn.pending());
-            assert_eq!(chat.input.read(cx).content, "/compact");
             assert!(chat.cancel_edit_last_turn(cx));
             assert!(!chat.editing_last_turn.pending());
             assert_eq!(chat.input.read(cx).content, "/compact");

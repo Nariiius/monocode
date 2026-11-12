@@ -93,10 +93,10 @@ impl Store {
             .map(str::to_owned);
         let settings = self.agent_settings(id)?.unwrap_or_default();
         let mut first = latest;
-        if session.provider == "codex" {
-            let exact = provider_turn_id
-                .as_deref()
-                .ok_or("Codex did not expose an exact user turn to edit")?;
+        if let Some(exact) = provider_turn_id
+            .as_deref()
+            .filter(|_| session.provider == "codex")
+        {
             for index in (0..latest).rev() {
                 let prior = &blocks[index];
                 if prior["role"] == "user" {
@@ -286,9 +286,8 @@ mod tests {
         );
     }
     #[test]
-    fn saved_drafts_queues_handoffs_and_missing_provider_ids_do_not_allow_rewind() {
+    fn saved_drafts_handoffs_and_contextual_messages_do_not_allow_rewind() {
         for blocks in [
-            json!([{"role":"user","id":"u","text":"Prompt"}]),
             json!([{"role":"handoff","id":"h","text":"Handoff"},{"role":"user","id":"u","text":"Prompt","providerTurnId":"turn"}]),
             json!([{"role":"user","id":"u","text":"Prompt","providerTurnId":"turn"},{"role":"user","id":"draft","draft":true,"text":"Saved"}]),
             json!([{"role":"user","id":"u","text":"Prompt","providerTurnId":"turn","noteCard":{"title":"Context"}}]),

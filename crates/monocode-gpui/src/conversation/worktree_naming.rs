@@ -7,7 +7,10 @@ impl Conversation {
         if message.trim().is_empty() {
             return;
         }
-        let text = self.background_text_model(cx);
+        let mut text = self.background_text_model(cx);
+        if let Some(context) = &mut text.diagnostics {
+            context.lane = "worktree naming".into();
+        }
         let message = message.to_owned();
         self.start_worktree_naming(cx, move |cwd, cancel| {
             if cfg!(test) {

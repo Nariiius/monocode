@@ -6,7 +6,7 @@ pub struct ForkBinding {
     pub external_session: Option<crate::session_discovery::Binding>,
 }
 pub fn supports_session_fork(kind: Kind) -> bool {
-    matches!(kind, Kind::Omp | Kind::Codex | Kind::OpenCode)
+    matches!(kind, Kind::Omp | Kind::Pi | Kind::Codex | Kind::OpenCode)
 }
 fn confirmed_binding(
     request: &Request,
@@ -39,7 +39,7 @@ pub fn fork_session(request: Request) -> Result<ForkBinding, String> {
         .provider_id
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .ok_or("No saved provider session to duplicate")?;
+        .ok_or("No saved provider session to fork")?;
     if request.kind == Kind::OpenCode {
         let child = opencode::fork_session(&request)?;
         return confirmed_binding(&request, &child, None);
@@ -70,11 +70,12 @@ pub fn fork_session(request: Request) -> Result<ForkBinding, String> {
     let mut rpc = rewind::Rpc {
         wire: &mut wire,
         serial: 400,
-        pi: request.kind == Kind::Omp,
+        pi: request.kind.is_pi(),
     };
     let mut call =
         |method: &str, params: Value| rpc.call_bounded(method, params).map_err(|e| e.to_string());
-    if request.kind == Kind::Omp {
+    if request.kind.is_pi() {
+        let harness = request.kind.label();
         let before = call("get_state", json!({}))?;
         let expected = request
             .settings
@@ -83,23 +84,32 @@ pub fn fork_session(request: Request) -> Result<ForkBinding, String> {
             .map(|b| b.session_id.as_str())
             .unwrap_or(source);
         if before["sessionId"].as_str() != Some(expected) {
-            return Err("OMP resumed a different source; no copy was committed".into());
+            return Err(format!(
+                "{harness} resumed a different source; no fork was committed"
+            ));
         }
         require_settled_omp_snapshot(&before)?;
-        let fork = call("fork", json!({}))?;
+        // Pi's fork selects a prompt; clone preserves the current leaf. OMP's
+        // fork without an entry ID clones its settled current session.
+        let method = if request.kind == Kind::Pi {
+            "clone"
+        } else {
+            "fork"
+        };
+        let fork = call(method, json!({}))?;
         if fork["cancelled"] == true {
-            return Err("OMP cancelled the session fork".into());
+            return Err(format!("{harness} cancelled the session fork"));
         }
         let after = call("get_state", json!({}))?;
         let child = after["sessionId"]
             .as_str()
-            .ok_or("OMP did not expose the forked session ID")?;
+            .ok_or_else(|| format!("{harness} did not expose the forked session ID"))?;
         let file = after["sessionFile"]
             .as_str()
             .filter(|p| !p.is_empty())
-            .ok_or("OMP did not expose the forked session file")?;
+            .ok_or_else(|| format!("{harness} did not expose the forked session file"))?;
         if before["sessionFile"].as_str() == Some(file) || !Path::new(file).is_absolute() {
-            return Err("OMP did not create a different session file".into());
+            return Err(format!("{harness} did not create a different session file"));
         }
         return confirmed_binding(&request, child, Some(file));
     }
@@ -189,7 +199,8 @@ for line in sys.stdin:
  if method=='initialized': continue
  if method=='initialize': data={{}}
  elif method=='get_state': data={{'sessionId':'child' if forked else 'source','sessionFile':'/tmp/child.jsonl' if forked else '/tmp/source.jsonl','isStreaming':False}}
- elif method=='fork':
+ elif method in ('fork','clone'):
+  assert method == '{fork_method}'
   forked=True
   data={{'cancelled':{cancelled}}}
  elif method=='thread/fork':
@@ -200,7 +211,8 @@ for line in sys.stdin:
  else: result={{'id':r['id'],'result':data}}
  print(json.dumps(result),flush=True)
 "#,
-            cancelled = if cancelled { "True" } else { "False" }
+            cancelled = if cancelled { "True" } else { "False" },
+            fork_method = if kind == Kind::Pi { "clone" } else { "fork" }
         );
         std::fs::write(&path, code).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -216,24 +228,22 @@ for line in sys.stdin:
         (dir, request)
     }
     #[test]
-    fn omp_and_codex_confirm_fresh_native_bindings_without_sending_prompts() {
-        for kind in [Kind::Omp, Kind::Codex] {
+    fn omp_pi_and_codex_confirm_fresh_native_bindings_without_sending_prompts() {
+        for kind in [Kind::Omp, Kind::Pi, Kind::Codex] {
             let (_dir, request) = fixture(kind, false);
             let result = fork_session(request).unwrap();
             assert_eq!(
                 result.provider_id,
-                if kind == Kind::Omp {
-                    "child"
-                } else {
-                    "codex-child"
-                }
+                if kind.is_pi() { "child" } else { "codex-child" }
             );
         }
     }
     #[test]
-    fn omp_cancelled_fork_never_commits_a_binding() {
-        let (_dir, request) = fixture(Kind::Omp, true);
-        assert!(fork_session(request).unwrap_err().contains("cancelled"));
+    fn cancelled_fork_never_commits_a_binding() {
+        for kind in [Kind::Omp, Kind::Pi] {
+            let (_dir, request) = fixture(kind, true);
+            assert!(fork_session(request).unwrap_err().contains("cancelled"));
+        }
     }
 }
 

@@ -104,6 +104,7 @@ fn request(
         provider_id: None,
         model: text.model,
         settings: Settings {
+            diagnostics: text.diagnostics,
             account: text.account,
             ..Default::default()
         },
