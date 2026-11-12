@@ -1,0 +1,169 @@
+diff --git a/cli/src/hooks/__tests__/use-agent-validation.test.ts b/cli/src/hooks/__tests__/use-agent-validation.test.ts
+index fd0bb98..723b22a 100644
+--- a/cli/src/hooks/__tests__/use-agent-validation.test.ts
++++ b/cli/src/hooks/__tests__/use-agent-validation.test.ts
+@@ -1,3 +1,4 @@
++import type { AgentDefinition } from '@codebuff/sdk'
+ import { afterEach, expect, test } from 'bun:test'
+ 
+ import { useByokSelectionStore } from '../../utils/byok'
+@@ -63,3 +64,89 @@ test('keeps remote validation in a non-Freebuff CLI even with a stale BYOK selec
+ 
+   expect(shouldValidateAgentsRemotely(false)).toBe(true)
+ })
++
++const localAgents: AgentDefinition[] = [
++  {
++    id: 'parent',
++    displayName: 'Parent',
++    model: 'anthropic/claude-sonnet-4',
++    toolNames: ['spawn_agents'],
++    spawnableAgents: ['child'],
++  },
++  { id: 'child', displayName: 'Child', model: 'anthropic/claude-sonnet-4' },
++]
++
++const unavailableFetch = Object.assign(
++  async () => {
++    throw new TypeError('The socket connection was closed unexpectedly.')
++  },
++  { preconnect: originalFetch.preconnect },
++) as typeof fetch
++
++test('validates a closed local graph with the full schema validator when the network fails', async () => {
++  globalThis.fetch = unavailableFetch
++  const result = await validateSelectedAgentDefinitions(localAgents, {
++    isFreebuff: true,
++  })
++  expect(result.validationErrors).toEqual([])
++  expect(result.success).toBe(true)
++})
++
++test('still rejects malformed and duplicate local definitions during a network failure', async () => {
++  globalThis.fetch = unavailableFetch
++  for (const definitions of [
++    [{ ...localAgents[1], model: 123 }],
++    [{ ...localAgents[1], spawnableAgents: {} }],
++    [localAgents[1], localAgents[1]],
++  ]) {
++    const result = await validateSelectedAgentDefinitions(
++      definitions as unknown as AgentDefinition[],
++      { isFreebuff: true },
++    )
++    expect(result.success).toBe(false)
++    expect(result.errorCount).toBeGreaterThan(0)
++  }
++})
++
++test('does not replace registry-dependent validation or a server refusal with local success', async () => {
++  globalThis.fetch = unavailableFetch
++  const external = await validateSelectedAgentDefinitions(
++    [{ ...localAgents[0], spawnableAgents: ['external/registry-agent'] }],
++    { isFreebuff: true },
++  )
++  expect(external.success).toBe(false)
++  expect(external.validationErrors[0].id).toBe('network_error')
++  globalThis.fetch = Object.assign(
++    async () => new Response('{"error":"Denied"}', { status: 403 }),
++    { preconnect: originalFetch.preconnect },
++  ) as typeof fetch
++  const denied = await validateSelectedAgentDefinitions(localAgents, {
++    isFreebuff: true,
++  })
++  expect(denied.success).toBe(false)
++  expect(denied.validationErrors[0].message).toContain('HTTP 403')
++})
++
++test('preserves server validation errors and non-Freebuff connectivity failures', async () => {
++  globalThis.fetch = Object.assign(
++    async () =>
++      new Response(
++        JSON.stringify({
++          validationErrors: [
++            { filePath: 'parent', message: 'Rejected configuration' },
++          ],
++        }),
++      ),
++    { preconnect: originalFetch.preconnect },
++  ) as typeof fetch
++  const invalid = await validateSelectedAgentDefinitions(localAgents, {
++    isFreebuff: true,
++  })
++  expect(invalid.success).toBe(false)
++  expect(invalid.validationErrors[0].message).toBe('Rejected configuration')
++  globalThis.fetch = unavailableFetch
++  const nonFreebuff = await validateSelectedAgentDefinitions(localAgents, {
++    isFreebuff: false,
++  })
++  expect(nonFreebuff.success).toBe(false)
++})
+diff --git a/cli/src/hooks/use-agent-validation.ts b/cli/src/hooks/use-agent-validation.ts
+index 979c97a..59a331c 100644
+--- a/cli/src/hooks/use-agent-validation.ts
++++ b/cli/src/hooks/use-agent-validation.ts
+@@ -30,14 +30,49 @@ export const shouldValidateAgentsRemotely = (
+  * admitted on its own per-user budget once the endpoint's per-IP budget is
+  * spent; the endpoint itself stays anonymous.
+  */
+-export const validateSelectedAgentDefinitions = (
++/** Registry access is needed only for references outside this definition set. */
++export const hasClosedAgentGraph = (
++  definitions: AgentDefinition[],
++): boolean => {
++  const ids = new Set(definitions.map((definition) => definition?.id))
++  return definitions.every(
++    (definition) =>
++      definition &&
++      (definition.spawnableAgents === undefined ||
++        (Array.isArray(definition.spawnableAgents) &&
++          definition.spawnableAgents.every((id) => ids.has(id)))),
++  )
++}
++
++export const validateSelectedAgentDefinitions = async (
+   agentDefinitions: AgentDefinition[],
+   options?: { isFreebuff?: boolean },
+-) =>
+-  validateAgents(agentDefinitions, {
+-    remote: shouldValidateAgentsRemotely(options?.isFreebuff),
++) => {
++  const remote = shouldValidateAgentsRemotely(options?.isFreebuff)
++  const result = await validateAgents(agentDefinitions, {
++    remote,
+     apiKey: getAuthToken(),
+   })
++  // The hosted validator adds registry lookups to the same schema validator
++  // shipped in the SDK. A closed graph has no registry dependencies, so an
++  // unavailable network must not prevent its full local validation. Never
++  // substitute a local result for an HTTP refusal or server validation error.
++  if (
++    (options?.isFreebuff ?? IS_FREEBUFF) &&
++    remote &&
++    !result.success &&
++    result.validationErrors.length > 0 &&
++    result.validationErrors.every(
++      (error) =>
++        error.id === 'network_error' &&
++        error.message.startsWith('Failed to connect to validation API:'),
++    ) &&
++    hasClosedAgentGraph(agentDefinitions)
++  ) {
++    return validateAgents(agentDefinitions, { remote: false })
++  }
++  return result
++}
+ 
+ type UseAgentValidationResult = {
+   validationErrors: ValidationError[]
+@@ -65,9 +100,8 @@ export const useAgentValidation = (): UseAgentValidationResult => {
+ 
+       // Read selection at send time so changing provider never leaves a stale
+       // render using the hosted validation endpoint.
+-      const validationResult = await validateSelectedAgentDefinitions(
+-        agentDefinitions,
+-      )
++      const validationResult =
++        await validateSelectedAgentDefinitions(agentDefinitions)
+ 
+       if (validationResult.success) {
+         setValidationErrors([])
