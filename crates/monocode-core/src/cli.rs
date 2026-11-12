@@ -85,6 +85,12 @@ pub struct Inspection {
     pub version: String,
 }
 pub fn inspect(kind: Kind, path: Option<&str>) -> Result<Inspection, String> {
+    if kind.is_web() {
+        return Err(format!(
+            "{} uses the embedded browser and has no CLI executable.",
+            kind.label()
+        ));
+    }
     let path = match path.filter(|s| !s.trim().is_empty()) {
         Some(p) => {
             let p = PathBuf::from(p);
@@ -130,6 +136,21 @@ pub fn inspect(kind: Kind, path: Option<&str>) -> Result<Inspection, String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn web_chat_never_inspects_or_executes_a_configured_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("web CLI fixture");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\ntouch \"$0.was-run\"\nprintf '1.2.3\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(inspect(Kind::ClaudeWeb, path.to_str())
+            .unwrap_err()
+            .contains("embedded browser"));
+        assert!(!dir.path().join("web CLI fixture.was-run").exists());
+    }
     #[test]
     fn validates_executable_and_provider_version_before_saving() {
         let dir = tempfile::tempdir().unwrap();
