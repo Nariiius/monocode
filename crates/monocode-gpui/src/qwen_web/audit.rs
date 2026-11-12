@@ -32,7 +32,9 @@ impl WebView {
             let _ = std::fs::write(path, serde_json::to_vec_pretty(&result).unwrap());
         };
         if input["action"] == "host" {
-            reply(Ok(serde_json::json!({"status":self.status,"account":self.id,"queued":self.queue.len(),"active":self.active.as_ref().map(|a|serde_json::json!({"stage":format!("{:?}",a.stage),"expected":a.expected,"bound":a.bound,"nonce":a.nonce,"elapsed":a.started.elapsed().as_secs()}))})));
+            reply(Ok(
+                serde_json::json!({"status":self.status,"account":self.id,"queued":self.queue.len(),"active":self.active.as_ref().map(|a|serde_json::json!({"stage":format!("{:?}",a.stage),"expected":a.expected,"bound":a.bound,"nonce":a.nonce,"elapsed":a.started.elapsed().as_secs()}))}),
+            ));
         } else if input["action"] == "eval" {
             self.page
                 .read(cx)

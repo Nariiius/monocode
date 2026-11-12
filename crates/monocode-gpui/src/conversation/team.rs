@@ -141,10 +141,16 @@ impl Conversation {
             this.tree.open = false;
             this.omp_tasks.open = false;
             this.close_inspector(cx);
-            let turn=this.transcript.read(cx).source_rows().len().saturating_sub(1);
-            let token=Instant::now(); let kind=TransferKind::Team;
-            this.response_request=Some((turn,kind,token));
-            this.open_response_menu(turn,kind,token,this.team.anchor.clone(),window,cx);
+            let turn = this
+                .transcript
+                .read(cx)
+                .source_rows()
+                .len()
+                .saturating_sub(1);
+            let token = Instant::now();
+            let kind = TransferKind::Team;
+            this.response_request = Some((turn, kind, token));
+            this.open_response_menu(turn, kind, token, this.team.anchor.clone(), window, cx);
             cx.notify();
         }))
         .into_any_element()

@@ -3087,7 +3087,11 @@ impl TranscriptView {
     }
     /// `rebuild` for a caller that notifies itself.
     fn rebuild_rows(&mut self, start: usize, cx: &mut Context<Self>) {
-        let start = if self.room_exchanges.is_empty() { start } else { 0 };
+        let start = if self.room_exchanges.is_empty() {
+            start
+        } else {
+            0
+        };
         #[cfg(test)]
         {
             self.rebuild_passes += 1;
@@ -3963,17 +3967,31 @@ impl TranscriptView {
         // A phase and its nested steps are one sibling in the outer work tree.
         if !self.messages.is_empty() && !self.room_exchanges.is_empty() {
             for exchange in &self.room_exchanges {
-                let at = self.rows.iter().position(|row| {
-                    !matches!(row.body, Body::Room(_)) && self.messages.get(row.message)
-                        .is_some_and(|m| m.start + self.base > exchange.anchor)
-                }).unwrap_or(self.rows.len());
+                let at = self
+                    .rows
+                    .iter()
+                    .position(|row| {
+                        !matches!(row.body, Body::Room(_))
+                            && self
+                                .messages
+                                .get(row.message)
+                                .is_some_and(|m| m.start + self.base > exchange.anchor)
+                    })
+                    .unwrap_or(self.rows.len());
                 if let Some(parts) = self.room_parts.get(&exchange.id) {
-                    self.rows.splice(at..at, parts.iter().enumerate().map(|(index, part)| UiRow {
-                        key: (usize::MAX - exchange.sequence as usize, index),
-                        body: Body::Room(part.clone()), message: 0, first: index == 0,
-                        last: index + 1 == parts.len(), work: false, work_tail: false,
-                        thought_phase: None,
-                    }));
+                    self.rows.splice(
+                        at..at,
+                        parts.iter().enumerate().map(|(index, part)| UiRow {
+                            key: (usize::MAX - exchange.sequence as usize, index),
+                            body: Body::Room(part.clone()),
+                            message: 0,
+                            first: index == 0,
+                            last: index + 1 == parts.len(),
+                            work: false,
+                            work_tail: false,
+                            thought_phase: None,
+                        }),
+                    );
                 }
             }
         }
@@ -4663,8 +4681,13 @@ impl TranscriptView {
                             .is_some_and(|(start, _)| *start == self.rows[ix].key.0),
                         self.text_selection(
                             self.rows[ix].key,
-                            if matches!(self.rows[ix].body, Body::Room(_)) { self.rows[ix].key.0 } else { self.messages[self.rows[ix].message].start },
-                            !matches!(self.rows[ix].body, Body::Room(_)) && self.messages[self.rows[ix].message].role == "assistant",
+                            if matches!(self.rows[ix].body, Body::Room(_)) {
+                                self.rows[ix].key.0
+                            } else {
+                                self.messages[self.rows[ix].message].start
+                            },
+                            !matches!(self.rows[ix].body, Body::Room(_))
+                                && self.messages[self.rows[ix].message].role == "assistant",
                             cx,
                         ),
                     )),
@@ -5552,10 +5575,21 @@ impl TranscriptView {
         };
         let body = if first && room_message {
             if let Some(label) = self.room_turn_label(message_start + self.base, user) {
-                div().w_full().flex().flex_col().gap_1()
-                    .when(user, |d| d.items_end()).child(label).child(body).into_any_element()
-            } else { body }
-        } else { body };
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(user, |d| d.items_end())
+                    .child(label)
+                    .child(body)
+                    .into_any_element()
+            } else {
+                body
+            }
+        } else {
+            body
+        };
         let body = if let Some((_, tail)) = row.thought_phase {
             div()
                 .relative()

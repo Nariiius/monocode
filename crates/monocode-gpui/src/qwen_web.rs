@@ -294,7 +294,9 @@ fn ensure_account(id: &str, cx: &mut App) -> Result<WindowHandle<WebView>, Strin
             })
             .map_err(|e| e.to_string())?;
         #[cfg(not(test))]
-        let _ = window.update(cx, |_, window, _| crate::traffic_lights::conceal_host(window));
+        let _ = window.update(cx, |_, window, _| {
+            crate::traffic_lights::conceal_host(window)
+        });
         cx.global_mut::<Hub>().windows.insert(id.into(), window);
         Ok(window)
     }
@@ -1125,7 +1127,11 @@ impl WebView {
         if new_reply && value["owned"] != true {
             let finished = value["complete"] == true && value["busy"] != true;
             let stalled = if finished {
-                active.unowned_since.get_or_insert_with(Instant::now).elapsed() >= UNOWNED_GRACE
+                active
+                    .unowned_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    >= UNOWNED_GRACE
             } else {
                 active.unowned_since = None;
                 false

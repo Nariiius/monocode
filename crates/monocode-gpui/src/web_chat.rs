@@ -1,8 +1,8 @@
 //! Dispatch native website accounts without sharing their profile or conversation bindings.
 use gpui::App;
-use std::path::Path;
 use monocode_core::provider::Kind;
 use serde_json::Value;
+use std::path::Path;
 
 const MODEL_FILE: &str = "last-model.txt";
 /// The model label last read from this account's website. It lets the composer

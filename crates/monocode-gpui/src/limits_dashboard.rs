@@ -7,7 +7,7 @@ use gpui::{
     ScrollHandle, Subscription, Window, div, prelude::*, px, rgb,
 };
 use monocode_core::{
-    accounts::{Identity, DEFAULT, supports_accounts},
+    accounts::{DEFAULT, Identity, supports_accounts},
     context::format_tokens,
     provider::Kind,
     usage::{self, QuotaMeter, Snapshot},
@@ -64,7 +64,10 @@ struct LocalUsage {
 fn local_usage(providers: &[ProviderUsage], kind: Kind) -> LocalUsage {
     let names = local_providers(kind);
     let mut local = LocalUsage::default();
-    for row in providers.iter().filter(|row| names.contains(&row.provider.as_str())) {
+    for row in providers
+        .iter()
+        .filter(|row| names.contains(&row.provider.as_str()))
+    {
         local.tokens += row.total_tokens;
         local.requests += row.receipt_count;
         if let Some(cost) = row.cost_usd {
@@ -313,7 +316,8 @@ impl LimitsDashboardView {
                     account,
                     snapshot: cached.and_then(|cached| cached.snapshot.clone()),
                     fetching: cached.is_some_and(|cached| cached.fetching),
-                    error: cached.and_then(|cached| cached.error.as_ref().map(|e| e.message.clone())),
+                    error: cached
+                        .and_then(|cached| cached.error.as_ref().map(|e| e.message.clone())),
                     identity: center
                         .as_ref()
                         .and_then(|center| center.identities.get(&(kind, id.clone())).cloned())
@@ -406,9 +410,7 @@ impl LimitsDashboardView {
                             } else {
                                 "Refresh all"
                             })
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx))),
                     )
                     .child(
                         div()
@@ -507,7 +509,13 @@ impl LimitsDashboardView {
                         .map(|window| window_row(window, now)),
                 );
             } else if let Some(native) = &snapshot.native {
-                lines.extend(native.meters.iter().take(6).map(|meter| meter_row(meter, now)));
+                lines.extend(
+                    native
+                        .meters
+                        .iter()
+                        .take(6)
+                        .map(|meter| meter_row(meter, now)),
+                );
             }
             if let Some(balance) = snapshot.extra_usage_balance {
                 lines.push(
@@ -539,16 +547,13 @@ impl LimitsDashboardView {
             }
             let updated = now.saturating_sub(snapshot.updated_at);
             if snapshot.updated_at > 0 {
-                lines.push(
-                    div()
-                        .text_size(px(9.))
-                        .text_color(content(0.3))
-                        .child(if updated < 60_000 {
-                            "Updated just now".to_owned()
-                        } else {
-                            format!("Updated {} ago", usage::duration(updated))
-                        }),
-                );
+                lines.push(div().text_size(px(9.)).text_color(content(0.3)).child(
+                    if updated < 60_000 {
+                        "Updated just now".to_owned()
+                    } else {
+                        format!("Updated {} ago", usage::duration(updated))
+                    },
+                ));
             }
         } else if let Some(error) = &row.error {
             lines.push(
@@ -701,11 +706,7 @@ fn window_row(window: &usage::Window, now: i64) -> Div {
                 .items_baseline()
                 .justify_between()
                 .text_size(px(10.))
-                .child(
-                    div()
-                        .text_color(content(0.55))
-                        .child(window.label()),
-                )
+                .child(div().text_color(content(0.55)).child(window.label()))
                 .child(
                     div()
                         .text_color(content(0.75))
@@ -773,10 +774,8 @@ fn meter_row(meter: &QuotaMeter, now: i64) -> Div {
                         .child(meter.label.clone()),
                 )
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(content(0.75))
-                        .child(match (meter.used, meter.limit) {
+                    div().flex_shrink_0().text_color(content(0.75)).child(
+                        match (meter.used, meter.limit) {
                             (Some(used), Some(limit)) => format!(
                                 "{:.0}/{:.0} {}",
                                 used,
@@ -790,7 +789,8 @@ fn meter_row(meter: &QuotaMeter, now: i64) -> Div {
                             _ => percent
                                 .map(|percent| format!("{percent:.0}% used"))
                                 .unwrap_or_else(|| "Reported".into()),
-                        }),
+                        },
+                    ),
                 ),
         )
         .child(
@@ -872,7 +872,14 @@ mod tests {
         ] {
             assert!(probe_supported(kind), "{}", kind.id());
         }
-        for kind in [Kind::Pi, Kind::Omp, Kind::Grok, Kind::Fx, Kind::Hermes, Kind::QwenWeb] {
+        for kind in [
+            Kind::Pi,
+            Kind::Omp,
+            Kind::Grok,
+            Kind::Fx,
+            Kind::Hermes,
+            Kind::QwenWeb,
+        ] {
             assert!(!probe_supported(kind), "{}", kind.id());
         }
     }

@@ -1106,7 +1106,11 @@ impl WebView {
         if new_reply && value["owned"] != true {
             let finished = value["complete"] == true && value["busy"] != true;
             let stalled = if finished {
-                active.unowned_since.get_or_insert_with(Instant::now).elapsed() >= UNOWNED_GRACE
+                active
+                    .unowned_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    >= UNOWNED_GRACE
             } else {
                 active.unowned_since = None;
                 false
@@ -2016,7 +2020,8 @@ mod tests {
             results.iter().any(|r| r
                 .as_ref()
                 .err()
-                .is_some_and(|e| e.contains("could not match your message") && e.contains("Nothing was resent"))),
+                .is_some_and(|e| e.contains("could not match your message")
+                    && e.contains("Nothing was resent"))),
             "{results:?}"
         );
         for event in results.into_iter().filter_map(Result::ok).flatten() {

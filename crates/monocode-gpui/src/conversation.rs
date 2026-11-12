@@ -23,11 +23,11 @@ pub(crate) mod omp_tasks;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
+mod room;
 pub(crate) mod session_fork;
 #[cfg(test)]
 mod submission_tests;
 pub(crate) mod team;
-mod room;
 mod title;
 pub(crate) mod tree;
 mod worktree_naming;
@@ -1044,7 +1044,9 @@ impl Conversation {
         if self.input.read(cx).is_composing() {
             return;
         }
-        if self.room_send(invert, cx) { return; }
+        if self.room_send(invert, cx) {
+            return;
+        }
         let raw = self
             .input
             .update(cx, |i, cx| i.take(cx))
@@ -1418,7 +1420,9 @@ impl Conversation {
                         if source_selected && let Some(goal) = update.native_goal {
                             this.receive_native_goal(goal, cx);
                         }
-                        if source_selected && update.turn_ready { this.room_accepted(cx); }
+                        if source_selected && update.turn_ready {
+                            this.room_accepted(cx);
+                        }
                         if let Some(handoff) = update.handoff {
                             this.settings.pending_provider_switch = None;
                             this.settings.handoff = handoff;
@@ -1657,7 +1661,10 @@ impl Conversation {
                             } else {
                                 this.finish_orchestration_plan(cx);
                             }
-                            if !stopping && this.status == "Ready" && this.settings.usage_limit.is_none() {
+                            if !stopping
+                                && this.status == "Ready"
+                                && this.settings.usage_limit.is_none()
+                            {
                                 this.refresh_milestone_title(true, cx);
                             }
                             this.settings.turns = this.transcript.read(cx).window_turns();

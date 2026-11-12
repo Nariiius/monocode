@@ -48,6 +48,7 @@ mod image_memory;
 mod inbox;
 mod ink_field;
 mod input;
+mod limits_dashboard;
 mod markdown;
 mod markdown_model;
 #[cfg(target_os = "macos")]
@@ -76,7 +77,6 @@ mod questions;
 mod quick_composer;
 mod quick_open;
 mod qwen_web;
-mod web_chat;
 mod reflow_motion;
 mod resource_pressure;
 mod response_actions;
@@ -100,10 +100,10 @@ mod theme;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
 mod transcript;
-mod limits_dashboard;
 mod usage_dashboard;
 mod usage_footer;
 mod visuals;
+mod web_chat;
 mod web_links;
 #[cfg(test)]
 mod wheel_glide_tests;
@@ -277,13 +277,24 @@ fn main() {
         return;
     }
     if cli_args.first().is_some_and(|a| a == "room-mcp") {
-        if let Err(error) = monocode_core::room::bridge::mcp_stdio() { eprintln!("{error}"); std::process::exit(1); }
+        if let Err(error) = monocode_core::room::bridge::mcp_stdio() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
         return;
     }
     if cli_args.first().is_some_and(|a| a == "room") {
         match monocode_core::room::bridge::client(&cli_args[1..]) {
-            Ok(value) => { println!("{value}"); if value["ok"] != true { std::process::exit(1); } }
-            Err(error) => { println!("{}", serde_json::json!({"ok":false,"error":error})); std::process::exit(1); }
+            Ok(value) => {
+                println!("{value}");
+                if value["ok"] != true {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                println!("{}", serde_json::json!({"ok":false,"error":error}));
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -425,9 +436,7 @@ fn main() {
             .unwrap_or(std::path::Path::new("."))
             .join("checkpoints"),
     );
-    monocode_core::catalog::init_persistent_cache(
-        &database.with_file_name("provider-models.json"),
-    );
+    monocode_core::catalog::init_persistent_cache(&database.with_file_name("provider-models.json"));
     let saved = db.ui_state().unwrap_or_else(|e| {
         eprintln!("Cannot read workspace settings: {e}");
         None

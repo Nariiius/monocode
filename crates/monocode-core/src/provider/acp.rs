@@ -1941,9 +1941,9 @@ mod tests {
         // The tick sends the same prompt again once the delay has passed.
         p.acp.retry_at = Some(Instant::now());
         let events = p.acp_tick(&mut out).unwrap();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Event::Status(text) if text.contains("retrying in 2s (1/3)"))));
+        assert!(events.iter().any(
+            |event| matches!(event, Event::Status(text) if text.contains("retrying in 2s (1/3)"))
+        ));
         assert_eq!(last(&mut out)["method"], "session/prompt");
     }
     #[test]
@@ -1979,9 +1979,9 @@ mod tests {
         assert!(p.acp.continue_turn);
         p.acp.retry_at = Some(Instant::now());
         let events = p.acp_tick(&mut out).unwrap();
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Event::Status(text) if text.contains("continuing in 2s (1/3)"))));
+        assert!(events.iter().any(
+            |event| matches!(event, Event::Status(text) if text.contains("continuing in 2s (1/3)"))
+        ));
         let sent = last(&mut out);
         assert_eq!(sent["method"], "session/prompt");
         let text = sent["params"]["prompt"][0]["text"].as_str().unwrap();
@@ -1990,7 +1990,11 @@ mod tests {
         // The budget is shared with whole-prompt retries and still ends the turn.
         p.acp.retries = PROMPT_RETRIES;
         assert!(p
-            .acp_failure(&json!({"message":"connection interrupted"}), false, &mut out)
+            .acp_failure(
+                &json!({"message":"connection interrupted"}),
+                false,
+                &mut out
+            )
             .is_err());
     }
     #[test]

@@ -21,8 +21,10 @@ impl Shell {
         let result = (|| -> Result<serde_json::Value, String> {
             if input["action"] == "new" {
                 let cwd = input["cwd"].as_str().unwrap_or(&self.workspace.project);
-                let provider=input["provider"].as_str().unwrap_or("claude-web");
-                let kind=monocode_core::provider::Kind::parse(provider).filter(|kind| kind.is_web()).ok_or("Audit requires a website provider")?;
+                let provider = input["provider"].as_str().unwrap_or("claude-web");
+                let kind = monocode_core::provider::Kind::parse(provider)
+                    .filter(|kind| kind.is_web())
+                    .ok_or("Audit requires a website provider")?;
                 let summary = locked(&self.store)?.create(provider, cwd)?;
                 let id = summary.id;
                 self.add(summary, cx);

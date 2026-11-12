@@ -107,7 +107,9 @@ impl Conversation {
     /// Whether a plain follow-up sent now steers the turn rather than queuing;
     /// `invert` flips the preference, as Cmd+Enter does.
     pub(super) fn steers_follow_up(&self, invert: bool, cx: &gpui::App) -> bool {
-        if self.in_room() { return false; }
+        if self.in_room() {
+            return false;
+        }
         let prefers_steer = cx
             .try_global::<crate::settings::Preferences>()
             .is_none_or(|prefs| prefs.follow_up == "steer");
@@ -327,7 +329,10 @@ impl Conversation {
         }
     }
     pub(super) fn pump_follow_ups(&mut self, cx: &mut Context<Self>) {
-        if (self.fork_pending || self.editing_last_turn.pending()) || self.stopping || self.room_pending() {
+        if (self.fork_pending || self.editing_last_turn.pending())
+            || self.stopping
+            || self.room_pending()
+        {
             return;
         }
         if !self.history_ready() {
@@ -484,7 +489,9 @@ impl Conversation {
             // last active provider first.
             self.settings.usage_limit = None;
             self.follow_ups.state.paused = false;
-            for message in &mut self.follow_ups.state.messages { message.error = None; }
+            for message in &mut self.follow_ups.state.messages {
+                message.error = None;
+            }
             self.save_follow_ups(cx);
             return;
         }

@@ -334,9 +334,9 @@ impl Page {
             // Qwen renders its user text on animation frames. Its background
             // account host must continue page layout for DOM ownership checks.
             unsafe {
-                host.configuration().preferences().setInactiveSchedulingPolicy(
-                    objc2_web_kit::WKInactiveSchedulingPolicy::None,
-                );
+                host.configuration()
+                    .preferences()
+                    .setInactiveSchedulingPolicy(objc2_web_kit::WKInactiveSchedulingPolicy::None);
             }
             let source = monocode_core::provider::qwen_web::source(action, input);
             #[cfg(feature = "ui-audit")]

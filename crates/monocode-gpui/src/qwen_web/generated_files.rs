@@ -123,8 +123,17 @@ impl WebView {
                     // the transient website URL can be reopened.
                     let n = &active.nonce;
                     if n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        format!("{}-{}-{}-{}-{}", &n[..8], &n[8..12], &n[12..16], &n[16..20], &n[20..])
-                    } else { String::new() }
+                        format!(
+                            "{}-{}-{}-{}-{}",
+                            &n[..8],
+                            &n[8..12],
+                            &n[12..16],
+                            &n[16..20],
+                            &n[20..]
+                        )
+                    } else {
+                        String::new()
+                    }
                 } else {
                     id.to_owned()
                 }

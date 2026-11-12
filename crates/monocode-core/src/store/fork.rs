@@ -1,7 +1,7 @@
 //! Independent conversation branches. The source history is read and checked, never edited.
 use super::*;
 use crate::{agent::Settings, provider::ForkBinding};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,11 +601,9 @@ mod tests {
                 Store::open(Path::new(":memory:")).unwrap()
             };
             let source = store.create("omp", "/project").unwrap();
-            assert!(
-                store
-                    .prepare_session_fork(source.id, ForkBoundary::Whole)
-                    .is_err()
-            );
+            assert!(store
+                .prepare_session_fork(source.id, ForkBoundary::Whole)
+                .is_err());
             assert_eq!(store.sessions().unwrap().len(), 1);
             assert!(store.groups("/project").unwrap().folders.is_empty());
         }
@@ -624,15 +622,13 @@ mod tests {
             assert!(child.provider_id.is_none());
             assert_eq!(store.load(child.id).unwrap().rows, before);
             assert_eq!(store.load(id).unwrap().rows, before);
-            assert!(
-                store
-                    .agent_settings(child.id)
-                    .unwrap()
-                    .unwrap()
-                    .fork_context
-                    .unwrap()
-                    .contains("second")
-            );
+            assert!(store
+                .agent_settings(child.id)
+                .unwrap()
+                .unwrap()
+                .fork_context
+                .unwrap()
+                .contains("second"));
         }
     }
 
@@ -665,15 +661,13 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert!(
-                store
-                    .agent_settings(session.id)
-                    .unwrap()
-                    .unwrap()
-                    .account
-                    .root
-                    .is_none()
-            );
+            assert!(store
+                .agent_settings(session.id)
+                .unwrap()
+                .unwrap()
+                .account
+                .root
+                .is_none());
             let snapshot = store
                 .prepare_session_fork(session.id, ForkBoundary::Whole)
                 .unwrap();
@@ -742,12 +736,10 @@ mod tests {
             let mut history = store.load(id).unwrap();
             history.rows[2].text = "Describe this\n\n[photo.png](</tmp/photo.png>)".into();
             store.write_rows(id, 2, &history.rows[2..]).unwrap();
-            assert!(
-                store
-                    .prepare_session_fork(id, ForkBoundary::BeforeUser { user_index: 1 })
-                    .unwrap_err()
-                    .contains("attachment manifest")
-            );
+            assert!(store
+                .prepare_session_fork(id, ForkBoundary::BeforeUser { user_index: 1 })
+                .unwrap_err()
+                .contains("attachment manifest"));
             assert_eq!(store.load(id).unwrap().rows, history.rows);
             assert_eq!(store.sessions().unwrap().len(), 1);
 
@@ -770,23 +762,19 @@ mod tests {
     fn stale_snapshot_and_reused_native_identity_are_rejected() {
         let (store, id) = fixture(true);
         let snap = store.prepare_session_fork(id, ForkBoundary::Whole).unwrap();
-        assert!(
-            store
-                .finish_session_fork(
-                    &snap,
-                    ForkTarget::Native(ForkBinding {
-                        provider_id: "source-native".into(),
-                        external_session: None
-                    })
-                )
-                .is_err()
-        );
+        assert!(store
+            .finish_session_fork(
+                &snap,
+                ForkTarget::Native(ForkBinding {
+                    provider_id: "source-native".into(),
+                    external_session: None
+                })
+            )
+            .is_err());
         store.title(id, "changed").unwrap();
-        assert!(
-            store
-                .finish_session_fork(&snap, ForkTarget::Portable)
-                .is_err()
-        );
+        assert!(store
+            .finish_session_fork(&snap, ForkTarget::Portable)
+            .is_err());
         assert_eq!(store.sessions().unwrap().len(), 1);
     }
     #[test]
@@ -895,16 +883,12 @@ mod tests {
             let source_rows_before = store.load(session.id).unwrap().rows;
 
             // 1. Out-of-range user index fails
-            assert!(
-                store
-                    .prepare_session_fork(session.id, ForkBoundary::AfterUser { user_index: 2 })
-                    .is_err()
-            );
-            assert!(
-                store
-                    .prepare_session_fork(session.id, ForkBoundary::AfterUser { user_index: 99 })
-                    .is_err()
-            );
+            assert!(store
+                .prepare_session_fork(session.id, ForkBoundary::AfterUser { user_index: 2 })
+                .is_err());
+            assert!(store
+                .prepare_session_fork(session.id, ForkBoundary::AfterUser { user_index: 99 })
+                .is_err());
 
             // 2. AfterUser { user_index: 0 } includes selected user + response/tools until next user, no future prompt/draft
             let snap = store
@@ -921,17 +905,15 @@ mod tests {
             assert_eq!(texts[3], "post-tool conclusion");
 
             // Native fork is rejected for AfterUser (must be portable)
-            assert!(
-                store
-                    .finish_session_fork(
-                        &snap,
-                        ForkTarget::Native(ForkBinding {
-                            provider_id: "other".into(),
-                            external_session: None
-                        })
-                    )
-                    .is_err()
-            );
+            assert!(store
+                .finish_session_fork(
+                    &snap,
+                    ForkTarget::Native(ForkBinding {
+                        provider_id: "other".into(),
+                        external_session: None
+                    })
+                )
+                .is_err());
 
             let child = store
                 .finish_session_fork(&snap, ForkTarget::Portable)
