@@ -417,6 +417,9 @@ async function resolveHarnessBinary(
   provider: ConfigurableBinaryProvider,
   binaryPath?: string | null,
 ): Promise<ResolvedHarnessBinary> {
+  if (provider === "claude-web") {
+    throw new Error("Claude Web uses the native embedded browser, not a CLI.");
+  }
   const configuredPath =
     binaryPath === undefined
       ? runtimeProviderBinaryPath(provider)
@@ -427,7 +430,7 @@ async function resolveHarnessBinary(
       binaryPath: configuredPath,
     });
   }
-  const command: Record<ConfigurableBinaryProvider, string> = {
+  const command: Partial<Record<ConfigurableBinaryProvider, string>> = {
     claude: "harness_resolve_claude",
     codex: "harness_resolve_codex",
     cursor: "harness_resolve_cursor",
@@ -440,7 +443,11 @@ async function resolveHarnessBinary(
     antigravity: "harness_resolve_antigravity",
     devin: "harness_resolve_devin",
   };
-  return invoke(command[provider]);
+  const resolver = command[provider];
+  if (!resolver) {
+    throw new Error("This provider is available in the native app only.");
+  }
+  return invoke(resolver);
 }
 
 export function resolveCursorBinary(

@@ -9,6 +9,7 @@ export type HarnessAvailability = Record<HarnessId, boolean>;
 
 let availability: HarnessAvailability = {
   claude: false,
+  "claude-web": false,
   codex: false,
   cursor: false,
   grok: false,
@@ -19,6 +20,7 @@ let availability: HarnessAvailability = {
   hermes: false,
   antigravity: false,
   devin: false,
+  freebuff: false,
 };
 let version = 0;
 let probedAt = 0;

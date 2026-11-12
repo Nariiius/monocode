@@ -195,7 +195,7 @@ export function isReadTool(
   const key = kind?.trim().toLowerCase() ?? "";
   if (key === "read") return true;
   if (key && key !== "other") return false;
-  return /^read\b/i.test(title?.trim() ?? "");
+  return /^read(?:ing)?\b/i.test(title?.trim() ?? "");
 }
 
 export function isSearchTool(
@@ -205,9 +205,9 @@ export function isSearchTool(
 ): boolean {
   if (preview?.kind === "search") return true;
   const key = kind?.trim().toLowerCase() ?? "";
-  if (key === "search") return true;
+  if (["search", "websearch", "web-search", "web_search"].includes(key)) return true;
   if (key && key !== "other") return false;
-  return /^(find|search|grep|glob)\b/i.test(title?.trim() ?? "");
+  return /^(find|search|grep|glob|web\s*search)\b/i.test(title?.trim() ?? "");
 }
 
 export function isFileTool(

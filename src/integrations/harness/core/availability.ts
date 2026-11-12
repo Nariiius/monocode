@@ -35,8 +35,11 @@ export {
  * We only ever check whether the binary exists, never whether it is
  * authenticated, so the hint must not blame a login.
  */
+// Native-only browser provider "Qwen Web" uses the embedded website host.
+// Native-only provider "Kiro CLI": curl -fsSL https://cli.kiro.dev/install | bash
 const CLI: Record<HarnessId, { name: string; install?: string }> = {
   claude: { name: "Claude Code CLI" },
+  "claude-web": { name: "Claude Web" },
   codex: { name: "Codex CLI" },
   cursor: { name: "Cursor CLI" },
   grok: {
@@ -59,6 +62,7 @@ const CLI: Record<HarnessId, { name: string; install?: string }> = {
       ? "irm https://static.devin.ai/cli/setup.ps1 | iex"
       : "curl -fsSL https://cli.devin.ai/install.sh | bash",
   },
+  freebuff: { name: "Freebuff CLI", install: "npm install -g freebuff" },
 };
 
 let inflight: Promise<void> | null = null;
@@ -72,6 +76,9 @@ let inflight: Promise<void> | null = null;
 const PROBE_TTL_MS = 30_000;
 
 export function harnessUnavailableHint(id: HarnessId): string {
+  if (id === "claude-web") {
+    return "Claude Web uses Monocode's embedded browser. Open its account to sign in.";
+  }
   const { name, install } = CLI[id];
   const how = install ? ` (\`${install}\`)` : "";
   return `${name} not found${how}. Install it, or restart MonoCode if it is already installed.`;

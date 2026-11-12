@@ -61,6 +61,9 @@ pub struct BenchmarkScore {
 /// Sourced optional metadata attached to catalog models.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelMetadata {
+    /// Provider credit cost relative to its base model; never a token price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_multiplier: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +483,7 @@ pub fn parse_catalog_metadata(row: &Value, provider_source: &str) -> Option<Mode
         None
     } else {
         Some(ModelMetadata {
+            credit_multiplier: None,
             pricing,
             limits,
             capabilities,

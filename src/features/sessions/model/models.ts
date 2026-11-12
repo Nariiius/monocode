@@ -210,6 +210,7 @@ export const MODELS: AgentModel[] = [
 
 export const DEFAULT_MODEL_ID: Record<HarnessId, string> = {
   claude: "claude:sonnet-5",
+  "claude-web": "claude-web:web-default",
   codex: "",
   cursor: "cursor:composer-2.5",
   grok: "grok:grok-4.6",
@@ -220,6 +221,7 @@ export const DEFAULT_MODEL_ID: Record<HarnessId, string> = {
   hermes: "hermes:default",
   antigravity: "antigravity:gemini-3.8-flash-high",
   devin: "devin:adaptive",
+  freebuff: "freebuff:deepseek-v4.1-flash",
 };
 
 const FAVORITES_KEY = "monocode.favoriteModels";

@@ -65,6 +65,8 @@ pub(crate) fn model_display_name(kind: Kind, id: &str, name: &str) -> SharedStri
         model_name(kind, Some(id))
     } else if kind == Kind::Omp && id.contains('/') {
         id.to_owned().into()
+    } else if name.contains('\n') || name.contains('\r') {
+        name.split_whitespace().collect::<Vec<_>>().join(" ").into()
     } else {
         name.to_owned().into()
     }
@@ -173,6 +175,11 @@ mod model_label_tests {
         assert_eq!(
             model_name(Kind::Codex, Some("custom-model")).as_ref(),
             "custom-model"
+        );
+        assert_eq!(
+            model_display_name(Kind::ClaudeWeb, "claude-3-7-sonnet", "Sonnet 3.7\nThinking")
+                .as_ref(),
+            "Sonnet 3.7 Thinking"
         );
     }
 
@@ -531,6 +538,7 @@ mod model_label_tests {
             tiers: Vec::new(),
             controls: Vec::new(),
             metadata: Some(monocode_core::catalog::insights::ModelMetadata {
+                credit_multiplier: None,
                 pricing: Some(monocode_core::catalog::insights::ModelPricing {
                     input: Some(2.5),
                     output: Some(10.0),
@@ -554,6 +562,112 @@ mod model_label_tests {
         }
     }
 
+    #[gpui::test]
+    fn online_model_facts_supplement_both_pickers_without_changing_launch_catalogue(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let value = serde_json::json!({
+            "models":{"openai/exact-model":{
+                "limit":{"context":1000000,"output":64000},
+                "benchmarks":[
+                    {"name":"Intelligence","score":50,"source":"https://example.com/index","variant":"high"},
+                    {"name":"Estimated speed (tok/s)","score":100,"source":"https://example.com/speed"}
+                ]
+            }},
+            "providers":{"openai":{"models":{"exact-model":{
+                "canonical_model_id":"openai/exact-model","cost":{"input":1,"output":5}
+            }}}}
+        });
+        let online = std::sync::Arc::new(catalog::online::parse_models_dev(&value, 1000).unwrap());
+        for quick in [false, true] {
+            let mut model = sample_model_with_metadata("exact-model", "Exact model");
+            model.metadata = None;
+            let (window, _picks, _events) = rendered_picker_with_catalog_and_size(
+                cx,
+                Kind::Codex,
+                "/work",
+                vec![model],
+                quick,
+                gpui::size(gpui::px(320.), gpui::px(400.)),
+            );
+            let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            window
+                .update(visual, |list, _, cx| {
+                    list.online = Some(online.clone());
+                    list.online_error = Some("offline; keeping cache".into());
+                    let row = list.row_metadata(Kind::Codex, Some("exact-model"));
+                    assert_eq!(row.context, Some(1000000));
+                    assert_eq!(row.input_price, Some(1.));
+                    let native = list
+                        .catalog_model(Kind::Codex, Some("exact-model"))
+                        .unwrap();
+                    assert!(native.metadata.is_none());
+                    assert_eq!(native.id, "exact-model");
+                    let resolved = list.online_match(Kind::Codex, native).unwrap();
+                    assert!(resolved.online_pricing);
+                    assert_eq!(resolved.metadata.benchmarks.len(), 2);
+                    cx.notify();
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            let identity = visual
+                .debug_bounds(if quick {
+                    "quick-model-identity-1"
+                } else {
+                    "model-identity-1"
+                })
+                .unwrap();
+            let context = visual
+                .debug_bounds(if quick {
+                    "quick-model-context-1"
+                } else {
+                    "model-context-1"
+                })
+                .unwrap();
+            assert!(identity.right() <= context.left());
+            assert!(identity.size.height <= px(32.));
+        }
+    }
+
+    #[gpui::test]
+    fn kiro_picker_keeps_real_models_context_and_compact_modality_column(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut model = sample_model_with_metadata("claude-haiku-4.5", "Claude Haiku 4.5");
+        model.metadata = Some(catalog::insights::ModelMetadata {
+            limits: Some(catalog::ModelLimits {
+                context: Some(200000),
+                output: None,
+            }),
+            pricing_status: Some("unknown".into()),
+            ..Default::default()
+        });
+        let (window, _, _) = rendered_picker_with_catalog_and_size(
+            cx,
+            Kind::Kiro,
+            "/work",
+            vec![model],
+            false,
+            gpui::size(px(700.), px(400.)),
+        );
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |list, _, cx| {
+                let entries = list.entries(cx);
+                assert!(
+                    entries
+                        .iter()
+                        .any(|row| row.id.as_deref() == Some("claude-haiku-4.5"))
+                );
+                let metadata = list.row_metadata(Kind::Kiro, Some("claude-haiku-4.5"));
+                assert_eq!(metadata.context, Some(200000));
+                assert!(metadata.input_price.is_none());
+                assert!(metadata.output_price.is_none());
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-modality-1").unwrap().size.width >= px(20.));
+    }
     fn rendered_picker_with_catalog_and_size(
         cx: &mut gpui::TestAppContext,
         kind: Kind,
@@ -932,6 +1046,23 @@ struct ModelRowMetadata {
     is_unknown: bool,
 }
 
+struct ModelTooltip(String);
+impl Render for ModelTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(480.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(floating_fill())
+            .border_1()
+            .border_color(content(0.12))
+            .text_size(px(11.))
+            .text_color(content(0.85))
+            .child(self.0.clone())
+    }
+}
+
 fn format_context(context: Option<u64>) -> SharedString {
     match context {
         None => "-".into(),
@@ -1001,6 +1132,9 @@ pub(crate) struct ModelList {
     tab: ModelTab,
     highlighted: usize,
     expanded_model: Option<String>,
+    online: Option<std::sync::Arc<catalog::online::OnlineCatalog>>,
+    online_loading: bool,
+    online_error: Option<String>,
     model_checks: std::collections::HashMap<String, ModelCheckStatus>,
     model_check_times: std::collections::HashMap<String, u64>,
     model_check_cancellations:
@@ -1065,13 +1199,24 @@ impl ModelList {
                 .unwrap_or(ModelTab::Harness(provider)),
             highlighted: 0,
             expanded_model: None,
+            online: catalog::online::cached(),
+            online_loading: false,
+            online_error: None,
             model_checks: std::collections::HashMap::new(),
             model_check_times: std::collections::HashMap::new(),
             model_check_cancellations: std::collections::HashMap::new(),
             search,
             _changed: changed,
         };
+        if list.remote_project.is_none() {
+            for (&kind, profile) in &list.profiles {
+                if let Some(models) = catalog::cached_models_for(kind, profile) {
+                    list.catalogs.push((kind, models));
+                }
+            }
+        }
         list.highlighted = list.current_index(cx);
+        list.load_online(cx);
         list.probe_installed(cx);
         list.discover(
             match list.tab {
@@ -1125,9 +1270,220 @@ impl ModelList {
             None => models.iter().find(|m| m.default || m.id == "default"),
         }
     }
+    fn load_online(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) {
+            return;
+        }
+        let work = cx.background_executor().spawn(async {
+            catalog::online::load_cached(&crate::data_dir().join("model-metadata.json"))
+        });
+        cx.spawn(async move |this, cx| {
+            let cached = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Some(catalog)) = cached {
+                    this.online = Some(catalog);
+                }
+                this.refresh_online(false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn refresh_online(&mut self, force: bool, cx: &mut Context<Self>) {
+        if cfg!(test) || self.online_loading {
+            return;
+        }
+        self.online_loading = true;
+        self.online_error = None;
+        let work = cx.background_executor().spawn(async move {
+            catalog::online::refresh(&crate::data_dir().join("model-metadata.json"), force)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.online = result.catalog;
+                this.online_loading = false;
+                this.online_error = result.error;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn online_match(&self, kind: Kind, model: &Model) -> Option<catalog::online::OnlineMatch> {
+        self.online.as_ref()?.resolve(kind, model)
+    }
+    fn metadata(&self, kind: Kind, model: &Model) -> Option<catalog::insights::ModelMetadata> {
+        self.online_match(kind, model)
+            .map(|m| m.metadata)
+            .or_else(|| model.metadata.clone())
+    }
+    fn online_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = if self.online_loading {
+            "Updating model info".to_owned()
+        } else if let Some(catalog) = &self.online {
+            if self.online_error.is_some() || !catalog.is_fresh(chrono::Utc::now().timestamp()) {
+                "Cached model info".into()
+            } else {
+                "Online model info".into()
+            }
+        } else if self.online_error.is_some() {
+            "Model info unavailable".into()
+        } else {
+            "Online model info".into()
+        };
+        let mut detail = "Public model facts from models.dev and intelligence/speed estimates from OMP's public catalogue. Published API prices are references, not subscription charges. Exact model IDs only. Each source is cached for 24 hours; previous data remains available offline.".to_owned();
+        if let Some(catalog) = &self.online {
+            detail.push_str(&format!(
+                "\n{} model definitions. models.dev fetched: {}",
+                catalog.model_count(),
+                chrono::DateTime::from_timestamp(catalog.fetched_at, 0)
+                    .map(|d| d
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M %Z")
+                        .to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            ));
+            detail.push_str(&format!(
+                "\n{} provider/model metric entries. OMP fetched: {}",
+                catalog.metrics_count(),
+                chrono::DateTime::from_timestamp(catalog.metrics_fetched_at, 0)
+                    .filter(|_| catalog.metrics_fetched_at > 0)
+                    .map(|d| d
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M %Z")
+                        .to_string())
+                    .unwrap_or_else(|| "not available".into())
+            ));
+        }
+        if let Some(error) = &self.online_error {
+            detail.push_str(&format!("\nLast refresh: {error}"));
+        }
+        div()
+            .flex_shrink_0()
+            .h(px(24.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_t_1()
+            .border_color(content(0.06))
+            .text_size(px(10.))
+            .text_color(content(0.5))
+            .child(
+                div()
+                    .id("online-model-info")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(label)
+                    .tooltip(move |_, cx| cx.new(|_| ModelTooltip(detail.clone())).into()),
+            )
+            .child(
+                div()
+                    .id("refresh-online-model-info")
+                    .role(Role::Button)
+                    .aria_label("Refresh online model information")
+                    .cursor_pointer()
+                    .rounded_md()
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(content(0.1)))
+                    .child(
+                        icon("refresh-cw", 12.).text_color(content(if self.online_loading {
+                            0.25
+                        } else {
+                            0.65
+                        })),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_online(true, cx))),
+            )
+            .into_any_element()
+    }
+    fn model_identity(
+        &self,
+        kind: Kind,
+        id: Option<&str>,
+        name: SharedString,
+        ix: usize,
+        quick: bool,
+    ) -> AnyElement {
+        let metadata = self
+            .catalog_model(kind, id)
+            .and_then(|m| self.metadata(kind, m));
+        let scores = metadata
+            .as_ref()
+            .map(|m| m.benchmarks.as_slice())
+            .unwrap_or_default();
+        let index = scores
+            .iter()
+            .find(|s| s.metric.to_lowercase().contains("intelligence"));
+        let speed = scores
+            .iter()
+            .find(|s| s.metric.to_lowercase().contains("tok/s"));
+        let mut parts = Vec::new();
+        if let Some(multiplier) = metadata.as_ref().and_then(|m| m.credit_multiplier) {
+            parts.push(format!("{multiplier}× Kiro credits"));
+        }
+        if let Some(index) = index {
+            parts.push(format!("Index {:.1}", index.score));
+        }
+        if let Some(speed) = speed {
+            parts.push(format!("{:.0} tok/s est.", speed.score));
+        }
+        let summary = parts.join("  ");
+        let details = index
+            .into_iter()
+            .chain(speed)
+            .map(|s| {
+                format!(
+                    "{}: {:.1}\n{}{}{}",
+                    s.metric,
+                    s.score,
+                    s.source,
+                    s.date
+                        .as_ref()
+                        .map(|d| format!("\n{d}"))
+                        .unwrap_or_default(),
+                    s.method
+                        .as_ref()
+                        .map(|m| format!("\n{m}"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let prefix = if quick { "quick-model" } else { "model" };
+        div()
+            .id(SharedString::from(format!("{prefix}-identity-{ix}")))
+            .debug_selector(move || format!("{prefix}-identity-{ix}"))
+            .flex_1()
+            .min_w_0()
+            .px(px(if quick { 0. } else { 6. }))
+            .flex_col()
+            .justify_center()
+            .child(div().truncate().child(name))
+            .when(!summary.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(9.))
+                        .line_height(px(11.))
+                        .text_color(content(0.5))
+                        .truncate()
+                        .child(summary),
+                )
+            })
+            .when(!details.is_empty(), |d| {
+                d.tooltip(move |_, cx| cx.new(|_| ModelTooltip(details.clone())).into())
+            })
+            .into_any_element()
+    }
     fn row_metadata(&self, kind: Kind, model_id: Option<&str>) -> ModelRowMetadata {
         let catalog_model = self.catalog_model(kind, model_id);
-        let metadata = catalog_model.and_then(|m| m.metadata.as_ref());
+        let resolved = catalog_model.and_then(|m| self.metadata(kind, m));
+        let metadata = resolved.as_ref();
         let limits = metadata.and_then(|meta| meta.limits.as_ref());
         let capabilities = metadata.and_then(|meta| meta.capabilities.as_ref());
         let pricing = metadata.and_then(|meta| meta.pricing.as_ref());
@@ -1177,7 +1533,9 @@ impl ModelList {
                     .w(px(20.))
                     .flex_shrink_0()
                     .text_align(gpui::TextAlign::Center)
-                    .child("Vision"),
+                    .id("model-vision-header")
+                    .aria_label("Vision support")
+                    .child(icon("eye", 12.).text_color(content(0.45))),
             )
             .child(
                 div()
@@ -1362,6 +1720,15 @@ impl ModelList {
                         this.missing.push(kind);
                     }
                 }
+                // Warm installed providers while the picker is open, so changing
+                // tabs does not begin discovery only after the user's click.
+                for kind in Kind::ALL {
+                    if !this.missing.contains(&kind)
+                        && !this.catalogs.iter().any(|(k, _)| *k == kind)
+                    {
+                        this.discover(kind, cx);
+                    }
+                }
                 if let ModelTab::Harness(selected) = this.tab
                     && selected != this.provider
                     && this.missing.contains(&selected)
@@ -1418,6 +1785,11 @@ impl ModelList {
             })
             .detach();
             return;
+        }
+        let profile = self.profiles.get(&kind).cloned().unwrap_or_default();
+        if let Some(models) = catalog::cached_models_for(kind, &profile) {
+            self.catalogs.retain(|(k, _)| *k != kind);
+            self.catalogs.push((kind, models));
         }
         self.loading.push(kind);
         self.errors.retain(|(k, _)| *k != kind);
@@ -1698,9 +2070,10 @@ impl ModelList {
                 });
 
         let alias_target = catalog_model.and_then(|m| m.alias_target.as_deref());
+        let resolved = catalog_model.and_then(|m| self.metadata(kind, m));
         let empty_benchmarks = Vec::new();
-        let catalog_benchmarks = catalog_model
-            .and_then(|m| m.metadata.as_ref())
+        let catalog_benchmarks = resolved
+            .as_ref()
             .map(|meta| meta.benchmarks.as_slice())
             .unwrap_or(&empty_benchmarks);
 
@@ -1715,7 +2088,7 @@ impl ModelList {
                 })
             });
 
-        let metadata = catalog_model.and_then(|m| m.metadata.as_ref());
+        let metadata = resolved.as_ref();
         let pricing = metadata.and_then(|meta| meta.pricing.as_ref());
         let limits = metadata.and_then(|meta| meta.limits.as_ref());
         let capabilities = metadata.and_then(|meta| meta.capabilities.as_ref());
@@ -1735,6 +2108,55 @@ impl ModelList {
             .bg(content(0.04))
             .text_size(px(11.))
             .text_color(content(0.85));
+
+        if let Some(online) = catalog_model.and_then(|m| self.online_match(kind, m)) {
+            let fetched = chrono::DateTime::from_timestamp(online.fetched_at, 0)
+                .map(|d| {
+                    d.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "unknown".into());
+            let mut description = if online.facts {
+                format!("models.dev · {} · fetched {fetched}", online.canonical_id)
+            } else {
+                online.canonical_id.clone()
+            };
+            if let Some(at) = online.metrics_fetched_at {
+                let fetched = chrono::DateTime::from_timestamp(at, 0)
+                    .map(|d| {
+                        d.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "unknown".into());
+                description.push_str(&format!("\nOMP public catalogue · fetched {fetched}"));
+            }
+            if online.online_pricing {
+                description.push_str(
+                    "\nPublished text API reference prices; subscription charges may differ.",
+                );
+                if online.route.is_none() {
+                    description.push_str(" Price is for the model's original API, not this host.");
+                }
+                if online.tiered {
+                    description
+                        .push_str(" Base tier shown; long-context or service tiers can cost more.");
+                }
+            }
+            card = card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(content(0.5))
+                    .child(description),
+            );
+        }
+
+        if let Some(multiplier) = metadata.and_then(|m| m.credit_multiplier) {
+            card = card.child(format!(
+                "Kiro credits: {multiplier}× · reported by Kiro CLI"
+            ));
+        }
 
         // 1. Pricing row
         if is_unknown {
@@ -1892,7 +2314,7 @@ impl ModelList {
         // 3. Benchmarks
         if !benchmarks.is_empty() {
             let mut bench_list = div().flex_col().gap_0p5();
-            for b in benchmarks.iter().take(3) {
+            for b in &benchmarks {
                 let mut prov = b.source.clone();
                 if let Some(d) = &b.date {
                     prov.push_str(&format!(", {d}"));
@@ -2139,15 +2561,7 @@ impl Render for ModelList {
                             .px_1()
                             .flex()
                             .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(px(6.))
-                                    .debug_selector(move || format!("model-identity-{ix}"))
-                                    .truncate()
-                                    .child(entry.name.clone()),
-                            )
+                            .child(self.model_identity(entry.kind, entry.id.as_deref(), entry.name.clone(), ix, false))
                             .child(self.row_columns(ix, false, entry.kind, entry.id.as_deref())
                             )
                             .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx))),
@@ -2348,7 +2762,8 @@ impl Render for ModelList {
                                         ),
                                 )
                             }),
-                    ),
+                    )
+                    .child(self.online_footer(cx)),
             )
             .into_any_element()
     }
@@ -2425,14 +2840,13 @@ impl ModelList {
                             .when(!entry.enabled, |d| d.opacity(0.35))
                             .when(entry.enabled, |d| d.cursor_pointer())
                             .when(favorites, |d| d.child(provider_icon(entry.kind.id(), 14.)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .debug_selector(move || format!("quick-model-identity-{ix}"))
-                                    .truncate()
-                                    .child(entry.name.clone()),
-                            )
+                            .child(self.model_identity(
+                                entry.kind,
+                                entry.id.as_deref(),
+                                entry.name.clone(),
+                                ix,
+                                true,
+                            ))
                             .child(self.row_columns(ix, true, entry.kind, entry.id.as_deref()))
                             .child(div().w(px(20.)).flex_shrink_0().when(current, |d| {
                                 d.child(icon("check-2", 14.).text_color(accent_color()))
@@ -2635,6 +3049,7 @@ impl ModelList {
                     })
                     .children(rows),
             )
+            .child(self.online_footer(cx))
             .into_any_element()
     }
 }

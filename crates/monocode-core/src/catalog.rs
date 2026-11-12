@@ -1,6 +1,10 @@
 //! The same live model catalogs the React model picker queries. No inference.
 mod claude;
+mod disk;
+pub use disk::init_persistent_cache;
+pub(crate) mod freebuff;
 pub mod insights;
+pub mod online;
 pub mod probe;
 
 use crate::{
@@ -211,14 +215,92 @@ pub struct ModelControl {
     pub current: String,
     pub choices: Vec<(String, String)>,
 }
+impl Model {
+    /// Native control availability is separate from online descriptive facts.
+    /// Old preferences must not become unsupported parameters on a new model.
+    pub fn constrain_settings(&self, settings: &mut crate::agent::Settings) {
+        if settings
+            .effort
+            .as_ref()
+            .is_some_and(|value| !self.efforts.contains(value))
+        {
+            settings.effort = None;
+        }
+        settings.fast &= self.fast;
+        if !self.thinking {
+            settings.thinking = None;
+        }
+        if settings
+            .service_tier
+            .as_ref()
+            .is_some_and(|value| !self.tiers.iter().any(|(id, _)| id == value))
+        {
+            settings.service_tier = None;
+        }
+        settings
+            .model_settings
+            .retain(|key, value| self.supports_setting(key, value));
+    }
+    pub fn supports_setting(&self, key: &str, value: &str) -> bool {
+        if let Some(control) = self.controls.iter().find(|c| c.id == key) {
+            return control.choices.iter().any(|(id, _)| id == value);
+        }
+        match key {
+            "effort" | "reasoning" | "reasoningEffort" | "reasoning_effort" | "thinking_level"
+            | "thought_level" | "variant" => self.efforts.iter().any(|e| e == value),
+            "thinking" => {
+                (self.thinking && matches!(value, "true" | "false"))
+                    || self.efforts.iter().any(|e| e == value)
+            }
+            "fast" => self.fast && matches!(value, "true" | "false"),
+            "serviceTier" => self.tiers.iter().any(|(id, _)| id == value),
+            _ => false,
+        }
+    }
+}
 #[derive(Default)]
 struct CatalogCache {
     entries: Vec<(Kind, crate::accounts::Profile, Vec<Model>, Instant)>,
     generation: std::collections::HashMap<(Kind, crate::accounts::Profile), u64>,
+    persisted: std::collections::HashMap<String, (Vec<Model>, Instant)>,
+    path: Option<std::path::PathBuf>,
+    probes: std::collections::HashMap<(Kind, crate::accounts::Profile), std::sync::Arc<Mutex<()>>>,
 }
 fn cache() -> &'static Mutex<CatalogCache> {
     static CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+/// Each Claude probe is a cold CLI start that may refresh the account's OAuth
+/// token, so its catalog is kept until a CLI update or sign-in invalidates it.
+fn fresh_for(kind: Kind) -> Duration {
+    if kind == Kind::Claude {
+        Duration::from_secs(6 * 60 * 60)
+    } else {
+        Duration::from_secs(300)
+    }
+}
+/// A CLI update changes every account's catalog for that provider.
+pub fn invalidate_all(kind: Kind) {
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    // Bump fetches still in flight too, so none stores a pre-update catalog.
+    let accounts: Vec<_> = cache
+        .entries
+        .iter()
+        .map(|(k, profile, ..)| (*k, profile))
+        .chain(cache.generation.keys().map(|(k, profile)| (*k, profile)))
+        .chain(cache.probes.keys().map(|(k, profile)| (*k, profile)))
+        .filter(|(k, _)| *k == kind)
+        .map(|(_, profile)| profile.clone())
+        .collect();
+    for account in accounts {
+        *cache.generation.entry((kind, account)).or_default() += 1;
+    }
+    cache.entries.retain(|(k, ..)| *k != kind);
+    cache
+        .persisted
+        .retain(|key, _| !key.starts_with(&format!("{}:", kind.id())));
+    drop(cache);
+    disk::schedule_save();
 }
 pub fn invalidate(kind: Kind, account: &crate::accounts::Profile) {
     let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -226,6 +308,9 @@ pub fn invalidate(kind: Kind, account: &crate::accounts::Profile) {
     cache
         .entries
         .retain(|(k, p, _, _)| *k != kind || p != account);
+    cache.persisted.remove(&disk::key(kind, account));
+    drop(cache);
+    disk::schedule_save();
 }
 /// A model's catalog name from any account's cached catalog, without querying.
 pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
@@ -236,26 +321,68 @@ pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
         .filter(|(k, ..)| *k == kind)
         .find_map(|(_, _, rows, _)| rows.iter().find(|m| m.id == id).map(|m| m.name.clone()))
 }
+
+/// Public model rates from loaded catalogs, without account credentials or I/O.
+pub fn cached_api_rates() -> Vec<crate::usage_history::api_pricing::ApiRate> {
+    let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entries
+        .iter()
+        .flat_map(|(kind, _, models, _)| {
+            models.iter().filter_map(move |model| {
+                let metadata = model.metadata.as_ref()?;
+                if metadata.is_unknown_pricing() {
+                    return None;
+                }
+                Some(crate::usage_history::api_pricing::ApiRate {
+                    provider: kind.id().into(),
+                    model: model.id.clone(),
+                    pricing: metadata.pricing.clone()?,
+                })
+            })
+        })
+        .collect()
+}
 /// Account-scoped catalog for immediate display while a refresh runs.
 pub fn cached_models_for(kind: Kind, account: &crate::accounts::Profile) -> Option<Vec<Model>> {
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
         .entries
         .iter()
         .find(|(k, profile, _, _)| *k == kind && profile == account)
         .map(|(_, _, models, _)| models.clone())
+        .or_else(|| {
+            cache
+                .persisted
+                .get(&disk::key(kind, account))
+                .map(|(models, _)| models.clone())
+        })
 }
 pub fn models(kind: Kind) -> Result<Vec<Model>, String> {
     models_for(kind, &crate::accounts::Profile::default())
 }
 pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<Model>, String> {
     let cache = cache();
+    // One CLI discovery per provider/account, even if a conversation and multiple
+    // pickers request it simultaneously. Other accounts/providers stay independent.
+    let probe = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .probes
+        .entry((kind, account.clone()))
+        .or_default()
+        .clone();
+    let _probe = probe.lock().unwrap_or_else(|e| e.into_inner());
     let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, _, rows, _)) = guard.entries.iter().find(|(k, profile, _, at)| {
-        *k == kind && profile == account && at.elapsed() < Duration::from_secs(300)
+        *k == kind && profile == account && at.elapsed() < fresh_for(kind)
     }) {
         return Ok(rows.clone());
+    }
+    if let Some((models, at)) = guard.persisted.get(&disk::key(kind, account)) {
+        if at.elapsed() < fresh_for(kind) {
+            return Ok(models.clone());
+        }
     }
     let generation = guard
         .generation
@@ -263,7 +390,29 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
         .copied()
         .unwrap_or(0);
     drop(guard);
-    let value = if kind == Kind::Fx {
+    if kind.is_web() {
+        let mut web = model("web-default", kind.label());
+        web.default = true;
+        return Ok(vec![web]);
+    }
+    let value = if kind == Kind::Kiro {
+        let raw = crate::accounts::login::cli_output(
+            kind,
+            &[
+                "chat",
+                "--list-models",
+                "--format",
+                "json",
+                "--agent-engine=v3",
+            ],
+            account,
+        )?;
+        // The CLI already returned the complete catalog. Starting an ACP
+        // session here used to delay every cold model list a second time.
+        serde_json::from_str::<Value>(&raw).map_err(|_| "Kiro model list was not valid JSON")?
+    } else if kind == Kind::Freebuff {
+        Value::Null
+    } else if kind == Kind::Fx {
         cli_json(kind, &["models", "--json"])?
     } else if kind.is_acp() || kind.is_pi() {
         provider::catalog_for(kind, account.clone())?
@@ -275,10 +424,14 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
     } else {
         &value["response"]["response"]["models"]
     };
-    let mut models: Vec<_> = if kind == Kind::Fx {
+    let mut models: Vec<_> = if kind == Kind::Freebuff {
+        freebuff::models().or_else(|error| cached_models_for(kind, account).ok_or(error))?
+    } else if kind == Kind::Fx {
         fx_models(&value)
     } else if kind == Kind::Devin {
         provider::devin::catalog_models(&value)
+    } else if kind == Kind::Kiro {
+        kiro_models(&value)
     } else if kind.is_acp() {
         acp_models(&value)
     } else if kind.is_pi() {
@@ -380,6 +533,8 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
             .entries
             .push((kind, account.clone(), models.clone(), Instant::now()));
     }
+    drop(cache);
+    disk::schedule_save();
     Ok(models)
 }
 
@@ -406,6 +561,70 @@ fn leaves<'a>(values: &'a Value, out: &mut Vec<&'a Value>) {
             out.push(value);
         }
     }
+}
+// ACP session startup can omit models. The CLI's authenticated model list
+// supplies the full account catalog; session controls remain server-advertised.
+fn kiro_models(value: &Value) -> Vec<Model> {
+    if let Some(list) = value["models"]
+        .as_array()
+        .filter(|rows| rows.iter().any(|r| r["model_id"].is_string()))
+    {
+        let mut seen = std::collections::HashSet::new();
+        return list
+            .iter()
+            .filter_map(|row| {
+                let id = row["model_id"].as_str()?.trim();
+                if id.is_empty() || !seen.insert(id) {
+                    return None;
+                }
+                let mut setup = value.clone();
+                if let Some(options) = setup["configOptions"].as_array_mut() {
+                    // A session's singleton model option must not hide CLI models;
+                    // its effort control applies only to that current model.
+                    options.retain(|o| {
+                        o["id"] != "model"
+                            && o["category"] != "model"
+                            && o["category"] != "thought_level"
+                            && !matches!(
+                                o["id"].as_str(),
+                                Some("effort" | "effortLevel" | "reasoning" | "reasoning_effort")
+                            )
+                    });
+                }
+                setup["models"] = json!({"currentModelId":id,"availableModels":[
+                    {"modelId":id,"name":row["model_name"].as_str().unwrap_or(id)}
+                ]});
+                let mut model = acp_models(&setup).into_iter().next()?;
+                model.default = value["default_model"].as_str() == Some(id);
+                model.controls.retain(|c| c.id != "autopilot"); // Owned by access mode.
+                model.metadata = Some(insights::ModelMetadata {
+                    credit_multiplier: row["rate_multiplier"]
+                        .as_f64()
+                        .filter(|n| n.is_finite() && *n >= 0.),
+                    limits: row["context_window_tokens"].as_u64().map(|context| {
+                        insights::ModelLimits {
+                            context: Some(context),
+                            output: None,
+                        }
+                    }),
+                    // Credits are not token prices; don't label a multiplier as USD/M.
+                    pricing_status: Some("unknown".into()),
+                    ..Default::default()
+                });
+                Some(model)
+            })
+            .collect();
+    }
+    // Older CLIs may only provide an ACP catalog. Keep compatibility explicit.
+    let models = acp_models(value);
+    if !models.is_empty() {
+        return models;
+    }
+    let mut setup = value.clone();
+    setup["models"] = json!({"currentModelId":"default", "availableModels":[
+        {"modelId":"default", "name":"Kiro default"}
+    ]});
+    acp_models(&setup)
 }
 fn acp_models(value: &Value) -> Vec<Model> {
     let configs: Vec<_> = value["configOptions"]
@@ -439,6 +658,7 @@ fn acp_models(value: &Value) -> Vec<Model> {
                     o["id"].as_str(),
                     Some(
                         "thought_level"
+                            | "effortLevel"
                             | "effort"
                             | "reasoning"
                             | "reasoning_effort"
@@ -487,38 +707,42 @@ fn acp_models(value: &Value) -> Vec<Model> {
                     && (o["category"] == "thought_level"
                         || matches!(
                             o["id"].as_str(),
-                            Some("reasoning" | "effort" | "reasoning_effort")
+                            Some("reasoning" | "effort" | "effortLevel" | "reasoning_effort")
                         ))
             });
             let mut row_choices = Vec::new();
             if let Some(option) = row_effort {
                 leaves(&option["options"], &mut row_choices);
             }
-            model.efforts = if row_choices.is_empty() {
-                efforts.clone()
-            } else {
+            model.efforts = if row_effort.is_some() {
                 row_choices
                     .iter()
                     .filter_map(|o| o.as_str().or_else(|| o["value"].as_str()))
                     .map(str::to_owned)
                     .collect()
+            } else if current == Some(id) {
+                efforts.clone()
+            } else {
+                Vec::new()
             };
             model.default_effort = effort
+                .filter(|_| current == Some(id))
                 .and_then(|o| o["currentValue"].as_str())
                 .map(str::to_owned);
             model.default_effort = row_effort
                 .and_then(|o| o["currentValue"].as_str())
                 .map(str::to_owned)
                 .or(model.default_effort);
-            model.fast = configs
-                .iter()
-                .chain(row_config.iter())
-                .any(|o| o["id"] == "fast" || o["category"] == "fast");
-            let options = if row_config.is_empty() {
+            let options: &[&Value] = if !row_config.is_empty() {
+                &row_config
+            } else if current == Some(id) {
                 &configs
             } else {
-                &row_config
+                &[]
             };
+            model.fast = options
+                .iter()
+                .any(|o| o["id"] == "fast" || o["category"] == "fast");
             model.controls = options
                 .iter()
                 .filter_map(|option| {
@@ -649,7 +873,7 @@ fn cli_json(kind: Kind, args: &[&str]) -> Result<Value, String> {
     let _ = reader.join();
     result
 }
-fn pi_models(kind: Kind, value: &Value) -> Vec<Model> {
+pub(crate) fn pi_models(kind: Kind, value: &Value) -> Vec<Model> {
     let mut seen = std::collections::HashSet::new();
     let rows_val = value
         .get("models")
@@ -688,47 +912,51 @@ fn pi_models(kind: Kind, value: &Value) -> Vec<Model> {
                 return None;
             }
             let mut model = model(&id, row["name"].as_str().unwrap_or(&id));
-            if let Some(thinking_arr) = row["thinking"].as_array() {
-                let efforts: Vec<String> = thinking_arr
-                    .iter()
-                    .filter_map(|e| e.as_str().map(str::to_owned))
-                    .collect();
-                if !efforts.is_empty() {
-                    model.efforts = efforts;
-                    model.thinking = true;
-                    model.default_effort = model
-                        .efforts
-                        .iter()
-                        .find(|e| *e == "medium" || *e == "high")
-                        .cloned()
-                        .or_else(|| model.efforts.first().cloned());
-                }
-            } else if let Some(efforts_arr) = row["supportedEffortLevels"]
+            let thinking = &row["thinking"];
+            let levels = thinking
                 .as_array()
-                .or_else(|| row["supportedEfforts"].as_array())
-            {
-                let efforts: Vec<String> = efforts_arr
-                    .iter()
-                    .filter_map(|e| e.as_str().map(str::to_owned))
-                    .collect();
-                if !efforts.is_empty() {
-                    model.efforts = efforts;
-                    model.thinking = true;
-                    model.default_effort = model
-                        .efforts
-                        .iter()
-                        .find(|e| *e == "medium" || *e == "high")
-                        .cloned()
-                        .or_else(|| model.efforts.first().cloned());
+                .or_else(|| thinking["efforts"].as_array())
+                .or_else(|| row["supportedEffortLevels"].as_array())
+                .or_else(|| row["supportedEfforts"].as_array());
+            if thinking["unverified"] != true && row["reasoning"] != false {
+                for level in levels.into_iter().flatten().filter_map(Value::as_str) {
+                    if matches!(
+                        level,
+                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    ) && !model.efforts.iter().any(|e| e == level)
+                    {
+                        model.efforts.push(level.into());
+                    }
                 }
-            } else if row["reasoning"] == true {
-                model.efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-                    .map(str::to_owned)
-                    .to_vec();
-                model.default_effort = Some("medium".into());
-                model.thinking = true;
+                if thinking.is_object()
+                    && !model.efforts.is_empty()
+                    && (thinking["requiresEffort"] != true
+                        || thinking["suppressWhenOff"] == true
+                        || thinking["effortRouting"]["off"].is_string())
+                    && !model.efforts.iter().any(|e| e == "off")
+                {
+                    model.efforts.insert(0, "off".into());
+                }
             }
-            model.fast = kind == Kind::Omp;
+            model.default_effort = thinking["defaultLevel"]
+                .as_str()
+                .or_else(|| row["defaultReasoningEffort"].as_str())
+                .or_else(|| row["defaultThinkingLevel"].as_str())
+                .filter(|v| model.efforts.iter().any(|e| e == v))
+                .map(str::to_owned);
+            // A reasoning ladder is not a separate boolean Thinking switch.
+            model.thinking = false;
+            model.fast = kind == Kind::Omp
+                && row["supportsFastMode"]
+                    .as_bool()
+                    .or_else(|| row["fastModeSupported"].as_bool())
+                    .unwrap_or_else(|| {
+                        row["serviceTiers"].as_array().is_some_and(|tiers| {
+                            tiers.iter().any(|tier| {
+                                tier.as_str().or_else(|| tier["id"].as_str()) == Some("priority")
+                            })
+                        })
+                    });
             model.metadata =
                 insights::parse_catalog_metadata(row, if kind == Kind::Omp { "OMP" } else { "Pi" });
             Some(model)
@@ -920,15 +1148,43 @@ fn query_provider(
             }
         }
     })();
-    process::terminate(&mut child);
+    // A cold Claude probe is often the first process to refresh an expired
+    // OAuth token. Let it exit on stdin EOF instead of killing it mid-save;
+    // keep its registrations until it exits so account removal and app quit
+    // can still find it during this grace period.
+    drop(stdin);
     drop(rx);
-    let _ = reader.join();
+    process::retire_with(child, move || {
+        let _ = reader.join();
+        drop((_registration, _account_process));
+    });
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_catalog_uses_site_selection_without_claiming_model_or_usage_data() {
+        let models = models(Kind::ClaudeWeb).unwrap();
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        assert_eq!(model.id, "web-default");
+        assert_eq!(model.name, "Claude Web");
+        assert!(model.default);
+        assert!(model.efforts.is_empty());
+        assert!(model.default_effort.is_none());
+        assert!(model.metadata.is_none());
+        assert!(model.controls.is_empty());
+        assert!(!model.fast);
+        assert!(!model.thinking);
+        assert!(model.tiers.is_empty());
+        assert!(!crate::provider::supports_compact(Kind::ClaudeWeb));
+        assert!(!crate::provider::supports_rewind(Kind::ClaudeWeb));
+        assert!(!crate::provider::supports_session_fork(Kind::ClaudeWeb));
+        assert!(!crate::provider::supports_native_goal(Kind::ClaudeWeb));
+    }
 
     #[test]
     fn cached_catalogs_are_account_scoped_and_invalidated_together() {
@@ -981,6 +1237,51 @@ mod tests {
         assert!(!catalog.models.contains_key(&Kind::Cursor));
     }
     #[test]
+    fn kiro_cli_catalog_preserves_models_context_and_default_without_usd_prices() {
+        let rows = kiro_models(&json!({"default_model":"auto","models":[
+            {"model_id":"auto","model_name":"Auto","context_window_tokens":1000000,"rate_multiplier":1.0},
+            {"model_id":"claude-haiku-4.5","model_name":"Claude Haiku 4.5","context_window_tokens":200000,"rate_multiplier":0.4},
+            {"model_id":"auto","model_name":"Duplicate"}
+        ],"configOptions":[{"id":"model","category":"model","currentValue":"auto","options":[{"value":"auto","name":"Auto"}]},
+            {"id":"autopilot","currentValue":"on","options":[{"value":"on"},{"value":"off"}]}]}));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "auto");
+        assert!(rows[0].default);
+        assert_eq!(rows[1].id, "claude-haiku-4.5");
+        assert!(!rows[1].default);
+        assert_eq!(
+            rows[1]
+                .metadata
+                .as_ref()
+                .unwrap()
+                .limits
+                .as_ref()
+                .unwrap()
+                .context,
+            Some(200000)
+        );
+        assert!(rows[1].metadata.as_ref().unwrap().pricing.is_none());
+        assert_eq!(
+            rows[1].metadata.as_ref().unwrap().credit_multiplier,
+            Some(0.4)
+        );
+        assert!(!rows[0].controls.iter().any(|c| c.id == "autopilot"));
+    }
+    #[test]
+    fn kiro_default_catalog_keeps_controls_and_prefers_advertised_models() {
+        let rows = kiro_models(&json!({"configOptions":[
+            {"id":"autopilot","name":"Autopilot","currentValue":"off",
+             "options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]}
+        ]}));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "default");
+        assert!(rows[0].default);
+        assert_eq!(rows[0].controls[0].id, "autopilot");
+        let rows = kiro_models(&json!({"models":{"currentModelId":"a",
+            "availableModels":[{"modelId":"a","name":"Model A"}]}}));
+        assert_eq!(rows[0].id, "a");
+    }
+    #[test]
     fn acp_catalogs_accept_grouped_options_and_legacy_models() {
         let rows = acp_models(&json!({"configOptions":[
             {"id":"model","category":"model","currentValue":"a","options":[{"group":"Anthropic","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]},
@@ -990,6 +1291,10 @@ mod tests {
         assert_eq!(rows[0].name, "A");
         assert!(rows[0].default);
         assert_eq!(rows[0].efforts, vec!["low", "high"]);
+        assert!(
+            rows[1].efforts.is_empty(),
+            "live model config must not leak into another model"
+        );
         let rows = acp_models(
             &json!({"models":{"currentModelId":"x","availableModels":[{"modelId":"x","name":"X"},{"modelId":"x","name":"Duplicate"}]}}),
         );
@@ -1004,9 +1309,70 @@ mod tests {
         );
         assert_eq!(rows[0].id, "openai/same");
         assert_eq!(rows[1].id, "anthropic/same");
-        assert!(rows[0].efforts.contains(&"xhigh".into()));
+        assert!(rows[0].efforts.is_empty());
         assert!(rows[1].efforts.is_empty());
-        assert!(rows.iter().all(|m| m.fast));
+        assert!(rows.iter().all(|m| !m.fast && !m.thinking));
+    }
+    #[test]
+    fn omp_controls_use_baked_model_capabilities_not_generic_reasoning_flags() {
+        let rows = pi_models(
+            Kind::Omp,
+            &json!({"models":[
+                {"provider":"test","id":"a","name":"A","reasoning":true,"thinking":{"efforts":["low","high"],"requiresEffort":true,"defaultLevel":"high"},"serviceTiers":["priority"]},
+                {"provider":"test","id":"b","name":"B","reasoning":true,"thinking":{"efforts":["medium","high"],"unverified":true}},
+                {"provider":"test","id":"c","name":"C","reasoning":true,"thinking":{"efforts":["low","high"],"defaultLevel":"max"}},
+                {"provider":"test","id":"d","name":"D","supportedEfforts":[],"supportsThinkingToggle":true}
+            ]}),
+        );
+        assert_eq!(rows[0].efforts, ["low", "high"]);
+        assert_eq!(rows[0].default_effort.as_deref(), Some("high"));
+        assert!(rows[0].fast);
+        assert!(!rows[0].thinking);
+        assert!(rows[1].efforts.is_empty());
+        assert!(!rows[1].fast);
+        assert_eq!(rows[2].efforts, ["off", "low", "high"]);
+        assert!(rows[2].default_effort.is_none());
+        assert!(!rows[3].thinking);
+        assert!(rows[3].efforts.is_empty());
+    }
+    #[test]
+    fn changing_models_cannot_send_stale_control_values() {
+        let mut m = model("limited", "Limited");
+        m.efforts = vec!["low".into(), "high".into()];
+        m.controls.push(ModelControl {
+            id: "context".into(),
+            name: "Context".into(),
+            current: "small".into(),
+            choices: vec![("small".into(), "Small".into())],
+        });
+        let mut settings = crate::agent::Settings {
+            effort: Some("max".into()),
+            fast: true,
+            thinking: Some(true),
+            service_tier: Some("ultrafast".into()),
+            ..Default::default()
+        };
+        settings.model_settings = [
+            ("thinking", "max"),
+            ("reasoningEffort", "max"),
+            ("context", "small"),
+            ("unsupported", "true"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        m.constrain_settings(&mut settings);
+        assert!(
+            settings.effort.is_none()
+                && !settings.fast
+                && settings.thinking.is_none()
+                && settings.service_tier.is_none()
+        );
+        assert_eq!(settings.model_settings.len(), 1);
+        assert_eq!(settings.model_settings["context"], "small");
+        settings.effort = Some("high".into());
+        m.constrain_settings(&mut settings);
+        assert_eq!(settings.effort.as_deref(), Some("high"));
     }
     #[test]
     fn parameterized_cursor_catalog_keeps_thinking_and_context_controls() {
@@ -1055,9 +1421,9 @@ mod tests {
         let first = &rows[0];
         assert!(first.id.starts_with("openrouter/"));
         assert_eq!(first.efforts, vec!["low", "medium", "high"]);
-        assert_eq!(first.default_effort.as_deref(), Some("medium"));
-        assert!(first.thinking);
-        assert!(first.fast);
+        assert_eq!(first.default_effort, None);
+        assert!(!first.thinking);
+        assert!(!first.fast);
 
         let meta = first.metadata.as_ref().expect("metadata present");
         let pricing = meta.pricing.as_ref().expect("pricing present");

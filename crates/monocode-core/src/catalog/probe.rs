@@ -133,7 +133,7 @@ fn capture_command(
             return Err(format!(
                 "Model check timed out after {}s",
                 timeout.as_secs()
-            ))
+            ));
         }
     };
 

@@ -4,6 +4,7 @@ import codex from "../../../assets/providers/codex.svg";
 import cursor from "../../../assets/providers/cursor.svg";
 import devin from "../../../assets/providers/devin.svg";
 import fx from "../../../assets/providers/fx.svg";
+import freebuff from "../../../assets/providers/freebuff.svg";
 import grok from "../../../assets/providers/grok.svg";
 import hermes from "../../../assets/providers/hermes.svg";
 import omp from "../../../assets/providers/omp.svg";
@@ -14,6 +15,7 @@ import type { HarnessId } from "../model/session";
 
 export const HARNESS_ICONS: Record<HarnessId, string> = {
   claude,
+  "claude-web": claude,
   codex,
   cursor,
   grok,
@@ -24,6 +26,7 @@ export const HARNESS_ICONS: Record<HarnessId, string> = {
   hermes,
   antigravity,
   devin,
+  freebuff,
 };
 
 /** White marks that must follow `currentColor` so they stay visible in light mode. */
@@ -35,6 +38,7 @@ export const MONOCHROME_HARNESSES = new Set<HarnessId>([
   "fx",
   "hermes",
   "devin",
+  "freebuff",
 ]);
 
 function MonoIcon({
@@ -82,7 +86,7 @@ export function HarnessIcon({
       </MonoIcon>
     );
   }
-  if (harness === "hermes" || harness === "devin") {
+  if (harness === "hermes" || harness === "devin" || harness === "freebuff") {
     const mark = HARNESS_ICONS[harness];
     return (
       <span
@@ -90,7 +94,7 @@ export function HarnessIcon({
         className={`inline-flex items-center justify-center ${className}`}
       >
         <span
-          className={`block ${harness === "hermes" ? "size-[72%]" : "size-[88%]"} bg-current`}
+          className={`block ${harness === "hermes" ? "size-[72%]" : harness === "devin" ? "size-[88%]" : "size-full"} bg-current`}
           style={{
             // Quoted: Vite inlines small SVGs as data URIs that contain spaces.
             maskImage: `url("${mark}")`,
