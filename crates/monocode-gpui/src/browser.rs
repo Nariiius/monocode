@@ -1,0 +1,2903 @@
+//! Monocode's Browser workspace: native chrome around project-scoped WebKit
+//! tabs. Site observations are data; only explicit local agent access can act.
+mod cookies;
+mod motion;
+pub(crate) mod page;
+use crate::{
+    input::{self, Input},
+    popover::{Align, Anchor, AnchorSlot, popover},
+    theme::*,
+};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Role,
+    Subscription, Task, Window, div, prelude::*, px,
+};
+use monocode_core::browser::{self, Annotation, Profile, Tab};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+pub(crate) enum Event {
+    Annotation {
+        payload: String,
+        paths: Vec<PathBuf>,
+    },
+}
+pub(crate) struct Browser {
+    cwd: String,
+    root: PathBuf,
+    directory: PathBuf,
+    profiles: Vec<Profile>,
+    profile: usize,
+    pages: HashMap<String, Entity<page::Page>>,
+    subscriptions: Vec<Subscription>,
+    address: Entity<Input>,
+    remote_endpoint: Entity<Input>,
+    remote_text: Entity<Input>,
+    remote_page: Option<Entity<page::Page>>,
+    remote_identity: Option<String>,
+    chromium_engine: Option<browser::chromium::Engine>,
+    chromium_starting: bool,
+    chromium_targets: Vec<Value>,
+    chromium_selected: Option<String>,
+    remote_viewport: u32,
+    remote_muted: bool,
+    find: Entity<Input>,
+    profile_name: Entity<Input>,
+    user_agent: Entity<Input>,
+    note: Entity<Input>,
+    intent: Entity<Input>,
+    visible: bool,
+    presented: bool,
+    status: Option<String>,
+    settings: bool,
+    more_open: bool,
+    more_anchor: AnchorSlot,
+    bounds: AnchorSlot,
+    more_motion: motion::Disclosure,
+    find_motion: motion::Disclosure,
+    settings_motion: motion::Disclosure,
+    tray_motion: motion::Disclosure,
+    tools_motion: motion::Disclosure,
+    embedded_links: bool,
+    loading: bool,
+    load_failed: bool,
+    pending_open: Option<(String, bool)>,
+    address_edited: bool,
+    tool_drag: Option<(gpui::Pixels, f32)>,
+    find_open: bool,
+    tools: bool,
+    tool_tab: usize,
+    tool_data: Value,
+    tool_height: f32,
+    notes: Vec<Annotation>,
+    selected_note: Option<usize>,
+    detail: bool,
+    sending: Vec<(String, u64)>,
+    tray: bool,
+    picking: bool,
+    downloads: Vec<Download>,
+    lease: Option<(String, Instant)>,
+    bridge: Option<browser::Bridge>,
+    bridge_task: Option<Task<()>>,
+    pending: usize,
+    revision: u64,
+    automation_generation: u64,
+    sounding: Vec<String>,
+    preference_queue: std::sync::mpsc::Sender<(PathBuf, String, bool)>,
+    save_queue: std::sync::mpsc::Sender<(PathBuf, Vec<Profile>, Vec<Annotation>)>,
+    save_snapshot: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>>,
+    focus: FocusHandle,
+    _timer: Task<()>,
+    _events: Vec<Subscription>,
+}
+struct Download {
+    key: usize,
+    path: PathBuf,
+    state: String,
+}
+impl EventEmitter<Event> for Browser {}
+impl Focusable for Browser {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl Browser {
+    fn connect_remote(&mut self, cx: &mut Context<Self>) {
+        if self.active_lease().is_some() {
+            self.status = Some("Take control before changing the browser connection.".into());
+            cx.notify();
+            return;
+        }
+        self.automation_generation += 1;
+        self.chromium_starting = false;
+        if let Some(page) = self.remote_page.take() {
+            page.read(cx).stop_remote();
+            self.remote_identity = None;
+            self.chromium_engine = None;
+            self.chromium_targets.clear();
+            self.chromium_selected = None;
+            self.set_visible(self.visible, cx);
+            self.sync_address(cx);
+            self.status = Some(
+                "Remote browser disconnected. Local tabs retain their own network identity.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let endpoint = self.remote_endpoint.read(cx).content.to_string();
+        self.attach_remote(&endpoint, url_identity(&endpoint), cx);
+    }
+    fn attach_remote(&mut self, endpoint: &str, identity: String, cx: &mut Context<Self>) {
+        let mut result = Err("Remote browser could not be created".to_string());
+        let page = cx.new(|cx| {
+            match page::Page::remote(endpoint, self.directory.join("remote-captures"), cx) {
+                Ok(page) => {
+                    result = Ok(());
+                    page
+                }
+                Err(e) => {
+                    result = Err(e);
+                    page::Page::new(
+                        Tab::default(),
+                        Profile::default(),
+                        self.directory.join("downloads"),
+                        cx,
+                    )
+                }
+            }
+        });
+        match result {
+            Ok(()) => {
+                self.subscriptions
+                    .push(cx.subscribe(&page, |this, _, event: &page::Event, cx| {
+                        this.page_event("remote", event, cx)
+                    }));
+                self.remote_page = Some(page);
+                self.remote_viewport = 0;
+                self.remote_muted = false;
+                self.remote_identity = Some(identity);
+                self.set_visible(self.visible, cx);
+                self.status=Some("Connecting to remote browser. Page traffic and loopback resolve on that browser's host.".into());
+            }
+            Err(e) => self.status = Some(e),
+        }
+        cx.notify();
+    }
+    pub(crate) fn emergency_stop(&mut self, cx: &mut Context<Self>) {
+        self.bridge_task = None;
+        self.bridge = None;
+        self.lease = None;
+        self.automation_generation += 1;
+        self.chromium_starting = false;
+        if let Some(p) = self.remote_page.take() {
+            p.read(cx).stop_remote();
+        }
+        self.remote_identity = None;
+        self.chromium_engine = None;
+        self.chromium_targets.clear();
+        self.chromium_selected = None;
+        self.picking = false;
+        self.status = Some("Browser agent access stopped; pending results will be ignored".into());
+        for p in self.pages.values() {
+            p.read(cx)
+                .eval(json!({"action":"pick","enabled":false}), |_| {});
+        }
+        cx.notify();
+    }
+    pub(crate) fn new(cwd: String, root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let address = cx.new(|cx| {
+            Input::field(
+                "Browser address",
+                "Search or enter address",
+                content(0.4),
+                cx,
+            )
+        });
+        let remote_endpoint = cx.new(|cx| {
+            Input::field(
+                "Remote DevTools endpoint",
+                "wss://host/devtools/page/… or SSH-forwarded ws://localhost/…",
+                content(0.4),
+                cx,
+            )
+        });
+        let remote_text = cx.new(|cx| {
+            Input::field(
+                "Text for remote page",
+                "Type into the focused remote element",
+                content(0.4),
+                cx,
+            )
+        });
+        let find = cx.new(|cx| Input::field("Find on page", "Find on page", content(0.4), cx));
+        let profile_name =
+            cx.new(|cx| Input::field("Profile name", "New profile name", content(0.4), cx));
+        let user_agent = cx.new(|cx| {
+            Input::field(
+                "Browser user agent",
+                "Default WebKit user agent",
+                content(0.4),
+                cx,
+            )
+        });
+        let note =
+            cx.new(|cx| Input::multiline_field("Annotation note", "Describe the change", cx));
+        let intent = cx.new(|cx| Input::field("Annotation intent", "Change", content(0.4), cx));
+        let events = vec![
+            cx.subscribe(&address, |this, _, _: &input::Changed, cx| {
+                this.address_edited = true;
+                cx.notify();
+            }),
+            cx.subscribe(&address, |this, _, _: &input::Submitted, cx| {
+                let value = this.address.read(cx).content.to_string();
+                this.navigate(&value, cx);
+            }),
+            cx.subscribe(&find, |this, _, _: &input::Submitted, cx| {
+                if let Some(p) = this.current_page() {
+                    p.read(cx).eval(
+                        json!({"action":"find","text":this.find.read(cx).content.to_string()}),
+                        |_| {},
+                    );
+                }
+            }),
+            cx.subscribe(&note, |this, _, _: &input::Changed, cx| {
+                if let Some(n) = this.selected_note.and_then(|i| this.notes.get_mut(i)) {
+                    n.note = this.note.read(cx).content.to_string();
+                    n.revision += 1;
+                }
+                this.save(cx);
+            }),
+            cx.subscribe(&intent, |this, _, _: &input::Changed, cx| {
+                if let Some(n) = this.selected_note.and_then(|i| this.notes.get_mut(i)) {
+                    n.intent = this.intent.read(cx).content.to_string();
+                    n.revision += 1;
+                }
+                this.save(cx);
+            }),
+        ];
+        let timer = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let (save_queue, saves) =
+            std::sync::mpsc::channel::<(PathBuf, Vec<Profile>, Vec<Annotation>)>();
+        std::thread::spawn(move || {
+            while let Ok((directory, profiles, notes)) = saves.recv() {
+                let mut latest = std::collections::HashMap::from([(directory, (profiles, notes))]);
+                for (directory, profiles, notes) in saves.try_iter() {
+                    latest.insert(directory, (profiles, notes));
+                }
+                for (directory, (profiles, notes)) in latest {
+                    let _ = browser::save(&directory, &profiles);
+                    let _ = browser::save_annotations(&directory, &notes);
+                }
+            }
+        });
+        let (preference_queue, preferences) = std::sync::mpsc::channel::<(PathBuf, String, bool)>();
+        std::thread::spawn(move || {
+            for (root, cwd, embedded) in preferences {
+                if let Err(error) = browser::save_link_destination(&root, &cwd, embedded) {
+                    eprintln!("Could not save browser link destination: {error}");
+                }
+            }
+        });
+        let directory = browser::project_directory(&root, &cwd);
+        let mut this = Self {
+            cwd: cwd.clone(),
+            root,
+            directory,
+            profiles: vec![Profile::default()],
+            profile: 0,
+            pages: HashMap::new(),
+            subscriptions: vec![],
+            address,
+            remote_endpoint,
+            remote_text,
+            remote_page: None,
+            remote_identity: None,
+            chromium_engine: None,
+            chromium_starting: false,
+            chromium_targets: vec![],
+            chromium_selected: None,
+            remote_viewport: 0,
+            remote_muted: false,
+            find,
+            profile_name,
+            user_agent,
+            note,
+            intent,
+            visible: true,
+            presented: true,
+            status: None,
+            settings: false,
+            more_open: false,
+            more_anchor: Default::default(),
+            bounds: Default::default(),
+            more_motion: Default::default(),
+            find_motion: Default::default(),
+            settings_motion: Default::default(),
+            tray_motion: Default::default(),
+            tools_motion: Default::default(),
+            embedded_links: false,
+            loading: true,
+            load_failed: false,
+            pending_open: None,
+            address_edited: false,
+            tool_drag: None,
+            find_open: false,
+            tools: false,
+            tool_tab: 0,
+            tool_data: json!([]),
+            tool_height: 220.,
+            notes: vec![],
+            selected_note: None,
+            detail: true,
+            sending: vec![],
+            tray: false,
+            picking: false,
+            downloads: vec![],
+            lease: None,
+            bridge: None,
+            bridge_task: None,
+            pending: 0,
+            revision: 0,
+            automation_generation: 0,
+            sounding: vec![],
+            preference_queue,
+            save_queue,
+            save_snapshot: Default::default(),
+            focus: cx.focus_handle(),
+            _timer: timer,
+            _events: events,
+        };
+        this.load_project(cx);
+        this
+    }
+    pub(crate) fn set_project(&mut self, cwd: String, cx: &mut Context<Self>) {
+        if self.cwd == cwd {
+            return;
+        }
+        self.save(cx);
+        self.set_visible(false, cx);
+        self.automation_generation += 1;
+        self.chromium_starting = false;
+        self.sending.clear();
+        self.cwd = cwd;
+        self.directory = browser::project_directory(&self.root, &self.cwd);
+        self.pages.clear();
+        self.profiles = vec![Profile::default()];
+        self.profile = 0;
+        if let Some(page) = self.remote_page.take() {
+            page.read(cx).stop_remote();
+        }
+        self.remote_identity = None;
+        self.chromium_engine = None;
+        self.chromium_targets.clear();
+        self.chromium_selected = None;
+        self.subscriptions.clear();
+        self.notes.clear();
+        self.selected_note = None;
+        self.downloads.clear();
+        self.bridge_task = None;
+        self.bridge = None;
+        self.lease = None;
+        self.load_project(cx);
+    }
+    /// Keep transports and the owned engine live while a minimized pane hides
+    /// its native host. Presentation never revokes an automation grant.
+    pub(crate) fn set_presented(&mut self, presented: bool, cx: &mut Context<Self>) {
+        if self.presented == presented {
+            return;
+        }
+        self.presented = presented;
+        self.sync_presented(cx);
+        cx.notify();
+    }
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible && !visible {
+            self.save(cx);
+        }
+        self.visible = visible;
+        self.sync_presented(cx);
+        cx.notify();
+    }
+    fn sync_presented(&self, cx: &mut Context<Self>) {
+        let visible = self.visible && self.presented;
+        let selected = self.selected_id();
+        if let Some(p) = &self.remote_page {
+            p.update(cx, |p, _| p.visible(visible));
+        }
+        for (id, p) in &self.pages {
+            p.update(cx, |p, _| {
+                p.visible(visible && self.remote_page.is_none() && Some(id) == selected.as_ref())
+            });
+        }
+    }
+    pub(crate) fn acknowledge_annotation(
+        &mut self,
+        success: bool,
+        message: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if success {
+            browser::delivery_ack(&mut self.notes, &self.sending);
+            self.selected_note = None;
+            self.status =
+                Some(message.unwrap_or_else(|| "Annotations added to the composer".into()));
+        } else {
+            self.status = Some(message.unwrap_or_else(|| "Annotations remain in the tray".into()));
+        }
+        self.sending.clear();
+        self.save(cx);
+        cx.notify();
+    }
+    pub(crate) fn project(&self) -> &str {
+        &self.cwd
+    }
+    fn load_project(&mut self, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.load_failed = false;
+        self.pending_open = None;
+        let revision_root = self.root.clone();
+        let revision_cwd = self.cwd.clone();
+        self.revision += 1;
+        let revision = self.revision;
+        let directory = self.directory.clone();
+        let work = cx.background_executor().spawn(async move {
+            browser::load(&directory).map(|profiles| {
+                (
+                    profiles,
+                    browser::load_annotations(&directory).unwrap_or_default(),
+                    browser::link_destination(&revision_root, &revision_cwd).unwrap_or(false),
+                )
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.revision != revision {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok((profiles, notes, embedded_links)) => {
+                        this.embedded_links = embedded_links;
+                        this.notes = notes;
+                        this.selected_note = None;
+                        this.profiles = profiles;
+                        this.profile = 0;
+                        this.ensure_page(cx);
+                        this.sync_address(cx);
+                    }
+                    Err(e) => {
+                        this.load_failed = true;
+                        this.pending_open = None;
+                        this.status = Some(format!("Browser profile could not be loaded; saved state has been retained: {e}"));
+                    }
+                }
+                if let Some((url, new_tab)) = this.pending_open.take() {
+                    this.open_url(&url, new_tab, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn selected_id(&self) -> Option<String> {
+        self.profiles
+            .get(self.profile)?
+            .tabs
+            .get(self.profiles[self.profile].selected)
+            .map(|t| t.id.clone())
+    }
+    fn current_page(&self) -> Option<Entity<page::Page>> {
+        if let Some(p) = &self.remote_page {
+            return Some(p.clone());
+        }
+        self.pages.get(&self.selected_id()?).cloned()
+    }
+    fn sync_address(&mut self, cx: &mut Context<Self>) {
+        self.address_edited = false;
+        if self.remote_page.is_some() {
+            return;
+        }
+        let profile = &self.profiles[self.profile];
+        let url = profile.tabs[profile.selected].url.clone();
+        self.address.update(cx, |i, cx| {
+            i.set_text(
+                if url == "about:blank" {
+                    String::new()
+                } else {
+                    url
+                },
+                cx,
+            )
+        });
+        let agent = profile.user_agent.clone();
+        self.user_agent.update(cx, |i, cx| i.set_text(agent, cx));
+        self.address_edited = false;
+    }
+    fn ensure_page(&mut self, cx: &mut Context<Self>) {
+        let profile = self.profiles[self.profile].clone();
+        for tab in &profile.tabs {
+            if self.pages.contains_key(&tab.id) {
+                continue;
+            }
+            let id = tab.id.clone();
+            let p = cx.new(|cx| {
+                page::Page::new(
+                    tab.clone(),
+                    profile.clone(),
+                    self.directory.join("downloads"),
+                    cx,
+                )
+            });
+            let events = cx.subscribe(&p, move |this, _, event: &page::Event, cx| {
+                this.page_event(&id, event, cx)
+            });
+            self.subscriptions.push(events);
+            self.pages.insert(tab.id.clone(), p);
+        }
+        self.set_visible(self.visible, cx);
+    }
+    fn page_event(&mut self, id: &str, event: &page::Event, cx: &mut Context<Self>) {
+        if id == "remote" && self.remote_page.is_none() {
+            return;
+        }
+        match event {
+            page::Event::Picked(capture) => self.add_capture(capture.clone(), cx),
+            page::Event::Loaded { url, title } => {
+                for profile in &mut self.profiles {
+                    if let Some(tab) = profile.tabs.iter_mut().find(|t| t.id == id) {
+                        tab.url = url.clone();
+                        tab.title = title.chars().take(180).collect();
+                        if !profile.history.contains(url) {
+                            profile.history.push(url.clone());
+                            if profile.history.len() > 300 {
+                                profile.history.remove(0);
+                            }
+                        }
+                        let scroll = tab.scroll;
+                        if let Some(page) = self.pages.get(id) {
+                            page.read(cx).eval(
+                                json!({"action":"restore","x":scroll[0],"y":scroll[1]}),
+                                |_| {},
+                            );
+                            page.read(cx)
+                                .eval(json!({"action":"mute","muted":tab.muted}), |_| {});
+                        }
+                    }
+                }
+                if self.selected_id().as_deref() == Some(id) {
+                    self.sync_address(cx);
+                    self.status = None;
+                }
+                self.save(cx);
+                if id == "remote" {
+                    self.address.update(cx, |i, cx| i.set_text(url.clone(), cx));
+                }
+            }
+            page::Event::Targets(status) => {
+                self.chromium_targets = status["chromeTargets"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                self.chromium_selected = status["chromeSelected"].as_str().map(str::to_owned);
+            }
+            page::Event::Failed(e) => self.status = Some(e.clone()),
+            page::Event::Popup(url) => {
+                self.new_tab(url, cx);
+            }
+            page::Event::Download { key, path, state } => {
+                if let Some(d) = self.downloads.iter_mut().find(|d| d.key == *key) {
+                    d.state = state.clone();
+                    if !path.as_os_str().is_empty() {
+                        d.path = path.clone();
+                    }
+                } else {
+                    self.downloads.push(Download {
+                        key: *key,
+                        path: path.clone(),
+                        state: state.clone(),
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+    fn save(&self, _: &App) {
+        if self.loading || self.load_failed {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&(&self.profiles, &self.notes)) else {
+            return;
+        };
+        if self
+            .save_snapshot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(directory, old)| directory == &self.directory && old == &bytes)
+        {
+            return;
+        }
+        if self
+            .save_queue
+            .send((
+                self.directory.clone(),
+                self.profiles.clone(),
+                self.notes.clone(),
+            ))
+            .is_ok()
+        {
+            *self.save_snapshot.borrow_mut() = Some((self.directory.clone(), bytes));
+        }
+    }
+    fn update_owner(&self, cx: &mut Context<Self>) {
+        let locked = self.active_lease().is_some() || self.tool_drag.is_some();
+        if let Some(p) = &self.remote_page {
+            p.update(cx, |p, _| p.lock(locked));
+        }
+        for p in self.pages.values() {
+            p.update(cx, |p, _| p.lock(locked));
+        }
+    }
+    pub(crate) fn open_url(&mut self, url: &str, new_tab: bool, cx: &mut Context<Self>) {
+        if self.load_failed {
+            self.status = Some("Reopen this Browser workspace after repairing the saved profile before opening links".into());
+            cx.notify();
+            return;
+        }
+        if self.loading {
+            self.pending_open = Some((url.to_owned(), new_tab));
+            return;
+        }
+        if self.active_lease().is_some() {
+            self.status = Some("Take control before opening a conversation link".into());
+            cx.notify();
+            return;
+        }
+        if self.chromium_engine.is_some() {
+            self.chromium_action(
+                json!({"action":if new_tab {"new-tab"}else{"navigate"},"url":url}),
+                cx,
+            );
+            return;
+        }
+        if let Some(remote) = self.remote_page.take() {
+            remote.read(cx).stop_remote();
+            self.remote_identity = None;
+            self.chromium_engine = None;
+            self.chromium_targets.clear();
+            self.chromium_selected = None;
+        }
+        if new_tab {
+            self.new_tab(url, cx);
+        } else {
+            self.navigate(url, cx);
+        }
+    }
+    fn navigate(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if self.active_lease().is_some() {
+            self.status = Some("An agent owns this page. Take control before navigating.".into());
+            cx.notify();
+            return;
+        }
+        self.address_edited = false;
+        match browser::address(raw) {
+            Ok(url) => {
+                if self.remote_page.is_none() {
+                    let profile = &mut self.profiles[self.profile];
+                    profile.tabs[profile.selected].url = url.clone();
+                    profile.tabs[profile.selected].scroll = [0., 0.];
+                }
+                if let Some(page) = self.current_page() {
+                    let result = page.update(cx, |page, _| page.navigate(&url));
+                    if let Err(e) = result {
+                        self.status = Some(e);
+                    }
+                }
+                self.save(cx);
+            }
+            Err(e) => self.status = Some(e),
+        }
+        cx.notify();
+    }
+    fn new_tab(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.profiles[self.profile].tabs.len() >= 30 {
+            self.status = Some("Open up to 30 tabs per profile".into());
+            return;
+        }
+        let tab = Tab {
+            url: browser::address(url).unwrap_or_else(|_| "about:blank".into()),
+            ..Default::default()
+        };
+        let p = &mut self.profiles[self.profile];
+        p.tabs.push(tab);
+        p.selected = p.tabs.len() - 1;
+        self.ensure_page(cx);
+        self.sync_address(cx);
+        self.save(cx);
+        cx.notify();
+    }
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let p = &mut self.profiles[self.profile];
+        if index >= p.tabs.len() {
+            return;
+        }
+        let closed = p.tabs.remove(index);
+        self.pages.remove(&closed.id);
+        p.closed.push(closed);
+        if p.closed.len() > 20 {
+            p.closed.remove(0);
+        }
+        if p.tabs.is_empty() {
+            p.tabs.push(Tab::default());
+        }
+        p.selected = p.selected.min(p.tabs.len() - 1);
+        self.ensure_page(cx);
+        self.sync_address(cx);
+        self.save(cx);
+        cx.notify();
+    }
+    fn active_lease(&self) -> Option<&str> {
+        self.lease
+            .as_ref()
+            .filter(|(_, deadline)| *deadline > Instant::now())
+            .map(|(owner, _)| owner.as_str())
+    }
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.update_owner(cx);
+        if !self.visible {
+            return;
+        }
+        if let Some(p) = self.current_page() {
+            let id = self.observation_id();
+            let revision = self.revision;
+            let app = cx.to_async();
+            let weak = cx.entity().downgrade();
+            p.read(cx).eval(json!({"action":"status"}), move |result| {
+                let _ = weak.update(&mut app.clone(), |this, cx| {
+                    if this.revision != revision || this.observation_id() != id {
+                        return;
+                    }
+                    if let Ok(v) = result {
+                        if let Some(tab) = this.profiles[this.profile]
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.id == id)
+                            && let Some(s) = v["scroll"].as_array()
+                        {
+                            tab.scroll = [
+                                s.first().and_then(Value::as_f64).unwrap_or(0.),
+                                s.get(1).and_then(Value::as_f64).unwrap_or(0.),
+                            ];
+                        }
+                        this.sounding.retain(|t| t != &id);
+                        if v["audio"] == true {
+                            this.sounding.push(id.clone());
+                        }
+                        if v["pick"].is_object() {
+                            this.add_capture(v["pick"].clone(), cx);
+                        }
+                        this.save(cx);
+                        if this.tools {
+                            this.refresh_tools(cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    }
+    fn observation_id(&self) -> String {
+        if self.remote_page.is_some() {
+            "remote".into()
+        } else {
+            self.selected_id().unwrap_or_default()
+        }
+    }
+    fn add_capture(&mut self, capture: Value, cx: &mut Context<Self>) {
+        let mut note = Annotation::new(&capture);
+        let id = note.id.clone();
+        let revision = self.revision;
+        let path = self
+            .directory
+            .join("captures")
+            .join(format!("{}.png", note.id));
+        note.screenshot = None;
+        self.notes.push(note);
+        self.selected_note = Some(self.notes.len() - 1);
+        self.picking = false;
+        self.tray = true;
+        self.sync_note(cx);
+        self.save(cx);
+        if let Some(p) = self.current_page() {
+            let app = cx.to_async();
+            let weak = cx.entity().downgrade();
+            p.read(cx).capture_element(path, &capture, move |r| {
+                let _ = weak.update(&mut app.clone(), |this, cx| {
+                    if this.revision != revision {
+                        return;
+                    }
+                    match r {
+                        Ok(path) => {
+                            if let Some(note) = this.notes.iter_mut().find(|n| n.id == id) {
+                                note.screenshot = Some(path);
+                                note.revision += 1;
+                            }
+                        }
+                        Err(error) => {
+                            this.status =
+                                Some(format!("Annotation kept without a screenshot: {error}"))
+                        }
+                    }
+                    this.save(cx);
+                    cx.notify();
+                });
+            });
+        }
+    }
+    fn sync_note(&mut self, cx: &mut Context<Self>) {
+        let note = self.selected_note.and_then(|i| self.notes.get(i));
+        let text = note.map(|n| n.note.clone()).unwrap_or_default();
+        let intent = note
+            .map(|n| n.intent.clone())
+            .unwrap_or_else(|| "Change".into());
+        self.note.update(cx, |i, cx| i.set_text(text, cx));
+        self.intent.update(cx, |i, cx| i.set_text(intent, cx));
+    }
+    fn refresh_tools(&mut self, cx: &mut Context<Self>) {
+        let action = match self.tool_tab {
+            0 => "console",
+            1 => "network",
+            _ => "snapshot",
+        };
+        let Some(page) = self.current_page() else {
+            return;
+        };
+        let app = cx.to_async();
+        let weak = cx.entity().downgrade();
+        let revision = self.revision;
+        let observed = self.observation_id();
+        page.read(cx).eval(json!({"action":action}), move |r| {
+            let _ = weak.update(&mut app.clone(), |this, cx| {
+                if this.revision != revision || this.observation_id() != observed {
+                    return;
+                }
+                if let Ok(v) = r {
+                    this.tool_data = v;
+                }
+                cx.notify();
+            });
+        });
+    }
+    fn enable_bridge(&mut self, cx: &mut Context<Self>) {
+        if self.bridge.take().is_some() {
+            self.bridge_task = None;
+            self.lease = None;
+            self.status = Some("Agent access disabled".into());
+            cx.notify();
+            return;
+        }
+        match browser::Bridge::start(&self.directory) {
+            Ok(bridge) => {
+                let rx = bridge.calls.clone();
+                self.bridge = Some(bridge);
+                self.bridge_task = Some(cx.spawn(async move |this, cx| {
+                    while let Ok(call) = rx.recv().await {
+                        if this
+                            .update(cx, |this, cx| this.execute(call.input, call.reply, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+                self.status=Some("Local agent access enabled. Copy the browser command to use this project profile.".into());
+            }
+            Err(e) => self.status = Some(e),
+        }
+        cx.notify();
+    }
+    fn execute(
+        &mut self,
+        input: Value,
+        reply: std::sync::mpsc::Sender<Result<Value, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let action = input["action"].as_str().unwrap_or_default();
+        if action == "tabs" {
+            if self.chromium_engine.is_some() {
+                if let Some(p) = self.current_page() {
+                    p.read(cx).eval(json!({"action":"tabs"}), move |r| {
+                        let _ = reply.send(r);
+                    });
+                }
+                return;
+            }
+            if self.remote_page.is_some() {
+                let _=reply.send(Ok(json!({"tabs":[{"id":"remote","url":self.address.read(cx).content.to_string(),"title":"Remote browser"}],"selected":"remote","network":"remote","owner":self.active_lease()})));
+                return;
+            }
+            let _=reply.send(Ok(json!({"tabs":self.profiles[self.profile].tabs,"selected":self.selected_id(),"owner":self.active_lease()})));
+            return;
+        }
+        let owner = input["owner"].as_str().unwrap_or_default();
+        if action == "claim" {
+            if owner.is_empty() || owner.len() > 128 {
+                let _ = reply.send(Err("Provide an owner name up to 128 bytes".into()));
+                return;
+            }
+            if self.active_lease().is_some_and(|v| v != owner) {
+                let _ = reply.send(Err("Another worker owns this page".into()));
+                return;
+            }
+            self.lease = Some((owner.into(), Instant::now() + Duration::from_secs(60)));
+            self.update_owner(cx);
+            let _ = reply.send(Ok(json!({"owner":owner,"leaseSeconds":60})));
+            cx.notify();
+            return;
+        }
+        if action == "release" {
+            if self.active_lease() == Some(owner) {
+                self.lease = None;
+                self.update_owner(cx);
+            }
+            let _ = reply.send(Ok(json!({"released":true})));
+            cx.notify();
+            return;
+        }
+        let mutation = matches!(
+            action,
+            "open"
+                | "close"
+                | "navigate"
+                | "click"
+                | "type"
+                | "select"
+                | "scroll"
+                | "back"
+                | "forward"
+                | "reload"
+                | "pick"
+                | "new-tab"
+                | "close-tab"
+                | "select-tab"
+        );
+        if mutation {
+            if owner.is_empty() || self.active_lease() != Some(owner) {
+                let _ = reply.send(Err(
+                    "Claim this page with an owner before changing it".into()
+                ));
+                return;
+            }
+            self.lease = Some((owner.into(), Instant::now() + Duration::from_secs(60)));
+        }
+        if let Some(id) = input["tab"].as_str() {
+            if self.active_lease().is_some_and(|current| current != owner) {
+                let _ = reply.send(Err("Another worker owns the visible page".into()));
+                return;
+            }
+            if self.remote_page.is_some() {
+                if self.chromium_engine.is_some() {
+                    if self.chromium_selected.as_deref() != Some(id) {
+                        let _ = reply.send(Err(
+                            "Select the Chromium page first with select-tab and target".into(),
+                        ));
+                        return;
+                    }
+                } else if id != "remote" {
+                    let _ = reply.send(Err(
+                        "Disconnect remote browsing before selecting a local tab".into(),
+                    ));
+                    return;
+                }
+            } else {
+                if let Some(index) = self.profiles[self.profile]
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == id)
+                {
+                    self.profiles[self.profile].selected = index;
+                    self.ensure_page(cx);
+                    self.sync_address(cx);
+                } else {
+                    let _ = reply.send(Err("Unknown browser tab".into()));
+                    return;
+                }
+            }
+        }
+        if self.chromium_engine.is_some() && matches!(action, "open" | "close") {
+            let command = if action == "open" {
+                json!({"action":"new-tab","url":input["url"]})
+            } else {
+                json!({"action":"close-tab","target":input["tab"]})
+            };
+            if let Some(p) = self.current_page() {
+                p.read(cx).eval(command, move |r| {
+                    let _ = reply.send(r);
+                });
+            }
+            return;
+        }
+        if self.remote_page.is_some() && matches!(action, "open" | "close") {
+            let _=reply.send(Err("Remote browsing controls one connected target. Disconnect it to open or close local tabs.".into()));
+            return;
+        }
+        if self.pending >= 4 {
+            let _ = reply.send(Err("Browser has four pending operations".into()));
+            return;
+        }
+        match action {
+            "open" => {
+                self.new_tab(input["url"].as_str().unwrap_or("about:blank"), cx);
+                let _ = reply.send(Ok(json!({"tab":self.selected_id()})));
+            }
+            "close" => {
+                let selected = self.profiles[self.profile].selected;
+                self.close_tab(selected, cx);
+                let _ = reply.send(Ok(json!({"closed":true})));
+            }
+            "navigate" => {
+                let url = browser::address(input["url"].as_str().unwrap_or_default());
+                let result = url.and_then(|url| {
+                    self.current_page()
+                        .ok_or("No browser page".to_owned())?
+                        .update(cx, |p, _| p.navigate(&url))?;
+                    // The blank native start surface is driven by this same
+                    // model, including agent navigation before WebKit mounts.
+                    if self.remote_page.is_none() {
+                        let profile = &mut self.profiles[self.profile];
+                        profile.tabs[profile.selected].url = url.clone();
+                        profile.tabs[profile.selected].scroll = [0., 0.];
+                    }
+                    Ok(json!({"url":url}))
+                });
+                let _ = reply.send(result);
+            }
+            "back" | "forward" | "reload" => {
+                if let Some(p) = self.current_page() {
+                    p.read(cx).navigation(action);
+                }
+                let _ = reply.send(Ok(json!({"started":true})));
+            }
+            "screenshot" | "pdf" => {
+                let Some(p) = self.current_page() else {
+                    let _ = reply.send(Err("No browser page".into()));
+                    return;
+                };
+                let path = self.directory.join("captures").join(format!(
+                    "{}-{}.{}",
+                    action,
+                    monocode_core::mono::new_id(),
+                    if action == "pdf" { "pdf" } else { "png" }
+                ));
+                p.read(cx).capture(path, action == "pdf", move |r| {
+                    let _ = reply.send(r.map(|p| json!({"path":p.to_string_lossy()})));
+                });
+            }
+            "snapshot" | "click" | "type" | "select" | "scroll" | "wait" | "console"
+            | "network" | "pick" => {
+                let Some(p) = self.current_page() else {
+                    let _ = reply.send(Err("No browser page".into()));
+                    return;
+                };
+                self.pending += 1;
+                let app = cx.to_async();
+                let weak = cx.entity().downgrade();
+                let wait = action == "wait";
+                if wait {
+                    self.wait_for(input, p, reply, cx);
+                    return;
+                }
+                p.read(cx).eval(input, move |r| {
+                    let _ = reply.send(r);
+                    let _ = weak.update(&mut app.clone(), |this, cx| {
+                        this.pending = this.pending.saturating_sub(1);
+                        cx.notify();
+                    });
+                });
+            }
+            _ => {
+                let _ = reply.send(Err("Unknown browser action".into()));
+            }
+        }
+        cx.notify();
+    }
+    fn wait_for(
+        &mut self,
+        input: Value,
+        page: Entity<page::Page>,
+        reply: std::sync::mpsc::Sender<Result<Value, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.automation_generation;
+        cx.spawn(async move |this, cx| {
+            let start = Instant::now();
+            loop {
+                if this
+                    .update(cx, |this, _| this.automation_generation != generation)
+                    .unwrap_or(true)
+                {
+                    let _ = reply.send(Err("Browser operation stopped".into()));
+                    break;
+                }
+                let (tx, rx) = async_channel::bounded(1);
+                let input = input.clone();
+                page.update(cx, |p, _| {
+                    p.eval(input, move |r| {
+                        let _ = tx.try_send(r);
+                    })
+                });
+                let result = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err("Browser script cancelled".into()));
+                if result.is_ok() || start.elapsed() > Duration::from_secs(30) {
+                    let _ = reply.send(result);
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.pending = this.pending.saturating_sub(1);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn import_cookies(&mut self, cx: &mut Context<Self>) {
+        if self.active_lease().is_some() || self.remote_page.is_some() {
+            self.status = Some("Take control of a local profile before importing cookies".into());
+            cx.notify();
+            return;
+        }
+        let directory = self.directory.clone();
+        let profile = self.profiles[self.profile].id.clone();
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import JSON or Netscape cookies (Google sign-in excluded)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let work = cx
+                .background_executor()
+                .spawn(async move { cookies::parse(&monocode_core::documents::read(&path)?) });
+            let r = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.directory != directory
+                    || this.profiles[this.profile].id != profile
+                    || this.active_lease().is_some()
+                    || this.remote_page.is_some()
+                {
+                    return;
+                }
+                match r {
+                    Ok(cookies) => {
+                        let Some(p) = this.current_page() else {
+                            return;
+                        };
+                        let app = cx.to_async();
+                        let weak = cx.entity().downgrade();
+                        p.read(cx).cookie_import(cookies, false, move |r| {
+                            let _ = weak.update(&mut app.clone(), |this, cx| {
+                                this.status = Some(match r {
+                                    Ok(n) => format!(
+                                        "Imported {n} cookies; Google sign-in cookies excluded"
+                                    ),
+                                    Err(e) => e,
+                                });
+                                cx.notify();
+                            });
+                        });
+                    }
+                    Err(e) => this.status = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn chromium_action(&mut self, action: Value, cx: &mut Context<Self>) {
+        let Some(page) = self.current_page() else {
+            return;
+        };
+        let app = cx.to_async();
+        let weak = cx.weak_entity();
+        page.read(cx).eval(action, move |result| {
+            let _ = weak.update(&mut app.clone(), |this, cx| {
+                if let Err(e) = result {
+                    this.status = Some(e);
+                }
+                cx.notify();
+            });
+        });
+    }
+    fn start_chromium(&mut self, cx: &mut Context<Self>) {
+        if self.active_lease().is_some() {
+            self.status = Some("Take control before changing browser engines".into());
+            cx.notify();
+            return;
+        }
+        if self.chromium_engine.is_some() {
+            if let Some(page) = self.remote_page.take() {
+                page.read(cx).stop_remote();
+            }
+            self.chromium_engine = None;
+            self.remote_identity = None;
+            self.chromium_targets.clear();
+            self.chromium_selected = None;
+            self.set_visible(self.visible, cx);
+            self.sync_address(cx);
+            self.status = Some("Chromium stopped. WebKit profile restored.".into());
+            cx.notify();
+            return;
+        }
+        if self.chromium_starting {
+            return;
+        }
+        self.chromium_starting = true;
+        let directory = self.directory.clone();
+        let profile = self.profiles[self.profile].id.clone();
+        let generation = self.automation_generation;
+        let initial = self.profiles[self.profile].tabs[self.profiles[self.profile].selected]
+            .url
+            .clone();
+        let task_directory = directory.clone();
+        let task_profile = profile.clone();
+        let work = cx.background_executor().spawn(async move {
+            browser::chromium::Engine::start(&task_directory, &task_profile, &initial)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.directory != directory
+                    || this.profiles[this.profile].id != profile
+                    || this.automation_generation != generation
+                    || this.active_lease().is_some()
+                {
+                    return;
+                }
+                this.chromium_starting = false;
+                match result {
+                    Ok(engine) => {
+                        if let Some(page) = this.remote_page.take() {
+                            page.read(cx).stop_remote();
+                        }
+                        this.attach_remote(
+                            &engine.endpoint,
+                            "Local Chromium · extensions".into(),
+                            cx,
+                        );
+                        this.chromium_engine = Some(engine);
+                        this.status =
+                            Some("Chromium extension mode is starting in this profile.".into());
+                    }
+                    Err(error) => this.status = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn install_chromium_extension(&mut self, cx: &mut Context<Self>) {
+        if self.active_lease().is_some() || self.chromium_engine.is_some() || self.chromium_starting
+        {
+            self.status =
+                Some("Stop Chromium and take control before installing an extension".into());
+            cx.notify();
+            return;
+        }
+        let directory = self.directory.clone();
+        let profile = self.profiles[self.profile].id.clone();
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select unpacked Chrome extension".into()),
+        });
+        cx.spawn(async move|this,cx|{
+            let Ok(Ok(Some(paths)))=picker.await else{return;};let Some(path)=paths.into_iter().next()else{return;};
+            let task_path=path.clone();let review=cx.background_executor().spawn(async move{browser::chromium::review(&task_path)}).await;
+            let review=match review{Ok(v)=>v,Err(e)=>{let _=this.update(cx,|this,cx|{this.status=Some(e);cx.notify();});return;}};
+            let permissions=["permissions","host_permissions","optional_permissions","optional_host_permissions"].into_iter().flat_map(|key|review[key].as_array().into_iter().flatten()).filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+            let text=format!("{}\nRequested permissions and hosts: {}\nExtension code runs inside this profile's Chromium browser. Install only extensions you trust.",review["name"].as_str().unwrap_or("Chrome extension"),if permissions.is_empty(){"None declared"}else{&permissions});
+            let prompt=this.update_in(cx,|this,window,cx|{
+                if this.directory!=directory||this.profiles[this.profile].id!=profile||this.active_lease().is_some(){return None;}
+                Some(window.prompt(gpui::PromptLevel::Warning,"Install Chrome extension?",Some(&text),&["Install","Cancel"],cx))
+            });let Ok(Some(prompt))=prompt else{return;};if !matches!(prompt.await,Ok(0)){return;}
+            if this.update(cx,|this,_|this.directory==directory&&this.profiles[this.profile].id==profile&&this.active_lease().is_none()&&this.chromium_engine.is_none()).ok()!=Some(true){return;}
+            let task_directory=directory.clone();let task_profile=profile.clone();
+            let result=cx.background_executor().spawn(async move{browser::chromium::install_reviewed(&task_directory,&task_profile,&path,Some(&review))}).await;
+            let _=this.update(cx,|this,cx|{if this.directory!=directory||this.profiles[this.profile].id!=profile{return;}this.status=Some(match result{Ok(e)=>format!("Installed {}. Start Chromium extension mode to run it.",e.name),Err(e)=>e});cx.notify();});
+        }).detach();
+    }
+    fn install_extension(&mut self, cx: &mut Context<Self>) {
+        if self.active_lease().is_some() || self.remote_page.is_some() {
+            self.status =
+                Some("Take control of a local profile before installing extensions".into());
+            cx.notify();
+            return;
+        }
+        let directory = self.directory.clone();
+        let profile = self.profiles[self.profile].id.clone();
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Install unpacked content-script extension".into()),
+        });
+        cx.spawn(async move|this,cx|{
+            let Ok(Ok(Some(paths)))=picker.await else{return;};let Some(path)=paths.into_iter().next()else{return;};
+            let work=cx.background_executor().spawn(async move{browser::install_extension(&path)});let result=work.await;
+            let _=this.update(cx,|this,cx|{
+                if this.directory!=directory||this.profiles[this.profile].id!=profile||this.active_lease().is_some()||this.remote_page.is_some(){return;}
+                match result{Ok(extension)=>{this.profiles[this.profile].extensions.push(extension);this.pages.clear();this.subscriptions.clear();this.ensure_page(cx);this.save(cx);this.status=Some("Content scripts installed for this profile. Chrome APIs and background workers are not supported by WebKit.".into());},Err(e)=>this.status=Some(e)}cx.notify();
+            });
+        }).detach();
+    }
+    fn send_notes(&mut self, cx: &mut Context<Self>) {
+        if !self.sending.is_empty() {
+            return;
+        }
+        if self.notes.is_empty() {
+            self.status = Some("Pick an element before sending annotations".into());
+            return;
+        }
+        self.sending = self
+            .notes
+            .iter()
+            .map(|n| (n.id.clone(), n.revision))
+            .collect();
+        let payload = browser::annotations_text(&self.notes, self.detail);
+        let paths = self
+            .notes
+            .iter()
+            .flat_map(|n| n.screenshot.iter().chain(n.images.iter()))
+            .cloned()
+            .collect();
+        cx.emit(Event::Annotation { payload, paths });
+        cx.notify();
+    }
+    fn paste_image(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.selected_note else {
+            return;
+        };
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            return;
+        };
+        let entries = clipboard.entries;
+        let directory = self.directory.join("captures");
+        let work = cx.background_executor().spawn(async move {
+            std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            let mut paths = Vec::new();
+            for entry in entries {
+                match entry {
+                    gpui::ClipboardEntry::Image(image) => {
+                        if image.bytes().len() > 10 * 1024 * 1024 {
+                            return Err("Pasted image exceeds 10 MB".into());
+                        }
+                        let path = directory.join(format!(
+                            "annotation-{}.{}",
+                            monocode_core::mono::new_id(),
+                            image.format().extension()
+                        ));
+                        std::fs::write(&path, image.bytes()).map_err(|e| e.to_string())?;
+                        paths.push(path);
+                    }
+                    gpui::ClipboardEntry::ExternalPaths(p) => {
+                        for path in p.paths() {
+                            if monocode_core::composer::image_mime(path).is_some() {
+                                paths.push(path.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, String>(paths)
+        });
+        let id = self.notes[at].id.clone();
+        cx.spawn(async move |this, cx| {
+            let r = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(paths) => {
+                        if let Some(n) = this.notes.iter_mut().find(|n| n.id == id) {
+                            n.images.extend(paths);
+                            n.revision += 1;
+                        }
+                    }
+                    Err(e) => this.status = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+struct BrowserTooltip(&'static str);
+impl gpui::Render for BrowserTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(background_base())
+            .border_1()
+            .border_color(content(0.18))
+            .text_size(px(11.))
+            .text_color(content(0.9))
+            .child(self.0)
+    }
+}
+fn browser_icon(
+    id: &'static str,
+    label: &'static str,
+    path: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button(id, label, path)
+        .size(px(28.))
+        .active(|d| d.bg(content(0.14)))
+        .tooltip(move |_, cx| cx.new(|_| BrowserTooltip(label)).into())
+}
+fn tab_close(id: impl Into<gpui::ElementId>, selected: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label("Close browser tab")
+        .cursor_pointer()
+        .flex_shrink_0()
+        .size(px(20.))
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(content(0.55))
+        .opacity(if selected { 1. } else { 0. })
+        .group_hover("browser-tab", |d| d.opacity(1.))
+        .hover(|d| d.bg(content(0.1)).text_color(content(1.)))
+        .active(|d| d.bg(content(0.16)))
+        .child(icon("close", 12.))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+impl Browser {
+    pub(crate) fn background_status(&self) -> String {
+        if self.chromium_starting {
+            "Chromium · Starting"
+        } else if self.chromium_engine.is_some() {
+            "Chromium extensions · Running"
+        } else if self.remote_page.is_some() {
+            "Remote browser · Connected"
+        } else if self.loading {
+            "WebKit · Loading"
+        } else {
+            "WebKit · Session active"
+        }
+        .into()
+    }
+}
+fn control(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .cursor_pointer()
+        .h(px(24.))
+        .px_2()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .text_size(px(11.))
+        .text_color(content(0.6))
+        .border_1()
+        .border_color(content(0.))
+        .hover(|d| {
+            d.bg(content(0.08))
+                .border_color(content(0.1))
+                .text_color(content(1.))
+        })
+        .active(|d| d.bg(content(0.13)).text_color(content(1.)))
+        .child(label)
+}
+impl gpui::Render for Browser {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let reduced = cx.reduce_motion();
+        let (more_progress, more_moving) = self.more_motion.sample(self.more_open, now, reduced);
+        let (find_progress, find_moving) = self.find_motion.sample(self.find_open, now, reduced);
+        let (settings_progress, settings_moving) =
+            self.settings_motion.sample(self.settings, now, reduced);
+        let (tray_progress, tray_moving) = self.tray_motion.sample(self.tray, now, reduced);
+        let (tools_progress, tools_moving) = self.tools_motion.sample(self.tools, now, reduced);
+        if more_moving || find_moving || settings_moving || tray_moving || tools_moving {
+            window.request_animation_frame();
+        }
+        let available = self.bounds.get().map_or((560., 600.), |b| {
+            (b.size.width.as_f32(), b.size.height.as_f32())
+        });
+        let narrow = available.0 < 640.;
+        let settings_height = (available.1 * 0.58).clamp(180., 360.);
+        let tray_extent = if narrow {
+            (available.1 * 0.45).clamp(180., 300.)
+        } else {
+            (available.0 * 0.38).clamp(260., 320.)
+        };
+        let profile = self.profiles[self.profile].clone();
+        let viewport = if self.remote_page.is_some() {
+            self.remote_viewport
+        } else {
+            profile.viewport
+        };
+        let muted = if self.remote_page.is_some() {
+            self.remote_muted
+        } else {
+            profile.tabs[profile.selected].muted
+        };
+        let lease = self.active_lease().map(str::to_owned);
+        let mut tabs = div()
+            .id("browser-tabs")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(content(0.08))
+            .overflow_hidden();
+        if self.chromium_engine.is_some() {
+            for (i, tab) in self
+                .chromium_targets
+                .iter()
+                .filter(|t| t["type"] == "page")
+                .enumerate()
+            {
+                let target = tab["targetId"].as_str().unwrap_or_default().to_owned();
+                let selected = self.chromium_selected.as_ref() == Some(&target);
+                let close_target = target.clone();
+                let title = tab["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Chromium tab")
+                    .to_owned();
+                tabs =
+                    tabs.child(
+                        div()
+                            .group("browser-tab")
+                            .flex()
+                            .items_center()
+                            .h(px(28.))
+                            .min_w_0()
+                            .max_w(px(200.))
+                            .rounded_md()
+                            .when(selected, |d| d.bg(content(0.08)))
+                            .child(
+                                control(("chromium-tab", i), title)
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.active_lease().is_none() {
+                                            this.chromium_action(
+                                                json!({"action":"select-tab","target":target}),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(tab_close(("chromium-close", i), selected).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.active_lease().is_none() {
+                                        this.chromium_action(
+                                            json!({"action":"close-tab","target":close_target}),
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )),
+                    );
+            }
+        }
+        for (i, tab) in profile
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|_| self.chromium_engine.is_none())
+        {
+            let title = if tab.title.is_empty() {
+                "New tab"
+            } else {
+                &tab.title
+            };
+            tabs = tabs.child(
+                div()
+                    .id(("browser-tab", i))
+                    .group("browser-tab")
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .max_w(px(200.))
+                    .rounded_md()
+                    .when(i == profile.selected, |d| d.bg(content(0.08)))
+                    .child(
+                        control(("browser-select", i), title.to_owned())
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.active_lease().is_some() {
+                                    return;
+                                }
+                                if let Some(remote) = this.remote_page.take() {
+                                    remote.read(cx).stop_remote();
+                                    this.remote_identity = None;
+                                    this.chromium_engine = None;
+                                    this.chromium_targets.clear();
+                                    this.chromium_selected = None;
+                                }
+                                this.profiles[this.profile].selected = i;
+                                this.ensure_page(cx);
+                                this.sync_address(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        tab_close(("browser-close", i), i == profile.selected).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if this.active_lease().is_none() {
+                                    this.close_tab(i, cx);
+                                }
+                            }),
+                        ),
+                    ),
+            );
+        }
+        tabs = tabs
+            .child(
+                browser_icon("browser-new", "New browser tab", "plus").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if this.active_lease().is_some() {
+                            return;
+                        }
+                        if this.chromium_engine.is_some() {
+                            this.chromium_action(
+                                json!({"action":"new-tab","url":"about:blank"}),
+                                cx,
+                            );
+                            window.focus(&this.address.focus_handle(cx), cx);
+                            return;
+                        }
+                        if let Some(remote) = this.remote_page.take() {
+                            remote.read(cx).stop_remote();
+                            this.remote_identity = None;
+                            this.chromium_engine = None;
+                            this.chromium_targets.clear();
+                            this.chromium_selected = None;
+                        }
+                        this.new_tab("about:blank", cx);
+                        window.focus(&this.address.focus_handle(cx), cx);
+                    },
+                )),
+            )
+            .child(
+                browser_icon("browser-reopen", "Reopen closed tab", "rotate-ccw").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if this.active_lease().is_some() {
+                            return;
+                        }
+                        if this.chromium_engine.is_some() {
+                            this.status = Some(
+                                "Reopen applies to WebKit tabs. Chromium tabs are listed above."
+                                    .into(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(tab) = this.profiles[this.profile].closed.pop() {
+                            let p = &mut this.profiles[this.profile];
+                            p.tabs.push(tab);
+                            p.selected = p.tabs.len() - 1;
+                            this.ensure_page(cx);
+                            this.sync_address(cx);
+                            this.save(cx);
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+        let mut toolbar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(content(0.08));
+        for (id, label, glyph, action) in [
+            ("browser-back", "Back", "chevron-left", "back"),
+            ("browser-forward", "Forward", "chevron-right", "forward"),
+            ("browser-reload", "Reload page", "refresh-cw", "reload"),
+        ] {
+            toolbar = toolbar.child(browser_icon(id, label, glyph).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if this.active_lease().is_some() {
+                        this.status =
+                            Some("Take control before navigating an agent-owned page".into());
+                        return;
+                    }
+                    if let Some(p) = this.current_page() {
+                        p.read(cx).navigation(action);
+                    }
+                },
+            )));
+        }
+        toolbar = toolbar
+            .child(
+                div()
+                    .id("browser-address-bar")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .h(px(34.))
+                    .px_2()
+                    .rounded_lg()
+                    .bg(content(0.04))
+                    .border_1()
+                    .border_color(if self.address.focus_handle(cx).is_focused(window) {
+                        accent_color().opacity(0.7)
+                    } else {
+                        content(0.1)
+                    })
+                    .child(icon("globe", 14.))
+                    .child(div().flex_1().min_w_0().ml_2().child(self.address.clone())),
+            )
+            .child(
+                browser_icon(
+                    "browser-external",
+                    "Open in default browser",
+                    "external-link",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let p = &this.profiles[this.profile];
+                    let url = &p.tabs[p.selected].url;
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        cx.open_url(url);
+                    }
+                })),
+            )
+            .child(
+                browser_icon("browser-find", "Find on page", "search").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.find_open = !this.find_open;
+                        if this.find_open {
+                            window.focus(&this.find.focus_handle(cx), cx);
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                browser_icon(
+                    "browser-design-pick",
+                    "Pick element for Design Mode",
+                    "cursor.svg",
+                )
+                .when(self.picking, |d| d.bg(accent_color().opacity(0.15)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.picking = !this.picking;
+                    if let Some(page) = this.current_page() {
+                        page.read(cx)
+                            .eval(json!({"action":"pick","enabled":this.picking}), |_| {});
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                browser_icon("browser-more", "More browser controls", "more-horizontal")
+                    .when(self.more_open, |d| d.bg(content(0.1)))
+                    .child(self.more_anchor.probe())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.more_open = !this.more_open;
+                        cx.notify();
+                    })),
+            );
+        let mut actions = div()
+            .id("browser-more-actions")
+            .debug_selector(|| "browser-more-actions".into())
+            .flex()
+            .flex_col()
+            .items_stretch()
+            .gap_1()
+            .p_2();
+        actions = actions
+            .child(control("browser-settings", "Profiles & extensions").on_click(cx.listener(|this, _, _, cx| {
+                this.settings = !this.settings;
+                this.more_open = false;
+                cx.notify();
+            })))
+            .child(control("browser-hard-reload", "Reload origin").on_click(cx.listener(|this, _, _, cx| {
+                if this.active_lease().is_none() && let Some(page) = this.current_page() {
+                    page.read(cx).navigation("hard-reload");
+                }
+            })))
+            .when(self.chromium_engine.is_some(),|d|d.child(div().text_size(px(11.)).text_color(content(0.6)).child("Chromium · extensions enabled")))
+            .child(
+                control(
+                    "browser-pick",
+                    if self.picking {
+                        "Cancel pick"
+                    } else {
+                        "Pick element"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.picking = !this.picking;
+                    if let Some(p) = this.current_page() {
+                        p.read(cx)
+                            .eval(json!({"action":"pick","enabled":this.picking}), |_| {});
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                control(
+                    "browser-annotations",
+                    format!("Annotations {}", self.notes.len()),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tray = !this.tray;
+                    this.more_open = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                control("browser-tools", "DevTools").on_click(cx.listener(|this, _, _, cx| {
+                    this.tools = !this.tools;
+                    this.more_open = false;
+                    this.refresh_tools(cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                control(
+                    "browser-viewport",
+                    if viewport == 0 {
+                        "Desktop"
+                    } else {
+                        "Phone"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.active_lease().is_some(){return;}
+                    if let Some(page)=&this.remote_page{this.remote_viewport=if this.remote_viewport==0{390}else{0};page.read(cx).eval(json!({"action":"viewport","width":if this.remote_viewport==0{1280}else{this.remote_viewport},"height":800}),|_|{});cx.notify();return;}
+                    let p = &mut this.profiles[this.profile];
+                    p.viewport = if p.viewport == 0 { 390 } else { 0 };
+                    this.save(cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                control(
+                    "browser-mute",
+                    if muted {
+                        "Unmute"
+                    } else {
+                        "Mute"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.active_lease().is_some(){return;}
+                    if let Some(page)=&this.remote_page{this.remote_muted = !this.remote_muted;page.read(cx).eval(json!({"action":"mute","muted":this.remote_muted}),|_|{});cx.notify();return;}
+                    let p = &mut this.profiles[this.profile];
+                    p.tabs[p.selected].muted = !p.tabs[p.selected].muted;
+                    let muted = p.tabs[p.selected].muted;
+                    if let Some(page) = this.current_page() {
+                        page.read(cx)
+                            .eval(json!({"action":"mute","muted":muted}), |_| {});
+                    }
+                    this.save(cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                control(
+                    "browser-agent",
+                    if self.bridge.is_some() {
+                        "Agent access on"
+                    } else {
+                        "Agent access"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.enable_bridge(cx))),
+            );
+        if let Some(owner) = lease {
+            actions = actions
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(accent_color())
+                        .child(format!("● {owner}")),
+                )
+                .child(
+                    control("browser-take-control", "Take control").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.lease = None;
+                            this.automation_generation += 1;
+                            this.update_owner(cx);
+                            this.status = Some("You control the browser".into());
+                            cx.notify();
+                        },
+                    )),
+                );
+        }
+        if !self.more_open && self.active_lease().is_some() {
+            toolbar = toolbar.child(
+                browser_icon(
+                    "browser-owner",
+                    "Browser agent access and ownership",
+                    "shield",
+                )
+                .text_color(accent_color())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.more_open = true;
+                    cx.notify();
+                })),
+            );
+        }
+        if !self.more_open && !self.notes.is_empty() {
+            toolbar = toolbar.child(
+                browser_icon(
+                    "browser-open-annotations",
+                    "Open Design Mode annotations",
+                    "note",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tray = !this.tray;
+                    cx.notify();
+                })),
+            );
+        }
+        let blank =
+            self.remote_page.is_none() && profile.tabs[profile.selected].url == "about:blank";
+        if let Some(page) = self.current_page().filter(|_| self.remote_page.is_none()) {
+            page.update(cx, |page, _| {
+                page.visible(self.visible && self.presented && !blank)
+            });
+        }
+        let content_view = if blank || self.current_page().is_none() {
+            div().id("browser-start-page").debug_selector(||"browser-start-page".into()).size_full()
+                .flex().flex_col().justify_center().items_center().gap_3().p_6()
+                .child(div().size(px(44.)).rounded_lg().bg(content(0.04)).flex().items_center().justify_center().child(icon("globe",22.).text_color(content(0.5))))
+                .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(content(0.85)).child(if self.loading {"Opening browser"}else{"Browse alongside your work"}))
+                .child(div().max_w(px(280.)).text_center().text_size(px(12.)).line_height(px(18.)).text_color(content(0.5)).child("Enter a website or search in the address bar. Your tabs stay in this workspace."))
+                .child(control("browser-start-address","Enter address").on_click(cx.listener(|this,_,window,cx|window.focus(&this.address.focus_handle(cx),cx))))
+                .into_any_element()
+        } else {
+            self.current_page().unwrap().into_any_element()
+        };
+        if let Some(identity) = &self.remote_identity {
+            actions=actions.child(div().text_size(px(11.)).text_color(accent_color()).child(format!("Remote network: {identity}"))).child(control("remote-disconnect","Disconnect").on_click(cx.listener(|this,_,_,cx|this.connect_remote(cx)))).child(div().w(px(220.)).child(self.remote_text.clone())).child(control("remote-send-text","Type").on_click(cx.listener(|this,_,_,cx|{if this.active_lease().is_some(){return;}
+ if let Some(p)=&this.remote_page{p.read(cx).eval(json!({"action":"insert-text","text":this.remote_text.read(cx).content.to_string()}),|_|{});}}))).child(control("remote-enter","Enter").on_click(cx.listener(|this,_,_,cx|{if this.active_lease().is_some(){return;}
+ if let Some(p)=&this.remote_page{p.read(cx).eval(json!({"action":"key","key":"Enter"}),|_|{});}})));
+        }
+        let body = div()
+            .id("browser-content-area")
+            .debug_selector(|| "browser-content-area".into())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .when(narrow, |d| d.flex_col())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(!narrow, |d| d.h_full())
+                    .flex()
+                    .justify_center()
+                    .bg(content(0.02))
+                    .child(
+                        div()
+                            .h_full()
+                            .when(viewport > 0, |d| d.w(px(viewport as f32)).max_w_full())
+                            .when(viewport == 0, |d| d.w_full())
+                            .child(content_view),
+                    ),
+            )
+            .when(tray_progress > 0., |d| {
+                d.child(
+                    div()
+                        .id("browser-annotation-drawer")
+                        .debug_selector(|| "browser-annotation-drawer".into())
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .opacity(tray_progress)
+                        .when(narrow, |d| d.w_full().h(px(tray_extent * tray_progress)))
+                        .when(!narrow, |d| d.h_full().w(px(tray_extent * tray_progress)))
+                        .child(
+                            div()
+                                .when(narrow, |d| d.h(px(tray_extent)).w_full())
+                                .when(!narrow, |d| d.w(px(tray_extent)).h_full())
+                                .child(self.annotation_tray(cx)),
+                        ),
+                )
+            });
+        let mut root = div()
+            .id("browser-workspace")
+            .debug_selector(|| "browser-workspace".into())
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(background_base())
+            .child(self.bounds.layout_probe())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && (this.more_open || this.find_open || this.settings || this.tray)
+                {
+                    if this.more_open {
+                        this.more_open = false;
+                    } else if this.find_open {
+                        this.find_open = false;
+                    } else if this.settings {
+                        this.settings = false;
+                    } else {
+                        this.tray = false;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if let Some((start, height)) = this.tool_drag {
+                    if event.pressed_button == Some(gpui::MouseButton::Left) {
+                        this.tool_height =
+                            (height + (start - event.position.y).as_f32()).clamp(120., 640.);
+                    } else {
+                        this.tool_drag = None;
+                        this.update_owner(cx);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.tool_drag = None;
+                    this.update_owner(cx);
+                    cx.notify();
+                }),
+            )
+            .child(tabs)
+            .child(toolbar)
+            .children(
+                (self.address_edited && self.address.focus_handle(cx).is_focused(window)).then(
+                    || {
+                        let mut suggestions =
+                            div().flex().flex_col().px_3().py_1().bg(background_base());
+                        for (index, url) in browser::address_suggestions(
+                            &profile.history,
+                            &self.address.read(cx).content,
+                        )
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let target = url.clone();
+                            suggestions = suggestions.child(
+                                control(("browser-address-suggestion", index), url)
+                                    .truncate()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(&target, cx);
+                                        this.sync_address(cx);
+                                    })),
+                            );
+                        }
+                        suggestions
+                    },
+                ),
+            )
+            .when(find_progress > 0., |d| {
+                d.child(
+                    div()
+                        .id("browser-find-drawer")
+                        .debug_selector(|| "browser-find-drawer".into())
+                        .h(px(42. * find_progress))
+                        .overflow_hidden()
+                        .opacity(find_progress)
+                        .child(
+                            div()
+                                .h(px(42.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .child(div().flex_1().min_w_0().child(self.find.clone()))
+                                .child(
+                                    browser_icon("browser-close-find", "Close find", "close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.find_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(settings_progress > 0., |d| {
+                d.child(
+                    div()
+                        .id("browser-settings-drawer")
+                        .h(px(settings_height * settings_progress))
+                        .overflow_hidden()
+                        .opacity(settings_progress)
+                        .child(
+                            div()
+                                .id("browser-settings-scroll")
+                                .h(px(settings_height))
+                                .overflow_y_scroll()
+                                .child(self.profile_settings(cx)),
+                        ),
+                )
+            })
+            .child(body)
+            .when(tools_progress > 0., |d| {
+                d.child(
+                    div()
+                        .id("browser-tools-drawer")
+                        .h(px(self.tool_height * tools_progress))
+                        .overflow_hidden()
+                        .opacity(tools_progress)
+                        .child(self.tools_panel(cx)),
+                )
+            });
+        if more_progress > 0. {
+            let weak = cx.weak_entity();
+            root = root.child(
+                popover(
+                    "browser-more-popover",
+                    Anchor::Slot(self.more_anchor.clone()),
+                )
+                .align(Align::End)
+                .width(258.)
+                .max_height(480.)
+                .padding(0.)
+                .without_animation()
+                .on_dismiss(move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.more_open = false;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .opacity(more_progress)
+                        .max_h(px(480. * more_progress))
+                        .overflow_hidden()
+                        .child(actions),
+                ),
+            );
+        }
+        if !self.downloads.is_empty() {
+            let mut shelf = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(content(0.1));
+            for (i, d) in self.downloads.iter().enumerate() {
+                let path = d.path.clone();
+                let reveal = path.clone();
+                let key = d.key;
+                shelf = shelf.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_size(px(11.)).child(format!(
+                            "{} · {}",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            d.state
+                        )))
+                        .child(
+                            control(("download-open", i), "Open").on_click(move |_, _, cx| {
+                                let path = path.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ =
+                                            monocode_core::files::open_path_with_default_app(&path);
+                                    })
+                                    .detach();
+                            }),
+                        )
+                        .child(control(("download-reveal", i), "Reveal").on_click(
+                            move |_, _, cx| {
+                                let path = reveal.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = monocode_core::files::reveal_path(&path);
+                                    })
+                                    .detach();
+                            },
+                        ))
+                        .child(
+                            control(("download-cancel", i), "Cancel").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    for p in this.pages.values() {
+                                        p.read(cx).cancel_download(key);
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            tab_close(("download-dismiss", i), true).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.downloads.retain(|d| d.key != key);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
+            }
+            root = root.child(shelf);
+        }
+        if let Some(status) = &self.status {
+            root = root.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(content(0.5))
+                    .child(status.clone()),
+            );
+        }
+        let _ = window;
+        root
+    }
+}
+impl Browser {
+    fn annotation_tray(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut tray = div()
+            .w_full()
+            .max_w_full()
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(background_base())
+            .border_l_1()
+            .border_color(content(0.1));
+        tray = tray.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon("note", 14.).text_color(content(0.5)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child("Design annotations"),
+                )
+                .child(
+                    browser_icon("browser-close-annotations", "Close annotations", "close")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tray = false;
+                            cx.notify();
+                        })),
+                ),
+        );
+        tray = tray.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    control("annotation-send", "Send to chat")
+                        .on_click(cx.listener(|this, _, _, cx| this.send_notes(cx))),
+                )
+                .child(control("annotation-copy", "Copy").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(browser::annotations_text(
+                            &this.notes,
+                            this.detail,
+                        )))
+                    },
+                )))
+                .child(
+                    control(
+                        "annotation-detail",
+                        if self.detail { "Detailed" } else { "Brief" },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.detail = !this.detail;
+                        cx.notify();
+                    })),
+                ),
+        );
+        for (i, n) in self.notes.iter().enumerate() {
+            tray = tray.child(
+                control(
+                    ("annotation-note", i),
+                    format!("{} · {}", i + 1, n.selector),
+                )
+                .truncate()
+                .when(Some(i) == self.selected_note, |d| d.bg(content(0.08)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_note = Some(i);
+                    this.sync_note(cx);
+                    cx.notify();
+                })),
+            );
+        }
+        if let Some(n) = self.selected_note.and_then(|i| self.notes.get(i)) {
+            let id = n.id.clone();
+            tray = tray
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(content(0.5))
+                        .child(n.text.chars().take(300).collect::<String>()),
+                )
+                .child(self.intent.clone())
+                .child(self.note.clone())
+                .child(
+                    control("annotation-paste", "Paste image")
+                        .on_click(cx.listener(|this, _, _, cx| this.paste_image(cx))),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(content(0.5))
+                        .child(format!(
+                            "{} images",
+                            n.images.len() + usize::from(n.screenshot.is_some())
+                        )),
+                )
+                .child(
+                    control("annotation-delete", "Remove annotation").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.notes.retain(|n| n.id != id);
+                            this.selected_note = None;
+                            this.save(cx);
+                            cx.notify();
+                        },
+                    )),
+                );
+        } else {
+            tray=tray.child(div().text_size(px(12.)).text_color(content(0.5)).child("Choose Pick element, then click the page. DOM, computed style and a screenshot stay with the note."));
+        }
+        tray.into_any_element()
+    }
+    fn profile_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut view = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .border_b_1()
+            .border_color(content(0.08))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("settings", 14.).text_color(content(0.5)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("Website profiles"),
+                    )
+                    .child(
+                        browser_icon("browser-close-settings", "Close browser settings", "close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        let mut profiles = div().flex().items_center().gap_1();
+        for (i, p) in self.profiles.iter().enumerate() {
+            profiles = profiles.child(
+                control(("browser-profile", i), p.name.clone())
+                    .when(i == self.profile, |d| d.bg(content(0.08)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.active_lease().is_some() {
+                            return;
+                        }
+                        this.set_visible(false, cx);
+                        this.profile = i;
+                        this.visible = true;
+                        this.ensure_page(cx);
+                        this.sync_address(cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        view =
+            view.child(profiles)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().child(self.profile_name.clone()))
+                        .child(control("browser-add-profile", "Create profile").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if this.active_lease().is_some() {
+                                    return;
+                                }
+                                let name = this.profile_name.read(cx).content.trim().to_owned();
+                                if name.is_empty() || this.profiles.len() >= 20 {
+                                    return;
+                                }
+                                this.profiles.push(Profile {
+                                    name,
+                                    ..Default::default()
+                                });
+                                this.profile = this.profiles.len() - 1;
+                                this.ensure_page(cx);
+                                this.sync_address(cx);
+                                this.save(cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().child(self.user_agent.clone()))
+                        .child(control("browser-set-ua", "Apply user agent").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if this.active_lease().is_some() || this.remote_page.is_some() {
+                                    return;
+                                }
+                                let agent = this.user_agent.read(cx).content.to_string();
+                                this.profiles[this.profile].user_agent = agent.clone();
+                                for tab in &this.profiles[this.profile].tabs {
+                                    if let Some(page) = this.pages.get(&tab.id) {
+                                        page.update(cx, |p, _| p.set_user_agent(agent.clone()));
+                                    }
+                                }
+                                this.save(cx);
+                                cx.notify();
+                            }),
+                        )),
+                );
+        view = view.child(control("browser-link-destination", "Open conversation links here").child(icon(if self.embedded_links {"check"}else{"minus"},12.).text_color(content(0.6))).on_click(cx.listener(|this, _, _, cx| {
+            let enabled = !this.embedded_links;
+            this.embedded_links = enabled;
+            if this.preference_queue.send((this.root.clone(), this.cwd.clone(), enabled)).is_err() { this.embedded_links = !enabled; this.status = Some("Could not save the browser link destination".into()); }
+            cx.notify();
+        }))).child(div().text_size(px(11.)).text_color(content(0.45)).child("Applies to this worktree. Option-click a conversation link to use the other browser."));
+        let path = self.directory.clone();
+        view=view.child(div().flex().flex_wrap().gap_1().child(control("browser-import-cookies","Import cookies…").on_click(cx.listener(|this,_,_,cx|this.import_cookies(cx)))).child(control("browser-clear-google","Clear Google cookies").on_click(cx.listener(|this,_,_,cx|{if this.active_lease().is_some()||this.remote_page.is_some(){return;}
+ if let Some(p)=this.current_page(){p.read(cx).cookie_import(vec![],true,|_|{});}this.status=Some("Google sign-in cookies cleared for this profile".into());cx.notify();}))).child(control("browser-extension","Install content-script extension…").on_click(cx.listener(|this,_,_,cx|this.install_extension(cx)))).child(control("browser-copy-command","Copy agent command").on_click(move|_,_,cx|{let exe=std::env::current_exe().unwrap_or_default();cx.write_to_clipboard(ClipboardItem::new_string(format!("{} browser snapshot --profile {} --json '{{}}'",quote(&exe.to_string_lossy()),quote(&path.to_string_lossy()))));}))).child(div().text_size(px(11.)).text_color(content(0.45)).child("Profiles isolate cookies, cache and storage. Import JSON/Netscape exports from your browser; encrypted Chrome databases and Google login import are excluded. WebKit handles supported external security keys. Use Inspect Element for the system Web Inspector."));
+        let engine = self.chromium_engine.is_some();
+        view=view.child(div().flex().flex_wrap().gap_1()
+            .child(control("browser-chrome-extension","Install Chrome extension…").on_click(cx.listener(|this,_,_,cx|this.install_chromium_extension(cx))))
+            .child(control("browser-chromium-engine",if engine {"Stop Chromium"} else if self.chromium_starting {"Starting Chromium…"} else {"Start Chromium extension mode"}).on_click(cx.listener(|this,_,_,cx|this.start_chromium(cx)))))
+            .child(div().text_size(px(11.)).text_color(content(0.45)).child("Chromium mode runs installed Manifest V3 extensions with real Chrome APIs and background service workers in this website profile's isolated Chromium store. Requires Chromium or Chrome for Testing. WebKit cookies and tabs remain separate. Stopping closes only Monocode's engine."));
+        view=view.child(div().flex().gap_2().child(div().flex_1().min_w_0().child(self.remote_endpoint.clone())).child(control("browser-remote-connect",if self.remote_page.is_some(){"Disconnect remote"}else{"Connect remote browser"}).on_click(cx.listener(|this,_,_,cx|this.connect_remote(cx))))).child(div().text_size(px(11.)).text_color(content(0.45)).child("Remote pages stream from a user-provided Chrome DevTools page/browser endpoint. Use WSS or SSH-forwarded localhost WS. HTTP, WebSockets, DNS and localhost belong to the remote host. Endpoint credentials stay in this field and are never saved."));
+        view.into_any_element()
+    }
+    fn open_tools_window(cx: &mut Context<Self>) {
+        let browser = cx.entity();
+        // open_window draws its root synchronously. Opening from a Browser
+        // listener would render BrowserToolsWindow while Browser is mutably
+        // borrowed and abort across the native mouse-event callback.
+        cx.defer(move |cx| {
+            let _ = cx.open_window(
+                gpui::WindowOptions {
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("Monocode - Browser tools".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let subscription = cx.observe(&browser, |_, _, cx| cx.notify());
+                        BrowserToolsWindow {
+                            browser,
+                            _subscription: subscription,
+                        }
+                    })
+                },
+            );
+        });
+    }
+    fn tools_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut tabs = div().flex().items_center().gap_1();
+        for (i, name) in ["Console", "Network", "DOM"].iter().enumerate() {
+            tabs = tabs.child(
+                control(("browser-tools-tab", i), *name)
+                    .when(i == self.tool_tab, |d| d.bg(content(0.08)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tool_tab = i;
+                        this.refresh_tools(cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        tabs = tabs
+            .child(
+                control("browser-tools-resize", "Size").on_click(cx.listener(|this, _, _, cx| {
+                    this.tool_height = if this.tool_height >= 400. {
+                        160.
+                    } else {
+                        this.tool_height + 80.
+                    };
+                    cx.notify();
+                })),
+            )
+            .child(
+                control("browser-tools-popout", "Open window").on_click(cx.listener(
+                    |_, _, _, cx| {
+                        Self::open_tools_window(cx);
+                    },
+                )),
+            )
+            .child(control("browser-tools-copy", "Copy").on_click(cx.listener(
+                |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(this.tool_data.to_string()))
+                },
+            )));
+        tabs = tabs.child(div().flex_1()).child(
+            browser_icon("browser-close-tools", "Close browser tools", "close").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.tools = false;
+                    cx.notify();
+                }),
+            ),
+        );
+        let text = serde_json::to_string_pretty(&self.tool_data).unwrap_or_default();
+        div()
+            .h(px(self.tool_height))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .p_2()
+            .gap_2()
+            .border_t_1()
+            .border_color(content(0.1))
+            .child(
+                div()
+                    .id("browser-tools-divider")
+                    .h(px(5.))
+                    .w_full()
+                    .cursor(gpui::CursorStyle::ResizeUpDown)
+                    .hover(|d| d.bg(accent_color()))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                            this.tool_drag = Some((event.position.y, this.tool_height));
+                            this.update_owner(cx);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(tabs)
+            .child(
+                div()
+                    .id("browser-tools-output")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_size(px(11.))
+                    .font_family(crate::fonts::mono())
+                    .text_color(content(0.6))
+                    .child(text),
+            )
+            .into_any_element()
+    }
+}
+struct BrowserToolsWindow {
+    browser: Entity<Browser>,
+    _subscription: Subscription,
+}
+impl gpui::Render for BrowserToolsWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let data = self.browser.read(cx).tool_data.clone();
+        let selected = self.browser.read(cx).tool_tab;
+        let mut tabs = div().flex().items_center().gap_1();
+        for (index, name) in ["Console", "Network", "DOM"].into_iter().enumerate() {
+            let browser = self.browser.clone();
+            tabs = tabs.child(
+                control(("tools-window-tab", index), name)
+                    .when(index == selected, |d| d.bg(content(0.08)))
+                    .on_click(move |_, _, cx| {
+                        browser.update(cx, |this, cx| {
+                            this.tool_tab = index;
+                            this.refresh_tools(cx);
+                            cx.notify();
+                        })
+                    }),
+            );
+        }
+        let browser = self.browser.clone();
+        tabs = tabs.child(
+            control("tools-window-refresh", "Refresh")
+                .on_click(move |_, _, cx| browser.update(cx, |this, cx| this.refresh_tools(cx))),
+        );
+        let text = serde_json::to_string_pretty(&data).unwrap_or_default();
+        let copy = text.clone();
+        tabs = tabs.child(
+            control("tools-window-copy", "Copy").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+            }),
+        );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .bg(background_base())
+            .child(tabs)
+            .child(
+                div()
+                    .id("tools-window-output")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_size(px(12.))
+                    .font_family(crate::fonts::mono())
+                    .text_color(content(0.7))
+                    .child(text),
+            )
+    }
+}
+
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn url_identity(endpoint: &str) -> String {
+    monocode_core::browser::remote::endpoint_url(endpoint)
+        .ok()
+        .map(|u| {
+            format!(
+                "{}://{}{}",
+                u.scheme(),
+                u.host_str().unwrap_or("remote"),
+                u.port().map(|p| format!(":{p}")).unwrap_or_default()
+            )
+        })
+        .unwrap_or_else(|| "Remote browser".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[gpui::test]
+    fn compact_browser_disclosures_keep_page_geometry_and_reduced_motion(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Preferences::default());
+            cx.set_reduce_motion(true);
+        });
+        let root = std::env::temp_dir().join(format!(
+            "monocode-browser-chrome-{}",
+            monocode_core::mono::new_id()
+        ));
+        let window = cx.add_window(|_, cx| Browser::new("/fixture/project".into(), root, cx));
+        cx.run_until_parked();
+        cx.simulate_window_resize(window.into(), gpui::size(px(560.), px(700.)));
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let before = visual.debug_bounds("browser-content-area").unwrap();
+        assert!(
+            visual.debug_bounds("browser-start-page").is_some(),
+            "native start page replaces raw white about:blank"
+        );
+        window
+            .update(visual, |browser, _, cx| {
+                browser.more_open = true;
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert_eq!(
+            visual.debug_bounds("browser-content-area").unwrap(),
+            before,
+            "More overlays rather than shifting the page"
+        );
+        assert!(visual.debug_bounds("browser-more-actions").is_some());
+        window
+            .update(visual, |browser, _, cx| {
+                browser.more_open = false;
+                browser.tray = true;
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let drawer = visual.debug_bounds("browser-annotation-drawer").unwrap();
+        assert_eq!(
+            drawer.size.width,
+            px(560.),
+            "half-pane annotations use a bottom drawer"
+        );
+        assert!(drawer.top() > before.top());
+        window
+            .update(visual, |browser, _, cx| {
+                browser.tray = false;
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("browser-annotation-drawer").is_none(),
+            "Reduce Motion closes immediately"
+        );
+        assert_eq!(visual.debug_bounds("browser-content-area").unwrap(), before);
+        window.update(visual,|browser,_,cx|{
+            browser.ensure_page(cx);
+            browser.lease=Some(("fixture".into(),Instant::now()+Duration::from_secs(60)));
+            let (reply,receive)=std::sync::mpsc::channel();
+            browser.execute(json!({"action":"navigate","owner":"fixture","url":"https://example.invalid/agent"}),reply,cx);
+            assert!(receive.try_recv().unwrap().is_ok());
+            assert_eq!(browser.profiles[browser.profile].tabs[0].url,"https://example.invalid/agent");
+        }).unwrap();
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("browser-start-page").is_none(),
+            "agent navigation also leaves the start surface"
+        );
+    }
+    #[gpui::test]
+    fn minimized_presentation_keeps_transport_and_agent_owner_live(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-browser-minimized-{}",
+            monocode_core::mono::new_id()
+        ));
+        let browser = cx.new(|cx| Browser::new("/fixture/project".into(), root, cx));
+        browser.update(cx, |this, cx| {
+            this.lease = Some((
+                "fixture-agent".into(),
+                Instant::now() + Duration::from_secs(60),
+            ));
+            this.set_presented(false, cx);
+            assert!(
+                this.visible,
+                "minimize retains live polling and endpoint handling"
+            );
+            assert!(!this.presented);
+            assert_eq!(this.active_lease(), Some("fixture-agent"));
+            this.set_presented(true, cx);
+            assert!(this.visible && this.presented);
+            assert_eq!(this.active_lease(), Some("fixture-agent"));
+            this.emergency_stop(cx);
+            assert!(this.active_lease().is_none());
+        });
+    }
+    #[gpui::test]
+    fn opening_tools_from_a_browser_update_does_not_reborrow_browser(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-browser-popout-{}",
+            monocode_core::mono::new_id()
+        ));
+        let browser = cx.new(|cx| Browser::new("/fixture/project".into(), root, cx));
+        let before = cx.windows().len();
+        browser.update(cx, |_, cx| Browser::open_tools_window(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before + 1);
+        // Drawing the new window reads Browser and would panic if the listener
+        // still held its mutable lease during synchronous window construction.
+        browser.update(cx, |this, cx| {
+            this.tool_data = json!({"console":["still responsive"]});
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+    #[gpui::test]
+    fn conversation_links_wait_for_profile_load_and_respect_page_ownership(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-browser-links-{}",
+            monocode_core::mono::new_id()
+        ));
+        let browser = cx.new(|cx| Browser::new("/fixture/project".into(), root, cx));
+        browser.update(cx, |this, cx| {
+            this.loading = true;
+            this.open_url("https://example.invalid/old", true, cx);
+            this.open_url("https://example.invalid/new", true, cx);
+            assert_eq!(
+                this.pending_open.as_ref().unwrap().0,
+                "https://example.invalid/new"
+            );
+            assert_eq!(this.profiles[0].tabs.len(), 1);
+            this.loading = false;
+            this.pending_open = None;
+            this.load_failed = true;
+            this.open_url("https://example.invalid/not-loaded", true, cx);
+            assert_eq!(this.profiles[0].tabs.len(), 1);
+            this.load_failed = false;
+            this.lease = Some(("worker".into(), Instant::now() + Duration::from_secs(60)));
+            this.open_url("https://example.invalid/blocked", true, cx);
+            assert_eq!(this.profiles[0].tabs.len(), 1);
+            assert!(this.status.as_ref().unwrap().contains("Take control"));
+        });
+    }
+    #[gpui::test]
+    fn agent_leases_protect_tab_selection_and_stop_revokes_ownership(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-browser-owner-test-{}",
+            monocode_core::mono::new_id()
+        ));
+        let browser = cx.new(|cx| Browser::new("/fixture/project".into(), root, cx));
+        browser.update(cx, |browser, cx| {
+            browser.profiles = vec![Profile::default()];
+            browser.profiles[0].tabs.push(Tab::default());
+            let other = browser.profiles[0].tabs[1].id.clone();
+            let before = browser.selected_id();
+            let request = |browser: &mut Browser, input: Value, cx: &mut Context<Browser>| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                browser.execute(input, tx, cx);
+                rx.try_recv().unwrap()
+            };
+            assert!(request(browser, json!({"action":"claim","owner":"worker-a"}), cx).is_ok());
+            assert!(request(browser, json!({"action":"claim","owner":"worker-b"}), cx).is_err());
+            assert!(
+                request(
+                    browser,
+                    json!({"action":"snapshot","owner":"worker-b","tab":other}),
+                    cx
+                )
+                .is_err()
+            );
+            assert_eq!(browser.selected_id(), before);
+            assert!(
+                request(
+                    browser,
+                    json!({"action":"navigate","url":"https://example.invalid","owner":"worker-b"}),
+                    cx
+                )
+                .is_err()
+            );
+            let generation = browser.automation_generation;
+            browser.emergency_stop(cx);
+            assert!(browser.active_lease().is_none());
+            assert!(browser.automation_generation > generation);
+            assert!(request(browser, json!({"action":"claim","owner":"worker-b"}), cx).is_ok());
+        });
+    }
+}
