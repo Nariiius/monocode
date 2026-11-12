@@ -4,57 +4,131 @@ use monocode_core::provider::{self, Event, Request};
 use monocode_core::tool::{ToolCall, ToolState};
 use monocode_core::transcript::Row;
 
+pub(super) enum LocalCommand<'a> {
+    Fork { copied: bool },
+    Goal(&'a str),
+    Mcp,
+    Git,
+    Visualize(&'a str),
+    Btw(&'a str),
+    Compact,
+    Retry,
+}
+
 impl Conversation {
+    /// Shared by normal send and edit preflight: commands must be recognized
+    /// before an edit can change either provider or stored history.
+    pub(super) fn local_command<'a>(
+        &self,
+        text: &'a str,
+        cx: &gpui::App,
+    ) -> Option<LocalCommand<'a>> {
+        let text = text.trim();
+        if matches!(
+            text,
+            "/fork" | "/fork-context" | "/duplicate" | "/duplicate-context"
+        ) {
+            return Some(LocalCommand::Fork {
+                copied: matches!(text, "/fork-context" | "/duplicate-context"),
+            });
+        }
+        if let Some(request) = monocode_core::composer::consume_command(text, "goal") {
+            return Some(LocalCommand::Goal(request));
+        }
+        if text.eq_ignore_ascii_case("/retry") {
+            return Some(LocalCommand::Retry);
+        }
+        if text.eq_ignore_ascii_case("/mcp") {
+            return Some(LocalCommand::Mcp);
+        }
+        if self.git_command_action(text, cx).is_some() {
+            return Some(LocalCommand::Git);
+        }
+        if let Some(request) = monocode_core::composer::consume_command(text, "visualize") {
+            return Some(LocalCommand::Visualize(request));
+        }
+        if let Some(question) = monocode_core::composer::consume_command(text, "btw") {
+            return Some(LocalCommand::Btw(question));
+        }
+        text.eq_ignore_ascii_case("/compact")
+            .then_some(LocalCommand::Compact)
+    }
+
     /// Returns true when this input belongs to a local command, including failures.
     /// A rejected command keeps its draft and attachments intact.
     pub(super) fn handle_local_command(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.input.read(cx).content.trim().to_owned();
-        if text == "/duplicate" || text == "/duplicate-context" {
-            if !self.input.read(cx).is_composing() {
-                if text == "/duplicate-context" {
-                    self.duplicate_session_as_context(cx);
-                } else {
-                    self.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx);
-                }
-                if self.fork_pending {
-                    self.input.update(cx, |input, cx| {
-                        input.take(cx);
-                    });
-                }
-            }
-            return true;
-        }
-        if let Some(request) = monocode_core::composer::consume_command(&text, "goal") {
-            if !self.input.read(cx).is_composing() {
-                self.goal_command(request, cx);
-            }
-            return true;
-        }
-        if text.eq_ignore_ascii_case("/mcp") {
-            if self.input.read(cx).is_composing() {
-                return true;
-            }
-            self.completion
-                .update(cx, |completion, cx| completion.open_mcp(cx));
-            return true;
-        }
-        if self.git_action_command(&text, cx) {
-            return true;
-        }
-        if let Some(request) = monocode_core::composer::consume_command(&text, "visualize") {
-            self.visualize_command(&text, request, cx);
-            return true;
-        }
-        if let Some(question) = monocode_core::composer::consume_command(&text, "btw") {
-            let question = question.trim().to_owned();
-            self.open_btw(question, false, cx);
-            return true;
-        }
-        if !text.eq_ignore_ascii_case("/compact") {
+        let Some(command) = self.local_command(&text, cx) else {
             return false;
+        };
+        match command {
+            LocalCommand::Fork { copied } => {
+                if !self.input.read(cx).is_composing() {
+                    if copied {
+                        self.duplicate_session_as_context(cx);
+                    } else {
+                        self.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx);
+                    }
+                    if self.fork_pending {
+                        self.input.update(cx, |input, cx| {
+                            input.take(cx);
+                        });
+                    }
+                }
+            }
+            LocalCommand::Goal(request) => {
+                if !self.input.read(cx).is_composing() {
+                    self.goal_command(request, cx);
+                }
+            }
+            LocalCommand::Mcp => {
+                if self.input.read(cx).is_composing() {
+                    return true;
+                }
+                self.completion
+                    .update(cx, |completion, cx| completion.open_mcp(cx));
+            }
+            LocalCommand::Git => {
+                self.git_action_command(&text, cx);
+            }
+            LocalCommand::Visualize(request) => {
+                self.visualize_command(&text, request, cx);
+            }
+            LocalCommand::Btw(question) => {
+                let question = question.trim().to_owned();
+                self.open_btw(question, false, cx);
+            }
+            LocalCommand::Retry => self.retry_last_turn(cx),
+            LocalCommand::Compact => self.compact_context(cx),
         }
-        self.compact_context(cx);
         true
+    }
+
+    fn retry_last_turn(&mut self, cx: &mut Context<Self>) {
+        if !self.can_prepare_edit(cx) || self.in_room() || !self.attachments.is_empty() {
+            self.status =
+                "Retry requires an idle conversation with no pending work or attachments.".into();
+            cx.notify();
+            return;
+        }
+        let rows = self.transcript.read(cx).source_rows();
+        let failed = rows
+            .iter()
+            .rposition(|row| row.role == "user" && row.first)
+            .is_some_and(|start| rows[start..].iter().any(|row| row.role == "error"));
+        if !failed {
+            self.status = "There is no failed turn to retry.".into();
+            cx.notify();
+            return;
+        }
+        self.launch_prompt("Continue the last user request from where it failed. Check the current state before repeating any actions that may already have completed.".into(), cx);
+        if self.busy {
+            self.input.update(cx, |input, cx| {
+                input.take(cx);
+            });
+            self.completion
+                .update(cx, |completion, cx| completion.dismiss(cx));
+        }
     }
 
     fn visualize_command(&mut self, text: &str, request: &str, cx: &mut Context<Self>) {
@@ -144,6 +218,7 @@ impl Conversation {
         }
         self.attach_account(cx);
         let mut settings = self.settings.clone();
+        settings.diagnostics = self.diagnostic_context("compaction");
         settings.environment.extend(self.app_environment.clone());
         settings.disable_claude_hooks = cx
             .try_global::<crate::settings::Preferences>()
@@ -288,6 +363,69 @@ mod tests {
     use gpui::TestAppContext;
     use monocode_core::store::Store;
     use std::{path::PathBuf, sync::Mutex};
+
+    #[gpui::test]
+    fn retry_keeps_rejected_drafts_and_resumes_a_failed_turn(cx: &mut TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/missing/retry-command").unwrap();
+        summary.provider = "fixture".into();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, Arc::new(Mutex::new(store)), cx);
+                    view.loaded = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_text("/retry".into(), cx));
+                assert!(view.handle_local_command(cx));
+                assert_eq!(view.input.read(cx).content, "/retry");
+                assert!(!view.busy);
+                view.transcript.update(cx, |transcript, cx| {
+                    transcript.patch(
+                        0,
+                        vec![
+                            Row {
+                                role: "user".into(),
+                                text: "Finish the task".into(),
+                                first: true,
+                                sent_at: None,
+                            },
+                            Row {
+                                role: "error".into(),
+                                text: "Connection lost".into(),
+                                first: true,
+                                sent_at: None,
+                            },
+                        ],
+                        cx,
+                    );
+                });
+                view.busy = true;
+                assert!(view.handle_local_command(cx));
+                assert_eq!(view.input.read(cx).content, "/retry");
+                view.busy = false;
+                view.handle_local_command(cx);
+                assert!(view.busy);
+                assert!(view.input.read(cx).content.is_empty());
+                assert!(
+                    view.transcript
+                        .read(cx)
+                        .source_rows()
+                        .iter()
+                        .any(|row| row.role == "user"
+                            && row.text.starts_with("Continue the last user request"))
+                );
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn visualize_command_preserves_rejected_drafts_and_starts_an_explicit_turn(

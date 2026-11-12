@@ -6,6 +6,7 @@ use super::*;
 
 /// The drop target standing for the visible Mono, before it becomes a pane.
 pub(super) const MONO_VIEW: i64 = i64::MIN + 1;
+pub(super) const APP_VIEW: i64 = i64::MIN + 2;
 
 impl Shell {
     pub(super) fn mono_pane_id(&self, id: i64) -> Option<&str> {
@@ -38,6 +39,16 @@ impl Shell {
     /// A drop on the visible Mono first turns it into a lone pane in its own
     /// tab, so the drop can split beside it like any other pane.
     pub(super) fn resolve_mono_target(&mut self, target: i64, cx: &mut Context<Self>) -> i64 {
+        if target == APP_VIEW {
+            let Some(view) = self
+                .active_title_tab(cx)
+                .filter(|t| matches!(t, TitleTab::App(_) | TitleTab::Search))
+            else {
+                return target;
+            };
+            self.active_app_view = None;
+            return self.workspace.mono_tab_pane(view);
+        }
         if target != MONO_VIEW {
             return target;
         }
@@ -81,6 +92,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .workspace
+            .mono_panes
+            .get(&pane)
+            .is_some_and(|t| !matches!(t, TitleTab::Mono { .. }))
+        {
+            self.open_view_pane(pane, window, cx);
+            return;
+        }
         let Some(id) = self.mono_pane_id(pane).map(str::to_owned) else {
             return;
         };
@@ -144,7 +164,7 @@ impl Shell {
             self.workspace
                 .tab_of(*pane)
                 .is_none_or(|tab| !self.workspace.layout(tab).is_split())
-                || self.mono_pane_id(*pane).is_none_or(|id| {
+                || self.mono_pane_id(*pane).is_some_and(|id| {
                     self.monos
                         .as_ref()
                         .is_none_or(|m| m.read(cx).roster.get(id).is_none())
@@ -164,7 +184,7 @@ impl Shell {
             .keys()
             .copied()
             .filter(|pane| {
-                self.mono_pane_id(*pane).is_none_or(|id| {
+                self.mono_pane_id(*pane).is_some_and(|id| {
                     self.monos
                         .as_ref()
                         .is_none_or(|m| m.read(cx).roster.get(id).is_none())
@@ -208,14 +228,209 @@ impl Shell {
     }
 
     pub(super) fn mono_pane_title(&self, pane: i64, cx: &App) -> Option<String> {
-        let id = self.mono_pane_id(pane)?;
-        Some(self.monos.as_ref()?.read(cx).roster.get(id)?.label())
+        if let Some(view) = self.tool_departures.get(&pane) {
+            return Some(view.label().into());
+        }
+        match self.workspace.mono_panes.get(&pane)? {
+            TitleTab::App(view) => Some(view.label().into()),
+            TitleTab::Search => Some("Search".into()),
+            TitleTab::Mono { id, .. } => {
+                Some(self.monos.as_ref()?.read(cx).roster.get(id)?.label())
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn mono_pane_mark(&self, pane: i64, cx: &App) -> Option<PaneMark> {
+        match self.workspace.mono_panes.get(&pane)? {
+            TitleTab::App(view) => return Some(PaneMark::View(view.icon())),
+            TitleTab::Search => return Some(PaneMark::View("search")),
+            _ => (),
+        }
         let id = self.mono_pane_id(pane)?;
         let mono = self.monos.as_ref()?.read(cx).roster.get(id)?.clone();
         Some(PaneMark::Mono(mono.mascot, mono.color))
+    }
+}
+
+impl Shell {
+    pub(super) fn release_closed_view(&mut self, view: &TitleTab, cx: &mut Context<Self>) {
+        match view {
+            TitleTab::App(app_views::AppView::Browser) => {
+                if let Some(b) = &self.browser {
+                    b.update(cx, |b, cx| b.emergency_stop(cx));
+                }
+            }
+            TitleTab::App(app_views::AppView::ComputerUse) => {
+                if let Some(v) = &self.computer_use {
+                    v.update(cx, |v, cx| v.emergency_stop(cx));
+                }
+            }
+            TitleTab::App(app_views::AppView::Notes) => {
+                if let Some(v) = &self.notes {
+                    v.update(cx, |v, cx| v.flush(cx));
+                }
+            }
+            TitleTab::Search => {
+                if let Some(s) = self.app_search.take() {
+                    self.saved_search = Some(s.view.read(cx).draft(cx));
+                }
+            }
+            _ => (),
+        }
+    }
+    pub(super) fn app_view_hit(&self, position: Point<Pixels>) -> Option<(i64, Edge)> {
+        let bounds = self.pane_bounds.get()?;
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let rect = Rect {
+            x: 0.,
+            y: 0.,
+            w: bounds.size.width.as_f32(),
+            h: bounds.size.height.as_f32(),
+        };
+        Some((
+            APP_VIEW,
+            crate::pane_layout::edge_from_point(
+                (position.x - bounds.left()).as_f32(),
+                (position.y - bounds.top()).as_f32(),
+                rect,
+            ),
+        ))
+    }
+    pub(super) fn view_pane_visible(&self, view: &TitleTab) -> bool {
+        self.workspace.view_pane(view).is_some_and(|pane| {
+            self.workspace
+                .active_tab()
+                .is_some_and(|tab| self.workspace.layout(tab).contains(pane))
+        }) && self.active_app_view.is_none()
+    }
+    pub(super) fn open_view_pane(
+        &mut self,
+        pane: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.workspace.mono_panes.get(&pane).cloned() else {
+            return;
+        };
+        if matches!(view, TitleTab::Mono { .. }) {
+            self.open_mono_pane(pane, window, cx);
+            return;
+        }
+        self.navigation_revision += 1;
+        self.leave_app_views(cx);
+        self.leave_app_search(cx);
+        if let Some(monos) = &self.monos {
+            monos.update(cx, |m, cx| m.close(cx));
+        }
+        self.close_preview(cx);
+        if let Some(owner) = self.workspace.tab_of(pane).and_then(|tab| {
+            self.workspace
+                .layout(tab)
+                .leaf_ids()
+                .into_iter()
+                .map(|id| self.workspace.session_for_pane(id))
+                .find(|id| self.session_summaries.contains_key(id))
+        }) {
+            self.workspace.project = self.session_metadata(owner, cx).summary.cwd.clone();
+        }
+        self.workspace.open(pane);
+        self.review_focused = false;
+        let tab = self.workspace.tab_of(pane).unwrap();
+        self.remember_title_tab(TitleTab::Session(tab));
+        self.update_chat_visibility(cx);
+        self.focus_active(window, cx);
+        self.reveal_active_tab(cx);
+        self.persist(cx);
+        cx.notify();
+    }
+    pub(super) fn view_pane_surface(
+        &mut self,
+        pane: i64,
+        split: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = self.workspace.mono_panes.get(&pane).cloned().or_else(|| {
+            self.tool_departures
+                .get(&pane)
+                .map(|view| TitleTab::App(*view))
+        });
+        if matches!(view, Some(TitleTab::Mono { .. })) {
+            return self.mono_pane_surface(pane, split, cx);
+        }
+        let body = match view {
+            Some(TitleTab::App(view)) => self.body_for_app_view(view),
+            Some(TitleTab::Search) => self
+                .app_search
+                .as_ref()
+                .map(|s| s.view.clone().into_any_element()),
+            _ => None,
+        };
+        // Restored layouts initialize their entities after the current render.
+        if body.is_none() {
+            let view = self.workspace.mono_panes.get(&pane).cloned();
+            let revision = self.navigation_revision;
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.navigation_revision != revision
+                        || this.workspace.mono_panes.get(&pane) != view.as_ref()
+                    {
+                        return;
+                    }
+                    let Some(view) = view else {
+                        return;
+                    };
+                    let present = match view {
+                        TitleTab::App(v) => this.body_for_app_view(v).is_some(),
+                        TitleTab::Search => this.app_search.is_some(),
+                        _ => true,
+                    };
+                    if present {
+                        return;
+                    }
+                    let active = this.workspace.active;
+                    let review = this.review_focused;
+                    this.open_title_tab(&view, window, cx);
+                    this.workspace.active = active;
+                    this.review_focused = review;
+                    this.update_chat_visibility(cx);
+                    this.focus_active(window, cx);
+                    this.persist(cx);
+                });
+            });
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when_some(split.filter(|p| *p > 0.), |d, p| {
+                d.child(self.split_header(pane, p, true, cx))
+            })
+            .child(div().flex_1().min_h_0().min_w_0().relative().children(body))
+            .into_any_element()
+    }
+    pub(super) fn focus_view_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self
+            .workspace
+            .active
+            .and_then(|p| self.workspace.mono_panes.get(&p))
+        else {
+            return false;
+        };
+        match view {
+            TitleTab::App(view) => self.focus_named_app_view(*view, window, cx),
+            TitleTab::Search => {
+                if let Some(s) = &self.app_search {
+                    window.focus(&s.view.focus_handle(cx), cx);
+                }
+                true
+            }
+            _ => self.focus_mono_pane(window, cx),
+        }
     }
 }
 
@@ -225,6 +440,164 @@ mod tests {
     use crate::shell::tests::window;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
+    #[gpui::test]
+    fn application_views_join_chats_focus_without_new_tabs_and_keep_their_entities(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, session) = window(cx);
+        for view in [
+            app_views::AppView::Notes,
+            app_views::AppView::Inbox,
+            app_views::AppView::Usage,
+            app_views::AppView::Automations,
+            app_views::AppView::ComputerUse,
+            app_views::AppView::Browser,
+        ] {
+            let pane = window
+                .update(cx, |shell, w, cx| {
+                    shell.open_title_tab(&TitleTab::App(view), w, cx);
+                    let entity = shell.body_for_app_view(view);
+                    assert!(entity.is_some());
+                    let pane = shell
+                        .workspace
+                        .place_mono(TitleTab::App(view), session, Edge::Right)
+                        .unwrap();
+                    shell.open_view_pane(pane, w, cx);
+                    assert_eq!(shell.active_app_view, None);
+                    assert!(shell.view_pane_visible(&TitleTab::App(view)));
+                    assert_eq!(shell.workspace.tabs.len(), 2);
+                    assert!(!shell.workspace.title_order.contains(&TitleTab::App(view)));
+                    assert_eq!(
+                        shell.mono_pane_title(pane, cx).as_deref(),
+                        Some(view.label())
+                    );
+                    pane
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, w, cx| {
+                    let count = shell.workspace.tabs.len();
+                    shell.open_title_tab(&TitleTab::App(view), w, cx);
+                    assert_eq!(shell.workspace.active, Some(pane));
+                    assert_eq!(shell.workspace.tabs.len(), count);
+                    let _ = shell.view_pane_surface(pane, Some(1.), w, cx);
+                    shell.focus_pane(session, w, cx);
+                    assert!(
+                        shell.view_pane_visible(&TitleTab::App(view)),
+                        "focusing chat keeps sibling visible"
+                    );
+                    shell.close_pane(pane, w, cx);
+                    assert!(!shell.workspace.mono_panes.contains_key(&pane));
+                    assert_eq!(shell.workspace.active, Some(session));
+                })
+                .unwrap();
+        }
+    }
+    #[gpui::test]
+    fn app_only_split_survives_focus_and_restored_entities_initialize(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = window(cx);
+        let panes = window
+            .update(cx, |shell, w, cx| {
+                shell.open_notes(w, cx);
+                let left = shell
+                    .workspace
+                    .mono_tab_pane(TitleTab::App(app_views::AppView::Notes));
+                shell.active_app_view = None;
+                shell.open_usage(w, cx);
+                let right = shell
+                    .workspace
+                    .place_mono(TitleTab::App(app_views::AppView::Usage), left, Edge::Right)
+                    .unwrap();
+                shell.open_view_pane(right, w, cx);
+                assert!(shell.visible_tabs(cx).contains(&TitleTab::Session(left)));
+                assert_eq!(shell.workspace.layout(left).leaf_ids(), vec![left, right]);
+                shell.focus_pane(left, w, cx);
+                assert!(shell.focus_view_pane(w, cx));
+                assert_eq!(shell.tab_copy(left, cx).headline, "Notes");
+                (left, right)
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds(Box::leak(format!("title-tab-{}", panes.0).into_boxed_str()))
+                .is_some(),
+            "an app-only split keeps its visible title plate and tab controls"
+        );
+        window
+            .update(visual, |shell, w, cx| {
+                shell.close_pane(panes.1, w, cx);
+                assert_eq!(shell.active_app_view, Some(app_views::AppView::Notes));
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn restored_search_pane_ignores_modal_preference_and_preserves_chat_focus(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, session) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.preferences.search_panel = true;
+                let pane = shell
+                    .workspace
+                    .place_mono(TitleTab::Search, session, Edge::Right)
+                    .unwrap();
+                shell.workspace.open(session);
+                let _ = shell.view_pane_surface(pane, Some(1.), w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                assert_eq!(shell.workspace.active, Some(session));
+                assert!(!shell.app_search.as_ref().unwrap().panel);
+                assert!(!shell.search_page());
+                assert!(shell.search_modal(w, cx).is_none());
+                let pane = shell.workspace.view_pane(&TitleTab::Search).unwrap();
+                shell.focus_pane(pane, w, cx);
+                assert!(shell.focus_view_pane(w, cx));
+                shell.close_pane(pane, w, cx);
+                assert!(shell.app_search.is_none());
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn late_view_initialization_cannot_reopen_a_removed_pane(cx: &mut TestAppContext) {
+        let (window, _, session) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                let pane = shell
+                    .workspace
+                    .place_mono(
+                        TitleTab::App(app_views::AppView::Notes),
+                        session,
+                        Edge::Right,
+                    )
+                    .unwrap();
+                let _ = shell.view_pane_surface(pane, Some(1.), w, cx);
+                shell.close_pane(pane, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |shell, _| {
+                assert!(shell.notes.is_none());
+                assert!(
+                    !shell
+                        .workspace
+                        .title_order
+                        .contains(&TitleTab::App(app_views::AppView::Notes))
+                );
+                assert_eq!(shell.workspace.active, Some(session));
+            })
+            .unwrap();
+    }
     fn pull(visual: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
         visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         visual.simulate_mouse_move(

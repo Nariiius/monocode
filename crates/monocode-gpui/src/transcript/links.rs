@@ -52,6 +52,8 @@ impl Target {
         match self {
             Self::Web(_) => vec![
                 MenuAction::new("open-web", "Open Link").into(),
+                MenuAction::new("open-embedded", "Open in Monocode Browser").into(),
+                MenuAction::new("open-system", "Open in System Browser").into(),
                 MenuAction::new("copy-link", "Copy Link Address").into(),
             ],
             Self::File { base, .. } => {
@@ -128,7 +130,20 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) {
         match (action, target) {
-            ("open-web", Target::Web(url)) => cx.open_url(url),
+            ("open-web" | "open-embedded" | "open-system", Target::Web(url)) => window
+                .dispatch_action(
+                    Box::new(crate::web_links::Open {
+                        url: url.clone(),
+                        cwd: self.file_link_base.clone(),
+                        invert: false,
+                        embedded: match action {
+                            "open-embedded" => Some(true),
+                            "open-system" => Some(false),
+                            _ => None,
+                        },
+                    }),
+                    cx,
+                ),
             ("copy-link", Target::Web(url)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
             }

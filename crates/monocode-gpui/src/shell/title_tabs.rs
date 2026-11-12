@@ -31,6 +31,9 @@ impl Shell {
         if self.tab_hover == Some(from) {
             self.tab_hover = Some(to);
         }
+        if self.pin_card_hover.as_ref() == Some(&previous) {
+            self.pin_card_hover = Some(TitleTab::Session(to));
+        }
     }
 
     pub(crate) fn click_mono_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -55,27 +58,47 @@ impl Shell {
         }
     }
 
+    /// Every tab this scope shows, pinned ones first in pin order, then the
+    /// strip's own. Shortcuts and cycling walk this order.
     pub(super) fn visible_tabs(&self, cx: &App) -> Vec<TitleTab> {
+        let mut tabs = self.scoped_tabs(cx);
+        let pinned = &self.workspace.pinned_tabs;
+        // Stable, so the strip keeps its own order behind the pins.
+        tabs.sort_by_key(|tab| pinned.iter().position(|p| p == tab).unwrap_or(usize::MAX));
+        tabs
+    }
+
+    /// The tabs drawn as plates in the strip, right of the pinned deck.
+    /// Drags, drops and strip indices count only these.
+    pub(super) fn strip_tabs(&self, cx: &App) -> Vec<TitleTab> {
+        self.scoped_tabs(cx)
+            .into_iter()
+            .filter(|tab| !self.workspace.pinned_tabs.contains(tab))
+            .collect()
+    }
+
+    fn scoped_tabs(&self, cx: &App) -> Vec<TitleTab> {
         self.workspace
             .title_order
             .iter()
             .filter(|tab| match tab {
                 TitleTab::Search => !self.workspace.preferences.search_panel,
                 TitleTab::App(view) => {
-                    !self.workspace.classic_layout
-                        && (*view != app_views::AppView::Notes || self.workspace.preferences.notes)
+                    *view != app_views::AppView::Notes || self.workspace.preferences.notes
                 }
                 TitleTab::Session(tab) => {
                     self.workspace.tabs.contains(tab) && {
                         let id = self.workspace.scope_pane(*tab);
-                        self.session_summaries
-                            .contains_key(&self.workspace.session_for_pane(id))
-                            && self
-                                .session_metadata(self.workspace.session_for_pane(id), cx)
-                                .summary
-                                .cwd
-                                == self.workspace.project
-                            && self.in_worktree_scope(id, cx)
+                        self.workspace.mono_panes.contains_key(&id)
+                            || self
+                                .session_summaries
+                                .contains_key(&self.workspace.session_for_pane(id))
+                                && self
+                                    .session_metadata(self.workspace.session_for_pane(id), cx)
+                                    .summary
+                                    .cwd
+                                    == self.workspace.project
+                                && self.in_worktree_scope(id, cx)
                     }
                 }
                 TitleTab::Mono {
@@ -134,10 +157,10 @@ impl Shell {
     }
 
     pub(super) fn mono_opened(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self
+        if self
             .monos
             .as_ref()
-            .is_some_and(|m| m.read(cx).active.as_deref() == Some(&id))
+            .is_none_or(|m| m.read(cx).active.as_deref() != Some(&id))
             || self.redirect_mono_to_pane(&id, cx)
         {
             return;
@@ -170,6 +193,9 @@ impl Shell {
                 app_views::AppView::Notes => self.open_notes(window, cx),
                 app_views::AppView::Automations => self.open_automations(window, cx),
                 app_views::AppView::Usage => self.open_usage(window, cx),
+                app_views::AppView::Limits => self.open_limits(window, cx),
+                app_views::AppView::ComputerUse => self.open_computer_use(window, cx),
+                app_views::AppView::Browser => self.open_browser(window, cx),
             },
             TitleTab::Session(id) => {
                 let focus = self.workspace.tab_focus(*id);
@@ -228,10 +254,40 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(edge) = match action {
+            "split-left" => Some(Edge::Left),
+            "split-right" => Some(Edge::Right),
+            "split-top" => Some(Edge::Top),
+            "split-bottom" => Some(Edge::Bottom),
+            _ => None,
+        } {
+            let target = if self.app_view_open() || self.search_page() {
+                self.resolve_mono_target(super::mono_panes::APP_VIEW, cx)
+            } else if self.mono_active(cx) {
+                self.resolve_mono_target(super::mono_panes::MONO_VIEW, cx)
+            } else {
+                self.workspace.active.unwrap_or(0)
+            };
+            if let Some(source) = tab.session() {
+                if self.workspace.tab_of(target) != Some(source) {
+                    self.workspace.place_tab(source, target, edge);
+                }
+            } else if self.workspace.mono_panes.get(&target) != Some(&tab) {
+                self.workspace.place_mono(tab, target, edge);
+            }
+            if let Some(pane) = self.workspace.active {
+                self.open(pane, window, cx);
+            }
+            return;
+        }
         let tabs = self.visible_tabs(cx);
         let Some(index) = tabs.iter().position(|entry| *entry == tab) else {
             return;
         };
+        if matches!(action, "pin" | "unpin") {
+            self.toggle_pin_tab(tab, cx);
+            return;
+        }
         if action == "close" {
             if let Some(id) = tab.session() {
                 self.close(id, window, cx);
@@ -240,9 +296,11 @@ impl Shell {
             }
             return;
         }
+        // Like a browser's pinned tabs, these survive the bulk closes.
         let closing = tabs
             .into_iter()
             .enumerate()
+            .filter(|(_, entry)| !self.workspace.pinned_tabs.contains(entry))
             .filter(|(ix, entry)| match action {
                 "others" => *entry != tab,
                 "right" => *ix > index,
@@ -262,6 +320,25 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let panes = tabs
+            .iter()
+            .filter(|tab| self.workspace.title_order.contains(tab))
+            .filter_map(TitleTab::session)
+            .flat_map(|id| self.workspace.layout(id).leaf_ids())
+            .collect::<Vec<_>>();
+        let tabs = tabs.to_vec();
+        self.confirm_close_terminal_panes(&panes, window, cx, move |this, window, cx| {
+            this.finish_close_title_tabs(&tabs, preferred, window, cx);
+        });
+    }
+
+    fn finish_close_title_tabs(
+        &mut self,
+        tabs: &[TitleTab],
+        preferred: Option<TitleTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let before = self.visible_tabs(cx);
         let closing: HashSet<_> = tabs
             .iter()
@@ -273,7 +350,17 @@ impl Shell {
         }
         let active = self.active_title_tab(cx);
         let replace = active.as_ref().is_some_and(|tab| closing.contains(tab));
-        let next = if replace {
+        // Pins never close on their own, so the strip keeps one tab beside
+        // them: closing its last falls back to a blank session, not a pin.
+        let strip_left = before
+            .iter()
+            .any(|tab| !closing.contains(tab) && !self.workspace.pinned_tabs.contains(tab));
+        let pins_left = before
+            .iter()
+            .any(|tab| !closing.contains(tab) && self.workspace.pinned_tabs.contains(tab));
+        let next = if replace && pins_left && !strip_left {
+            None
+        } else if replace {
             preferred
                 .filter(|tab| before.contains(tab) && !closing.contains(tab))
                 .or_else(|| {
@@ -297,6 +384,19 @@ impl Shell {
         self.cancel_pane_drag(cx);
         let session_active = self.workspace.active;
         for tab in &closing {
+            match tab {
+                TitleTab::App(app_views::AppView::ComputerUse) => {
+                    if let Some(view) = &self.computer_use {
+                        view.update(cx, |view, cx| view.emergency_stop(cx));
+                    }
+                }
+                TitleTab::App(app_views::AppView::Browser) => {
+                    if let Some(view) = &self.browser {
+                        view.update(cx, |view, cx| view.emergency_stop(cx));
+                    }
+                }
+                _ => {}
+            }
             if let TitleTab::App(view) = tab
                 && self.active_app_view == Some(*view)
             {
@@ -307,7 +407,13 @@ impl Shell {
                 self.saved_search = None;
             }
             if let TitleTab::Session(id) = tab {
+                let leaves = self.workspace.layout(*id).leaf_ids();
                 self.workspace.close(*id);
+                for pane in leaves {
+                    if let Some(view) = self.workspace.mono_panes.remove(&pane) {
+                        self.release_closed_view(&view, cx);
+                    }
+                }
             }
         }
         self.workspace
@@ -316,6 +422,7 @@ impl Shell {
         self.workspace
             .scope_focus
             .retain(|_, tab| !closing.contains(tab));
+        self.workspace.prune_pinned_tabs();
         if replace {
             if let Some(monos) = self.monos.clone() {
                 monos.update(cx, |m, cx| m.close(cx));
@@ -343,8 +450,9 @@ impl Shell {
         cx.notify();
     }
 
+    /// Moves `tab` to strip slot `to`; pinned tabs keep their places.
     pub(super) fn reorder_title_tab(&mut self, tab: &TitleTab, to: usize, cx: &App) {
-        let mut visible = self.visible_tabs(cx);
+        let mut visible = self.strip_tabs(cx);
         let Some(from) = visible.iter().position(|entry| entry == tab) else {
             return;
         };

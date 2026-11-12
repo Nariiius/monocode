@@ -72,7 +72,12 @@ impl TranscriptView {
         } else if let Some(current) = current {
             current.saturating_add_signed(delta).min(targets.len() - 1)
         } else {
-            targets.len() - 1
+            // Start at the latest prompt so recall/edit/fork are immediately
+            // useful. Responses remain reachable with Down/J.
+            targets
+                .iter()
+                .rposition(|&at| self.source[at].role == "user")
+                .unwrap_or(targets.len() - 1)
         };
         if !edge && delta < 0 && current == Some(0) {
             self.load_older_history(cx);

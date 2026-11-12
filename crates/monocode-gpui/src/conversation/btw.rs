@@ -93,6 +93,16 @@ struct Thread {
     #[serde(default)]
     desktop: Option<serde_json::Value>,
 }
+impl Thread {
+    /// Desktop turn receipts use harness-qualified ids; transports expect the
+    /// same native spelling used by the main composer and automation runner.
+    fn normalize_model(&mut self) {
+        self.model = self
+            .model
+            .as_deref()
+            .and_then(|model| monocode_core::store::native_model(model, &self.provider));
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     revision: u64,
@@ -233,6 +243,7 @@ impl Btw {
                     Ok(Some(mut saved)) => {
                         this.revision = this.revision.max(saved.revision);
                         for thread in &mut saved.threads {
+                            thread.normalize_model();
                             if thread.cwd.is_empty() {
                                 thread.cwd = this.target.cwd.clone();
                             }
@@ -533,7 +544,7 @@ impl Btw {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        self.threads.push(Thread {
+        let mut thread = Thread {
             id: id.clone(),
             source_turn: self.target.source_turn,
             snapshot: self.target.snapshot.clone(),
@@ -549,7 +560,9 @@ impl Btw {
             status: "draft".into(),
             error: None,
             desktop: None,
-        });
+        };
+        thread.normalize_model();
+        self.threads.push(thread);
         self.select(&id, cx);
     }
     fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -676,6 +689,8 @@ impl Btw {
         let Some(thread) = self.active_mut() else {
             return;
         };
+        // Also cover retries of an already-open thread carrying a desktop id.
+        thread.normalize_model();
         let id = thread.id.clone();
         let provider = Kind::from_id(&thread.provider);
         let model = thread.model.clone();
@@ -701,9 +716,11 @@ impl Btw {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel.insert(id.clone(), cancel.clone());
         let store = self.store.clone();
+        let diagnostic_session = self.session;
         let (tx, rx) = async_channel::bounded(16);
         cx.background_executor().spawn(async move {
             let result = (|| {
+                if let Ok(store)=locked(&store) && store.has_persistent_store(){settings.diagnostics=Some(monocode_core::diagnostics::RunContext{root:store.discovery_data_dir(),session:Some(diagnostic_session),lane:"side question".into()});}
                 if settings.account.id != monocode_core::accounts::DEFAULT {
                     let store = locked(&store)?;
                     if !store.provider_accounts()?.exists(provider, &settings.account.id) {
@@ -928,6 +945,7 @@ impl Btw {
                     && thread.provider == target.provider
                 {
                     thread.model = target.model;
+                    thread.normalize_model();
                     thread.effort = target.effort;
                     thread.model_settings.extend(target.settings);
                     this.save(cx);
@@ -1866,10 +1884,14 @@ impl Conversation {
                     cx,
                 )
             });
-            // Only the composer's fade needs this view to redraw with the sheet.
-            self._btw_observer = Some(cx.observe(&btw, |this, btw, cx| {
+            // Streamed side text stays in its sheet. Activity transitions also
+            // notify the parent so its project mascot follows side work.
+            let mut working = false;
+            self._btw_observer = Some(cx.observe(&btw, move |this, btw, cx| {
                 let home = btw.read(cx).home_opacity(Instant::now());
-                if home != this.btw_home.1 {
+                let running = btw.read(cx).is_running();
+                if home != this.btw_home.1 || working != running {
+                    working = running;
                     this.btw_home.1 = home;
                     cx.notify();
                 }
@@ -1946,9 +1968,8 @@ mod tests {
         assert!(text.contains("Why?"));
         assert!(text.chars().count() <= SNAPSHOT_CHARS);
     }
-    #[test]
-    fn prompts_keep_reference_and_side_messages_separate() {
-        let thread = Thread {
+    fn example_thread() -> Thread {
+        Thread {
             id: "one".into(),
             source_turn: 0,
             snapshot: "User: main".into(),
@@ -1964,10 +1985,253 @@ mod tests {
             status: "draft".into(),
             error: None,
             desktop: None,
-        };
-        let prompt = Btw::prompt(&thread);
+        }
+    }
+    #[test]
+    fn prompts_keep_reference_and_side_messages_separate() {
+        let prompt = Btw::prompt(&example_thread());
         assert!(prompt.contains("reference context only"));
         assert!(prompt.contains("Side question"));
         assert!(prompt.contains("Do not change files"));
+    }
+
+    #[test]
+    fn side_models_use_native_ids_without_losing_upstream_routes() {
+        for (provider, saved, expected) in [
+            ("codex", "codex:gpt-6.1-sol", Some("gpt-6.1-sol")),
+            ("codex", "gpt-6.1-sol", Some("gpt-6.1-sol")),
+            ("codex", "codex:default", None),
+            ("claude", "claude:opus-4.6[1m]", Some("claude-opus-4-6")),
+            (
+                "omp",
+                "omp:google-antigravity/gemini-3.8-flash",
+                Some("google-antigravity/gemini-3.8-flash"),
+            ),
+            (
+                "omp",
+                "google-antigravity/gemini-3.8-flash",
+                Some("google-antigravity/gemini-3.8-flash"),
+            ),
+            (
+                "opencode",
+                "opencode:vendor/model:variant",
+                Some("vendor/model:variant"),
+            ),
+        ] {
+            let mut thread = example_thread();
+            thread.provider = provider.into();
+            thread.model = Some(saved.into());
+            thread.normalize_model();
+            assert_eq!(thread.model.as_deref(), expected, "{provider}: {saved}");
+            thread.normalize_model();
+            assert_eq!(thread.model.as_deref(), expected, "normalization is stable");
+        }
+    }
+
+    fn restored_sheet(cx: &mut gpui::TestAppContext, cwd: &str) -> (Entity<Btw>, Database) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", cwd).unwrap();
+        let mut thread = example_thread();
+        thread.cwd = cwd.into();
+        thread.model = Some("codex:gpt-6.1-sol".into());
+        thread.effort = Some("xhigh".into());
+        thread.status = "error".into();
+        thread.error = Some("The 'codex:gpt-6.1-sol' model is not supported".into());
+        let saved = serde_json::to_string(&Saved {
+            revision: 1,
+            threads: vec![thread],
+        })
+        .unwrap();
+        store
+            .save_setting(&format!("btw:{}", session.id), &saved)
+            .unwrap();
+        let db = Arc::new(std::sync::Mutex::new(store));
+        let sheet = cx.update(|cx| {
+            let parent = cx.new(input::Input::side_question);
+            cx.new(|cx| {
+                Btw::new(
+                    session.id,
+                    db.clone(),
+                    parent,
+                    AnchorSlot::default(),
+                    Target {
+                        source_turn: 0,
+                        snapshot: "Parent context".into(),
+                        provider: Kind::Codex,
+                        model: Some("codex:gpt-6.1-sol".into()),
+                        cwd: cwd.into(),
+                        settings: Default::default(),
+                    },
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        (sheet, db)
+    }
+
+    #[gpui::test]
+    fn restored_failed_and_new_side_threads_normalize_inherited_models(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (sheet, db) = restored_sheet(cx, "/repo");
+        sheet.update(cx, |sheet, cx| {
+            assert!(!sheet.loading);
+            let restored = &sheet.threads[0];
+            assert_eq!(restored.model.as_deref(), Some("gpt-6.1-sol"));
+            assert_eq!(restored.effort.as_deref(), Some("xhigh"));
+            assert_eq!(restored.rows[0].text, "Side question");
+            assert_eq!(restored.status, "error");
+            sheet.new_thread(cx);
+            let new = sheet.active().unwrap();
+            assert_eq!(new.model.as_deref(), Some("gpt-6.1-sol"));
+            assert_eq!(
+                crate::pickers::model_name(Kind::Codex, new.model.as_deref()),
+                "GPT-6.1-Sol"
+            );
+            let saved = locked(&db)
+                .unwrap()
+                .setting(&format!("btw:{}", sheet.session))
+                .unwrap()
+                .unwrap();
+            let saved: Saved = serde_json::from_str(&saved).unwrap();
+            assert_eq!(
+                saved.threads[0].model.as_deref(),
+                Some("codex:gpt-6.1-sol"),
+                "loading must not rewrite source history"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn project_activity_includes_side_work_and_notifies_parent_on_transitions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = monocode_core::store::Store::open(Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", "/repo").unwrap();
+        let db = Arc::new(std::sync::Mutex::new(store));
+        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(summary, db, cx)));
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.transcript.update(cx, |view, cx| {
+                view.patch(
+                    0,
+                    vec![
+                        row("user", "Main question", true),
+                        row("assistant", "Main answer", true),
+                    ],
+                    cx,
+                )
+            });
+            chat.settings.turns.insert(
+                1,
+                monocode_core::agent::TurnInfo {
+                    provider: "codex".into(),
+                    completed_at: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert!(chat.open_btw(String::new(), true, cx));
+        });
+        cx.run_until_parked();
+        let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = changes.clone();
+        let _observation =
+            cx.update(|cx| cx.observe(&chat, move |_, _| count.set(count.get() + 1)));
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.responding());
+            assert!(!chat.project_is_working(cx));
+            chat.btw.as_ref().unwrap().update(cx, |sheet, cx| {
+                sheet
+                    .cancel
+                    .insert("side-run".into(), Arc::new(AtomicBool::new(false)));
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, cx| {
+            assert!(
+                !chat.responding(),
+                "side work must not make the main queue busy"
+            );
+            assert!(chat.project_is_working(cx));
+        });
+        assert!(
+            changes.get() > 0,
+            "the shell must hear that side work started"
+        );
+        let before = changes.get();
+        chat.update(cx, |chat, cx| {
+            chat.btw.as_ref().unwrap().update(cx, |sheet, cx| {
+                sheet.cancel.clear();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, cx| assert!(!chat.project_is_working(cx)));
+        assert!(
+            changes.get() > before,
+            "the shell must hear that side work ended"
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "Run with scripts/test-native-btw.py and its hermetic side-smoke-provider"]
+    fn restored_side_question_retries_with_native_model_and_isolated_context(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let binary = std::env::var_os("MONOCODE_CODEX_BINARY")
+            .map(std::path::PathBuf::from)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == "side-smoke-provider")
+            })
+            .expect("This test requires the hermetic side-smoke-provider, never a real CLI");
+        assert!(binary.is_file());
+        let root = binary.parent().unwrap();
+        let (sheet, db) = restored_sheet(cx, root.to_str().unwrap());
+        sheet.update(cx, |sheet, cx| {
+            sheet.select("one", cx);
+            // Cover an already-open thread too, not only the load conversion.
+            sheet.active_mut().unwrap().model = Some("codex:gpt-6.1-sol".into());
+            sheet.retry(cx);
+        });
+        cx.run_until_parked();
+        sheet.update(cx, |sheet, _| {
+            let thread = sheet.active().unwrap();
+            assert_eq!(thread.status, "completed", "{:?}", thread.error);
+            assert!(thread.error.is_none());
+            assert_eq!(thread.model.as_deref(), Some("gpt-6.1-sol"));
+            assert_eq!(
+                thread
+                    .rows
+                    .iter()
+                    .filter(|row| row.first && row.role == "user")
+                    .count(),
+                1
+            );
+            assert!(
+                thread
+                    .rows
+                    .iter()
+                    .any(|row| row.role == "assistant" && row.text == "Side answer")
+            );
+            let store = locked(&db).unwrap();
+            assert!(
+                store.load(sheet.session).unwrap().rows.is_empty(),
+                "the parent transcript stays untouched"
+            );
+            let saved: Saved = serde_json::from_str(
+                &store
+                    .setting(&format!("btw:{}", sheet.session))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved.threads[0].model.as_deref(), Some("gpt-6.1-sol"));
+            assert_eq!(saved.threads[0].status, "completed");
+        });
+        assert!(root.join("accepted-side-question").is_file());
     }
 }

@@ -95,13 +95,17 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         let from = self.response_provider(turn, cx);
-        let label = if kind == TransferKind::Handoff {
+        let label = if kind == TransferKind::Team {
+            "Add an agent to this conversation"
+        } else if kind == TransferKind::Handoff {
             "Hand this session to another agent"
         } else {
             "Send this turn to another agent"
         };
         let mut items = vec![MenuItem::Note(
-            if kind == TransferKind::Handoff {
+            if kind == TransferKind::Team {
+                "Choose a model to join this conversation. Address either agent from the composer."
+            } else if kind == TransferKind::Handoff {
                 "Hand this session to another agent to continue the work."
             } else {
                 "Send this turn to another agent to review the work."

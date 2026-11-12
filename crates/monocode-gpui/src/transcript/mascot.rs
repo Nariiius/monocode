@@ -177,3 +177,65 @@ fn sprite(index: usize, talk: bool) -> AnyElement {
     .size_full()
     .into_any_element()
 }
+
+/// The same original two-pose mascot, also used by working project spaces.
+pub(crate) fn working_project_icon(index: usize, side: f32, color: gpui::Hsla) -> AnyElement {
+    crate::pulse::looping(
+        "working-project-mascot",
+        Duration::from_millis(460),
+        crate::pulse::Rate::Low,
+        move |phase| {
+            div()
+                .size(px(side))
+                .text_color(color)
+                .child(sprite(index, phase >= 0.5))
+        },
+    )
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    struct ProjectIcon {
+        working: bool,
+    }
+    impl gpui::Render for ProjectIcon {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            if self.working {
+                working_project_icon(3, 12., rgb(0x55aa66).into())
+            } else {
+                div()
+                    .size(px(12.))
+                    .child(sprite(3, false))
+                    .into_any_element()
+            }
+        }
+    }
+    #[gpui::test]
+    fn project_mascot_leases_shared_clock_only_while_working(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (icon, cx) = cx.add_window_view(|_, _| ProjectIcon { working: true });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(crate::pulse::running(cx)));
+        icon.update(cx, |icon, cx| {
+            icon.working = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!crate::pulse::running(cx)));
+    }
+    #[gpui::test]
+    fn project_mascot_respects_reduced_motion(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|_, _| ProjectIcon { working: true });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!crate::pulse::running(cx)));
+    }
+}

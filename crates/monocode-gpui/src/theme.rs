@@ -6,12 +6,67 @@ pub(crate) const TEXT: u32 = 0xebebeb;
 pub(crate) const MUTED: u32 = 0x969696;
 pub(crate) const ACCENT: u32 = 0x4da3f5;
 pub(crate) const COLUMN: f32 = 832.;
+/// The transcript's side padding inside `COLUMN`: the docked composer's
+/// 10px inset, 1px border and 12px text padding, so prose lines up with the
+/// composer's text as it scrolls past.
+pub(crate) const COLUMN_PAD: f32 = 23.;
 pub(crate) const TITLE_BAR_HEIGHT: f32 = 40.;
 pub(crate) const TITLE_TAB_TEXT_SIZE: f32 = 13.;
 pub(crate) const TITLE_TAB_MAX_WIDTH: f32 = 224.;
 pub(crate) const PANE_HEADER_HEIGHT: f32 = 36.;
 /// Every tab's plate: title, file and terminal tabs, and the new-tab button.
 pub(crate) const TAB_PLATE_HEIGHT: f32 = 27.;
+
+/// A short, finite hover fade for quiet metadata and footer controls. Repaints
+/// only while entering/leaving, using the same shared clock as other native UI.
+pub(crate) fn hover_surface(
+    id: impl Into<gpui::ElementId>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Stateful<Div> {
+    struct Hover {
+        target: bool,
+        from: f32,
+        changed: std::time::Instant,
+    }
+    impl Hover {
+        fn level(&self, now: std::time::Instant) -> f32 {
+            let t = (now.saturating_duration_since(self.changed).as_secs_f32() / 0.12).min(1.);
+            let target = if self.target { 1. } else { 0. };
+            self.from + (target - self.from) * (1. - (1. - t).powi(3))
+        }
+    }
+    let id = id.into();
+    let now = cx.background_executor().now();
+    let state = window.use_keyed_state(id.clone(), cx, |_, _| Hover {
+        target: false,
+        from: 0.,
+        changed: now - std::time::Duration::from_secs(1),
+    });
+    let hover = state.read(cx);
+    let level = if cx.reduce_motion() {
+        if hover.target { 1. } else { 0. }
+    } else {
+        if now.saturating_duration_since(hover.changed).as_millis() < 120 {
+            crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
+        }
+        state.read(cx).level(now)
+    };
+    div()
+        .id(id)
+        .rounded_md()
+        .bg(content(0.08 * level))
+        .text_color(content(0.5 + 0.45 * level))
+        .on_hover(move |over, window, cx| {
+            let now = cx.background_executor().now();
+            state.update(cx, |hover, _| {
+                hover.from = hover.level(now);
+                hover.target = *over;
+                hover.changed = now;
+            });
+            window.refresh();
+        })
+}
 
 /// Attachment previews keep a fixed crop, independent of image dimensions.
 pub(crate) fn attachment_thumbnail(source: impl Into<gpui::ImageSource>) -> gpui::AnyElement {
@@ -435,13 +490,15 @@ pub(crate) fn icon(path: &'static str, side: f32) -> Svg {
 /// gradient. `None` for a multicolour logo that keeps a light tile.
 pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
     let (top, bottom) = match provider {
-        "claude" => (0xE3876A, 0xD06A49),
+        "claude" | "claude-web" => (0xE3876A, 0xD06A49),
+        "qwen-web" => (0x7563ED, 0x5848BC),
         "antigravity" => return None,
         // The violet-to-pink of its mark.
         "omp" => (0xC45BE0, 0x8A5CF2),
-        "cursor" | "grok" | "pi" | "fx" => (0x343434, 0x161616),
+        "cursor" | "grok" | "pi" | "fx" | "freebuff" => (0x343434, 0x161616),
         "opencode" => (0x3B3636, 0x1F1C1C),
         "hermes" | "devin" => (0x3A3A3E, 0x1E1E22),
+        "kiro" => (0x9046FF, 0x7133D6),
         // Codex: the blue of its mark's gradient.
         _ => (0x7A8CFF, 0x4048FF),
     };
@@ -451,7 +508,20 @@ pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
 /// The provider's mark in white, to sit on its [`provider_tile`] colour.
 /// A multicolour logo sits on a neutral tile in that tile's ink.
 pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
+    if provider == "qwen-web" {
+        return div()
+            .text_size(px(side))
+            .text_color(gpui::white())
+            .child("Q")
+            .into_any_element();
+    }
     let (path, scale) = match provider {
+        "kiro" => {
+            return img("kiro.svg")
+                .size(px(side))
+                .flex_shrink_0()
+                .into_any_element();
+        }
         // A multicolour logo on a neutral tile: one colour, like the rest.
         "antigravity" => {
             return svg()
@@ -464,7 +534,7 @@ pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
         // Codex's mark without the white disc behind it, so the prompt cut
         // out of it shows the tile's colour.
         "codex" => ("codex-glyph.svg", 1.),
-        "claude" => ("claude.svg", 1.),
+        "claude" | "claude-web" => ("claude.svg", 1.),
         "cursor" => ("cursor.svg", 1.),
         "grok" => ("grok.svg", 1.),
         "opencode" => ("opencode.svg", 1.),
@@ -473,6 +543,7 @@ pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
         "fx" => ("fx.svg", 1.),
         "hermes" => ("hermes.svg", 0.72),
         "devin" => ("devin.svg", 0.88),
+        "freebuff" => ("freebuff.svg", 1.),
         _ => ("codex-glyph.svg", 1.),
     };
     svg()
@@ -484,8 +555,16 @@ pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
 }
 
 pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
+    if provider == "qwen-web" {
+        return div()
+            .size(px(side))
+            .flex_shrink_0()
+            .text_size(px(side * 0.85))
+            .text_color(rgb(0x7563ED))
+            .child("Q");
+    }
     let (path, monochrome, scale) = match provider {
-        "claude" => ("claude.svg", false, 1.),
+        "claude" | "claude-web" => ("claude.svg", false, 1.),
         "cursor" => ("cursor.svg", true, 1.),
         "grok" => ("grok.svg", true, 1.),
         "opencode" => ("opencode.svg", true, 1.),
@@ -495,6 +574,8 @@ pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
         "fx" => ("fx.svg", true, 1.),
         "hermes" => ("hermes.svg", true, 0.72),
         "devin" => ("devin.svg", true, 0.88),
+        "freebuff" => ("freebuff.svg", true, 1.),
+        "kiro" => ("kiro.svg", false, 1.),
         _ => ("codex.svg", false, 1.),
     };
     // Like React's currentColor / CSS masks, GPUI's SVG mask follows the theme.
@@ -657,6 +738,45 @@ pub(crate) fn diff_background(add: bool, gutter: bool) -> Hsla {
 #[cfg(test)]
 mod composer_tests {
     use super::*;
+
+    #[gpui::test]
+    fn metadata_hover_fade_stops_repainting_after_it_settles(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc, time::Duration};
+        struct HoverView(Rc<Cell<usize>>);
+        impl gpui::Render for HoverView {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full().child(
+                    hover_surface("metadata", window, cx)
+                        .w(px(80.))
+                        .h(px(20.))
+                        .child("Usage"),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let renders = Rc::new(Cell::new(0));
+        let (_, visual) = cx.add_window_view(|_, _| HoverView(renders.clone()));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.simulate_mouse_move(gpui::point(px(30.), px(10.)), cx));
+        for _ in 0..20 {
+            visual.executor().advance_clock(Duration::from_millis(100));
+            visual.run_until_parked();
+        }
+        let settled = renders.get();
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+        assert_eq!(
+            renders.get(),
+            settled,
+            "hover metadata must not become a permanent animation loop"
+        );
+        visual.update(|_, cx| assert!(!crate::pulse::running(cx)));
+    }
 
     #[test]
     fn composer_surface_matches_react_dark_ink_and_solid_light_background() {

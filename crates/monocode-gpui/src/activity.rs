@@ -20,6 +20,44 @@ struct Shimmer {
     text: StyledText,
     elapsed: f32,
 }
+
+/// Retain StyledText's newline and wrap geometry while changing only color.
+fn shimmer_glyphs(
+    layout: &gpui::TextLayout,
+    mut visit: impl FnMut(&gpui::ShapedRun, &gpui::ShapedGlyph, Pixels, gpui::Point<Pixels>, Pixels),
+) {
+    let line_height = layout.line_height();
+    let mut line_top = gpui::px(0.);
+    for wrapped in layout.line_layouts() {
+        let line = &wrapped.unwrapped_layout;
+        let baseline = (line_height - line.ascent - line.descent) / 2. + line.ascent;
+        let mut wraps = wrapped.wrap_boundaries.iter().peekable();
+        let mut row_top = line_top;
+        let mut row_start = gpui::px(0.);
+        for (run_ix, run) in line.runs.iter().enumerate() {
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                if wraps.peek().is_some_and(|boundary| {
+                    boundary.run_ix == run_ix && boundary.glyph_ix == glyph_ix
+                }) {
+                    wraps.next();
+                    row_start = glyph.position.x;
+                    row_top += line_height;
+                }
+                visit(
+                    run,
+                    glyph,
+                    line.font_size,
+                    point(
+                        glyph.position.x - row_start,
+                        row_top + baseline + glyph.position.y,
+                    ),
+                    wrapped.width(),
+                );
+            }
+        }
+        line_top += wrapped.size(line_height).height;
+    }
+}
 impl IntoElement for Shimmer {
     type Element = Self;
     fn into_element(self) -> Self {
@@ -68,42 +106,26 @@ impl Element for Shimmer {
         _: &mut App,
     ) {
         let layout = self.text.layout();
-        let line_height = layout.line_height();
-        // Both callers use a single truncated line; retain StyledText's layout
-        // so overflow, font fallback and the plain-text geometry stay identical.
-        let lines = layout.line_layouts();
         window.paint_layer(bounds, |window| {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                for wrapped in &lines {
-                    let line = &wrapped.unwrapped_layout;
-                    let baseline = (line_height - line.ascent - line.descent) / 2. + line.ascent;
-                    let width = f32::from(line.width).max(1.);
+                shimmer_glyphs(layout, |run, glyph, font_size, position, width| {
+                    let width = f32::from(width).max(1.);
                     let center = -0.25 + (self.elapsed / 1.6).fract() * 1.5;
-                    for run in &line.runs {
-                        for glyph in &run.glyphs {
-                            let x = f32::from(glyph.position.x + line.font_size * 0.25) / width;
-                            let sweep = (1. - (x - center).abs() / (2. / 7.)).max(0.);
-                            let origin = bounds.origin
-                                + point(glyph.position.x, baseline + glyph.position.y);
-                            if glyph.is_emoji {
-                                let _ = window.paint_emoji(
-                                    origin,
-                                    run.font_id,
-                                    glyph.id,
-                                    line.font_size,
-                                );
-                            } else {
-                                let _ = window.paint_glyph(
-                                    origin,
-                                    run.font_id,
-                                    glyph.id,
-                                    line.font_size,
-                                    crate::theme::content(0.4 + 0.6 * sweep),
-                                );
-                            }
-                        }
+                    let x = f32::from(position.x + font_size * 0.25) / width;
+                    let sweep = (1. - (x - center).abs() / (2. / 7.)).max(0.);
+                    let origin = bounds.origin + position;
+                    if glyph.is_emoji {
+                        let _ = window.paint_emoji(origin, run.font_id, glyph.id, font_size);
+                    } else {
+                        let _ = window.paint_glyph(
+                            origin,
+                            run.font_id,
+                            glyph.id,
+                            font_size,
+                            crate::theme::content(0.4 + 0.6 * sweep),
+                        );
                     }
-                }
+                });
             });
         });
     }
@@ -127,6 +149,34 @@ pub(crate) fn file_icon(path: &str, side: f32) -> AnyElement {
     crate::file_icons::file_type_icon(name, false, false, side)
 }
 pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) {
+    if !tools.is_empty()
+        && tools.iter().all(|tool| {
+            tool.display
+                .as_ref()
+                .is_some_and(|d| d["source"] == "rendered Claude Web activity")
+        })
+    {
+        let search = tools.iter().any(|tool| tool.name == "Web search");
+        let read = tools.iter().any(|tool| tool.name == "Reading a page");
+        if search || read {
+            let mut labels = Vec::new();
+            if search {
+                labels.push(if live {
+                    "Searching the web"
+                } else {
+                    "Searched the web"
+                });
+            }
+            if read {
+                labels.push(if live {
+                    "Reading a page"
+                } else {
+                    "Read a page"
+                });
+            }
+            return (labels.join(" · "), if search { "search" } else { "globe" });
+        }
+    }
     let mut order = Vec::new();
     let mut reads = HashSet::new();
     let mut edits = HashSet::new();
@@ -368,22 +418,48 @@ mod shimmer_tests {
     use gpui::{Context, Render, TestAppContext, canvas, div, px};
     use std::{cell::RefCell, rc::Rc};
 
+    #[test]
+    fn website_research_keeps_its_web_labels_and_icons() {
+        let mut search = ToolCall::new("search", "Web search");
+        search.display = Some(serde_json::json!({"source":"rendered Claude Web activity"}));
+        assert_eq!(
+            summary(&[search.clone()], true),
+            ("Searching the web".into(), "search")
+        );
+        let mut read = ToolCall::new("page", "Reading a page");
+        read.display = search.display.clone();
+        assert_eq!(
+            summary(&[read.clone()], false),
+            ("Read a page".into(), "globe")
+        );
+        assert_eq!(
+            summary(&[search, read], false),
+            ("Searched the web · Read a page".into(), "search")
+        );
+    }
+
     struct Preview {
         elapsed: f32,
+        text: &'static str,
+        width: Pixels,
+        truncate: bool,
         geometry: Rc<RefCell<Option<(Pixels, String)>>>,
+        positions: Rc<RefCell<Vec<gpui::Point<Pixels>>>>,
     }
     impl Render for Preview {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let elapsed = self.elapsed;
+            let text = self.text;
+            let width = self.width;
             let geometry = self.geometry.clone();
+            let positions = self.positions.clone();
             div()
                 .text_size(px(14.))
                 .line_height(px(20.))
-                .truncate()
+                .when(self.truncate, |d| d.truncate())
                 .child(
                     canvas(
                         move |_, window, cx| {
-                            let text = "GPT-6.1-Sol working for 29s · office AV café 漢字";
                             let shimmer = Shimmer {
                                 text: StyledText::new(text),
                                 elapsed,
@@ -391,7 +467,7 @@ mod shimmer_tests {
                             let layout = shimmer.text.layout().clone();
                             let mut shimmer = shimmer.into_any_element();
                             let available = gpui::size(
-                                gpui::AvailableSpace::Definite(px(220.)),
+                                gpui::AvailableSpace::Definite(width),
                                 gpui::AvailableSpace::MinContent,
                             );
                             let measured = shimmer.layout_as_root(available, window, cx);
@@ -409,6 +485,10 @@ mod shimmer_tests {
                                     .collect::<String>()
                             };
                             assert_eq!(glyphs(&layout), glyphs(&plain_layout));
+                            positions.borrow_mut().clear();
+                            shimmer_glyphs(&layout, |_, _, _, origin, _| {
+                                positions.borrow_mut().push(origin);
+                            });
                             *geometry.borrow_mut() = Some((measured.width, glyphs(&layout)));
                         },
                         |_, _, _, _| {},
@@ -425,7 +505,11 @@ mod shimmer_tests {
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|_| Preview {
                     elapsed: 0.,
+                    text: "GPT-6.1-Sol working for 29s · office AV café 漢字",
+                    width: px(220.),
+                    truncate: true,
                     geometry: geometry.clone(),
+                    positions: Rc::default(),
                 })
             })
             .unwrap()
@@ -446,6 +530,50 @@ mod shimmer_tests {
             } else {
                 first = Some(current);
             }
+        }
+    }
+
+    #[gpui::test]
+    fn newline_and_wrapped_shimmer_glyphs_use_separate_lines(cx: &mut TestAppContext) {
+        for (text, width, truncate) in [
+            ("Sonnet 5.5\n Medium working", 220., true),
+            ("Sonnet working through a longer response", 90., false),
+        ] {
+            let positions = Rc::new(RefCell::new(Vec::new()));
+            let window = cx.update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|_| Preview {
+                        elapsed: 0.,
+                        text,
+                        width: px(width),
+                        truncate,
+                        geometry: Rc::default(),
+                        positions: positions.clone(),
+                    })
+                })
+                .unwrap()
+            });
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            let positions = positions.borrow();
+            let first_y = positions.first().unwrap().y;
+            assert!(
+                positions.iter().any(|p| p.y >= first_y + px(20.)),
+                "later lines must not paint on the first baseline: {text}"
+            );
+            assert!(
+                positions.windows(2).all(|pair| pair[1].y >= pair[0].y),
+                "glyph baselines must follow source order"
+            );
+            if !truncate {
+                assert!(
+                    positions.iter().all(|p| p.x >= px(0.) && p.x < px(width)),
+                    "wrapped glyphs restart inside the available width"
+                );
+            }
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
         }
     }
 }

@@ -502,10 +502,11 @@ impl TranscriptView {
         for row in self.rows.iter().filter(|row| {
             row.key >= a.row
                 && row.key <= b.row
-                && self.messages[row.message].start == state.response
+                && if matches!(row.body, Body::Room(_)) { row.key.0 == state.response }
+                    else { self.messages[row.message].start == state.response }
         }) {
             let text = match &row.body {
-                Body::Markdown(md) => crate::markdown::selection_text(md),
+                Body::Markdown(md) | Body::Room(super::room::Part::Prose(md)) => crate::markdown::selection_text(md),
                 Body::Plain(text) => text.to_string(),
                 Body::Interjection(note) => note.text.clone(),
                 _ => continue,

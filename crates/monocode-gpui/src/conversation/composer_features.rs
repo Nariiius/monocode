@@ -363,6 +363,7 @@ impl Conversation {
                             }
                         }));
                     if image {
+                        let crop_path = path.clone();
                         let preview = crate::image_lightbox::Open {
                             source: crate::image_lightbox::Source::Path(path.clone()),
                             alt: label.clone().into(),
@@ -383,6 +384,30 @@ impl Conversation {
                                 window.dispatch_action(Box::new(preview.clone()), cx);
                             })
                             .children(photo)
+                            .child(
+                                div()
+                                    .id(("crop-attachment", ix))
+                                    .role(Role::Button)
+                                    .aria_label(format!("Crop {label}"))
+                                    .absolute()
+                                    .bottom(px(-4.))
+                                    .left(px(-4.))
+                                    .size(px(20.))
+                                    .rounded_full()
+                                    .bg(content(0.2))
+                                    .hover(|d| d.bg(content(0.3)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("edit", 12.))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.crop_attachment(crop_path.clone(), cx);
+                                    })),
+                            )
                             .child(remove)
                             .into_any_element();
                     }

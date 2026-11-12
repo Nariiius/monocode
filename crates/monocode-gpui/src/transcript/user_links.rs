@@ -181,10 +181,20 @@ impl TranscriptView {
                 }
             }))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.hide_work_item_card(cx);
-                cx.open_url(&open_url);
-            }))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    this.hide_work_item_card(cx);
+                    window.dispatch_action(
+                        Box::new(crate::web_links::Open {
+                            url: open_url.clone(),
+                            cwd: this.file_link_base.clone(),
+                            invert: event.modifiers().alt,
+                            embedded: None,
+                        }),
+                        cx,
+                    );
+                }),
+            )
             .into_any_element()
     }
     fn show_work_item_card(

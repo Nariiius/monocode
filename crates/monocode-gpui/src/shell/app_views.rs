@@ -1,10 +1,188 @@
-//! The three application destinations share one navigation and focus boundary.
+//! Application destinations share one navigation and focus boundary.
 use super::*;
 use crate::{automations, inbox, notes};
 
 pub(super) use crate::workspace::AppView;
 
 impl Shell {
+    pub(super) fn open_computer_use(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        if self.computer_use.is_none() {
+            let root = locked(&self.store)
+                .map(|store| store.discovery_data_dir())
+                .unwrap_or_else(|_| crate::data_dir());
+            let view = cx.new(|cx| crate::computer_use::ComputerUse::new(root, cx));
+            self.computer_use = Some(view);
+        }
+        self.show_app_view(AppView::ComputerUse, window, cx);
+    }
+    pub(super) fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.minimized_tools.contains_key(&AppView::Browser) {
+            self.restore_minimized_tool(AppView::Browser, window, cx);
+            return;
+        }
+        let cwd = self
+            .workspace
+            .active
+            .and_then(|id| self.sessions.get(&id))
+            .filter(|chat| chat.read(cx).summary.cwd == self.workspace.project)
+            .map(|chat| chat.read(cx).execution_cwd().to_owned())
+            .unwrap_or_else(|| self.workspace.project.clone());
+        self.open_browser_project(cwd, window, cx);
+    }
+    fn open_browser_project(&mut self, cwd: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.workspace.view_pane(&TitleTab::App(AppView::Browser))
+            && self.browser.is_some()
+        {
+            self.open_view_pane(pane, window, cx);
+            return;
+        }
+        self.prepare_app_view(window, cx);
+        if self.browser.is_none() {
+            let root = locked(&self.store)
+                .map(|store| store.discovery_data_dir())
+                .unwrap_or_else(|_| crate::data_dir());
+            let view = cx.new(|cx| crate::browser::Browser::new(cwd.clone(), root, cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, browser, event: &crate::browser::Event, _, cx| match event {
+                    crate::browser::Event::Annotation { payload, paths } => {
+                        this.browser_context(browser.clone(), payload.clone(), paths.clone(), cx)
+                    }
+                },
+            ));
+            self.browser = Some(view);
+        }
+        if let Some(browser) = &self.browser {
+            browser.update(cx, |view, cx| view.set_project(cwd, cx));
+        }
+        self.show_app_view(AppView::Browser, window, cx);
+    }
+    pub(super) fn route_web_link(
+        &mut self,
+        action: &crate::web_links::Open,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lower = action.url.to_ascii_lowercase();
+        if lower.starts_with("mailto:") {
+            self.web_link_revision += 1;
+            cx.open_url(&action.url);
+            return;
+        }
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return;
+        }
+        let Ok(url) = monocode_core::browser::address(&action.url) else {
+            return;
+        };
+        let cwd = action.cwd.clone().unwrap_or_else(|| {
+            self.workspace
+                .active
+                .and_then(|id| self.sessions.get(&id))
+                .filter(|chat| chat.read(cx).summary.cwd == self.workspace.project)
+                .map(|chat| chat.read(cx).execution_cwd().to_owned())
+                .unwrap_or_else(|| self.workspace.project.clone())
+        });
+        let root = locked(&self.store)
+            .map(|store| store.discovery_data_dir())
+            .unwrap_or_else(|_| crate::data_dir());
+        let revision = self.navigation_revision;
+        self.web_link_revision += 1;
+        let link_revision = self.web_link_revision;
+        let action = action.clone();
+        let work_cwd = cwd.clone();
+        let work = cx.background_executor().spawn(async move {
+            action.embedded.unwrap_or_else(|| {
+                monocode_core::browser::link_destination(&root, &work_cwd).unwrap_or(false)
+            }) ^ action.invert
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let embedded = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.navigation_revision != revision || this.web_link_revision != link_revision {
+                    return;
+                }
+                if embedded {
+                    this.open_browser_project(cwd, window, cx);
+                    if let Some(browser) = &this.browser {
+                        browser.update(cx, |browser, cx| browser.open_url(url.as_str(), true, cx));
+                    }
+                } else {
+                    cx.open_url(url.as_str());
+                }
+            });
+        })
+        .detach();
+    }
+    fn browser_context(
+        &mut self,
+        browser: Entity<crate::browser::Browser>,
+        payload: String,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let project = browser.read(cx).project().to_owned();
+        let session = self
+            .workspace
+            .active
+            .and_then(|id| self.sessions.get(&id).cloned())
+            .filter(|chat| chat.read(cx).execution_cwd() == project);
+        let Some(session) = session else {
+            browser.update(cx, |view, cx| {
+                view.acknowledge_annotation(
+                    false,
+                    Some(
+                        "Open a conversation in this browser project before sending its context."
+                            .into(),
+                    ),
+                    cx,
+                )
+            });
+            return;
+        };
+        let expected = match session.read(cx).external_context_attachments(cx) {
+            Ok(paths) => paths,
+            Err(e) => {
+                browser.update(cx, |view, cx| {
+                    view.acknowledge_annotation(false, Some(e), cx)
+                });
+                return;
+            }
+        };
+        let mut all = expected.clone();
+        for path in &paths {
+            if !all.contains(path) {
+                all.push(path.clone());
+            }
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { monocode_core::composer::validate_attachments(&all) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if browser.read(cx).project() != project {
+                    return;
+                }
+                let result = result.and_then(|_| {
+                    session.update(cx, |chat, cx| {
+                        chat.accept_external_context(&project, &expected, &payload, paths, cx)
+                    })
+                });
+                let success = result.is_ok();
+                browser.update(cx, |view, cx| {
+                    view.acknowledge_annotation(success, result.err(), cx)
+                });
+                if success {
+                    let id = session.read(cx).summary.id;
+                    this.open(id, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
     pub(super) fn app_view_open(&self) -> bool {
         self.active_app_view.is_some()
     }
@@ -15,6 +193,9 @@ impl Shell {
             AppView::Notes => "Notes",
             AppView::Automations => "Automations",
             AppView::Usage => "Usage",
+            AppView::Limits => "Limits",
+            AppView::ComputerUse => "Computer Use",
+            AppView::Browser => "Browser",
         })
     }
 
@@ -130,7 +311,37 @@ impl Shell {
                 this.open_title_tab(&TitleTab::App(view), window, cx);
             }))
     }
+    /// Reads how many notes the store holds for the sidebar's Notes row.
+    pub(super) fn load_note_count(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&store)?.list_notes().map(|notes| notes.len()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(count) = work.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.note_count != Some(count) {
+                    this.note_count = Some(count);
+                    this.notify_sidebar(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn leave_app_views(&mut self, cx: &mut Context<Self>) {
+        if self.active_app_view == Some(AppView::Browser)
+            && let Some(browser) = &self.browser
+        {
+            browser.update(cx, |view, cx| view.set_visible(false, cx));
+        }
+        if self.active_app_view == Some(AppView::ComputerUse)
+            && let Some(view) = &self.computer_use
+        {
+            view.update(cx, |view, cx| view.set_visible(false, cx));
+        }
         if self.active_app_view == Some(AppView::Notes)
             && let Some(notes) = &self.notes
         {
@@ -141,6 +352,15 @@ impl Shell {
     }
 
     pub(super) fn close_app_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_app_view.is_none()
+            && let Some(pane) = self
+                .workspace
+                .active
+                .filter(|p| matches!(self.workspace.mono_panes.get(p), Some(TitleTab::App(_))))
+        {
+            self.close_pane(pane, window, cx);
+            return;
+        }
         self.leave_app_views(cx);
         if self.workspace.active.is_none() {
             let previous = self
@@ -180,14 +400,30 @@ impl Shell {
     }
 
     fn show_app_view(&mut self, view: AppView, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::is_background_tool(view) {
+            self.show_tool_pane(view, window, cx);
+            return;
+        }
+        if let Some(pane) = self.workspace.view_pane(&TitleTab::App(view)) {
+            self.open_view_pane(pane, window, cx);
+            return;
+        }
         if self.active_app_view != Some(view) {
             self.leave_app_views(cx);
         }
         self.active_app_view = Some(view);
-        if !self.workspace.classic_layout {
-            self.remember_title_tab(TitleTab::App(view));
-            self.reveal_active_tab(cx);
+        if view == AppView::Browser
+            && let Some(browser) = &self.browser
+        {
+            browser.update(cx, |view, cx| view.set_visible(true, cx));
         }
+        if view == AppView::ComputerUse
+            && let Some(view) = &self.computer_use
+        {
+            view.update(cx, |view, cx| view.set_visible(true, cx));
+        }
+        self.remember_title_tab(TitleTab::App(view));
+        self.reveal_active_tab(cx);
         self.update_chat_visibility(cx);
         self.sync_right_panel(cx);
         self.invalidate_chrome(cx);
@@ -197,7 +433,10 @@ impl Shell {
     }
 
     pub(super) fn app_view_body(&self) -> Option<AnyElement> {
-        match self.active_app_view? {
+        self.body_for_app_view(self.active_app_view?)
+    }
+    pub(super) fn body_for_app_view(&self, view: AppView) -> Option<AnyElement> {
+        match view {
             AppView::Notes => self.notes.clone().map(IntoElement::into_any_element),
             AppView::Inbox => self.inbox.clone().map(IntoElement::into_any_element),
             AppView::Automations => self.automations.clone().map(IntoElement::into_any_element),
@@ -205,11 +444,28 @@ impl Shell {
                 .usage_dashboard
                 .clone()
                 .map(IntoElement::into_any_element),
+            AppView::Limits => self
+                .limits_dashboard
+                .clone()
+                .map(IntoElement::into_any_element),
+            AppView::ComputerUse => self.computer_use.clone().map(IntoElement::into_any_element),
+            AppView::Browser => self.browser.clone().map(IntoElement::into_any_element),
         }
     }
 
     pub(super) fn focus_app_view(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let focus = match self.active_app_view {
+        let Some(view) = self.active_app_view else {
+            return false;
+        };
+        self.focus_named_app_view(view, window, cx)
+    }
+    pub(super) fn focus_named_app_view(
+        &self,
+        view: AppView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focus = match Some(view) {
             Some(AppView::Notes) => self.notes.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Inbox) => self.inbox.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Automations) => {
@@ -219,6 +475,14 @@ impl Shell {
                 .usage_dashboard
                 .as_ref()
                 .map(|view| view.focus_handle(cx)),
+            Some(AppView::Limits) => self
+                .limits_dashboard
+                .as_ref()
+                .map(|view| view.focus_handle(cx)),
+            Some(AppView::ComputerUse) => {
+                self.computer_use.as_ref().map(|view| view.focus_handle(cx))
+            }
+            Some(AppView::Browser) => self.browser.as_ref().map(|view| view.focus_handle(cx)),
             None => return false,
         };
         if let Some(focus) = focus {
@@ -240,6 +504,15 @@ impl Shell {
                     notes::Event::AddToChat(note) => this.note_to_chat(note.clone(), window, cx),
                 },
             ));
+            self.app_view_events
+                .push(cx.observe(&view, |this, notes, cx| {
+                    if let Some(count) = notes.read(cx).count()
+                        && this.note_count != Some(count)
+                    {
+                        this.note_count = Some(count);
+                        this.notify_sidebar(cx);
+                    }
+                }));
             self.notes = Some(view);
         }
         if let Some(notes) = &self.notes {
@@ -405,6 +678,48 @@ impl Shell {
         self.show_app_view(AppView::Usage, window, cx);
     }
 
+    pub(super) fn open_limits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        let history_path = locked(&self.store)
+            .ok()
+            .map(|store| store.discovery_data_dir().join("usage-history.sqlite"));
+        let sources = locked(&self.store)
+            .ok()
+            .and_then(|store| monocode_core::session_discovery::default_sources(&store).ok())
+            .unwrap_or_default();
+        if self.limits_dashboard.is_none() {
+            let view = cx.new(|cx| {
+                let mut view = crate::limits_dashboard::LimitsDashboardView::new(
+                    history_path.clone(),
+                    self.workspace.project.clone(),
+                    cx,
+                );
+                view.set_sources(sources.clone(), cx);
+                view
+            });
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &crate::limits_dashboard::Event, window, cx| match event {
+                    crate::limits_dashboard::Event::Close => this.close_app_view(window, cx),
+                },
+            ));
+            self.limits_dashboard = Some(view);
+        }
+        if let Some(dashboard) = &self.limits_dashboard {
+            let cwd = self.workspace.project.clone();
+            dashboard.update(cx, |dashboard, cx| {
+                if let Some(path) = history_path {
+                    dashboard.set_history_path(path, cx);
+                }
+                dashboard.set_project(cwd, cx);
+                dashboard.set_sources(sources, cx);
+                dashboard.refresh(cx);
+            });
+        }
+        self.show_app_view(AppView::Limits, window, cx);
+    }
+
     fn note_to_chat(
         &mut self,
         note: monocode_core::notes::Note,
@@ -539,5 +854,90 @@ impl Shell {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tool_navigation_tests {
+    use super::*;
+    #[gpui::test]
+    fn browser_and_computer_use_follow_title_navigation_without_replacing_chats(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, active) = crate::shell::tests::window(cx);
+        let root = std::env::temp_dir().join(format!(
+            "monocode-tool-navigation-{}-{}",
+            std::process::id(),
+            monocode_core::mono::new_id()
+        ));
+        window
+            .update(cx, |shell, window, cx| {
+                shell.browser = Some(cx.new(|cx| {
+                    crate::browser::Browser::new(shell.workspace.project.clone(), root.clone(), cx)
+                }));
+                shell.computer_use =
+                    Some(cx.new(|cx| crate::computer_use::ComputerUse::new(root.clone(), cx)));
+                let tabs = shell.workspace.tabs.clone();
+                shell.open_browser(window, cx);
+                let browser = shell
+                    .workspace
+                    .view_pane(&TitleTab::App(AppView::Browser))
+                    .unwrap();
+                assert_eq!(shell.active_app_view, None);
+                assert_eq!(shell.workspace.active, Some(browser));
+                assert_eq!(shell.workspace.tabs, tabs);
+                let tab = shell.workspace.tab_of(active).unwrap();
+                assert_eq!(
+                    shell.workspace.layout(tab).leaf_ids(),
+                    vec![active, browser]
+                );
+                shell.open_computer_use(window, cx);
+                assert!(
+                    shell
+                        .workspace
+                        .view_pane(&TitleTab::App(AppView::ComputerUse))
+                        .is_some()
+                );
+                shell.close_app_view(window, cx);
+                shell.close_app_view(window, cx);
+                assert_eq!(shell.workspace.active, Some(active));
+                assert_eq!(shell.workspace.tabs, tabs);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+    #[gpui::test]
+    fn web_links_discard_superseded_and_departed_requests(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let request = |url: &str| crate::web_links::Open {
+            url: url.into(),
+            cwd: None,
+            invert: false,
+            embedded: Some(false),
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                shell.route_web_link(&request("https://first.example"), window, cx);
+                shell.route_web_link(&request("HTTPS://latest.example"), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://latest.example/"));
+        window
+            .update(cx, |shell, window, cx| {
+                shell.route_web_link(&request("https://departed.example"), window, cx);
+                shell.navigation_revision += 1;
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://latest.example/"));
+        window
+            .update(cx, |shell, window, cx| {
+                shell.route_web_link(&request("https://superseded.example"), window, cx);
+                shell.route_web_link(&request("MAILTO:test@example.com"), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("MAILTO:test@example.com"));
     }
 }

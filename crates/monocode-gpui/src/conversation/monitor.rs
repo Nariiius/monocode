@@ -15,13 +15,17 @@ impl EventEmitter<OpenAgentSession> for Conversation {}
 
 impl Conversation {
     pub(super) fn monitor_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        bar_trigger("live-agent-monitor", "dashboard", "Agents".into())
+        workspace_button("live-agent-monitor", "dashboard", "Agents".into(), true)
             .aria_label("Monitor main agent and subagents")
             .aria_expanded(self.monitor.open)
             .child(self.monitor.anchor.probe())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.monitor.open = !this.monitor.open;
                 this.menu = None;
+                this.omp_tasks.open = false;
+                this.tree.open = false;
+                this.team.open = false;
+                this.close_inspector(cx);
                 cx.notify();
             }))
             .into_any_element()
