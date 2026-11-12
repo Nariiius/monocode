@@ -300,7 +300,27 @@ impl TextDocument {
 
 /// Preserve permissions and symlinks, and refuse to overwrite a changed file.
 pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result<Vec<u8>, String> {
-    if text.len() > MAX_TEXT_BYTES || text.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
+    save_with_limits(path, document, text, true)
+}
+
+/// Structured editors can contain long quoted CSV fields, notebook output or
+/// inline images. Their total byte bound and stale-file checks still apply.
+pub fn save_structured_document(
+    path: &Path,
+    document: &TextDocument,
+    text: &str,
+) -> Result<Vec<u8>, String> {
+    save_with_limits(path, document, text, false)
+}
+fn save_with_limits(
+    path: &Path,
+    document: &TextDocument,
+    text: &str,
+    line_limit: bool,
+) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_TEXT_BYTES
+        || (line_limit && text.split('\n').any(|line| line.len() > MAX_LINE_BYTES))
+    {
         return Err("Text exceeds the editor size limit.".into());
     }
     if super::remote::is_remote(path) {

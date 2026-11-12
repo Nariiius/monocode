@@ -464,26 +464,25 @@ fn folds(tree: &Tree, text: &str) -> Vec<Fold> {
                     && matches!(
                         (open.kind(), close.kind()),
                         ("{", "}") | ("[", "]") | ("(", ")")
-                    ) =>
+                    )
+                    && open.end_position().row < close.start_position().row =>
             {
-                if open.end_position().row < close.start_position().row {
-                    add(
-                        open.start_position().row,
-                        open.end_byte(),
-                        close.start_byte(),
-                    );
-                }
+                add(
+                    open.start_position().row,
+                    open.end_byte(),
+                    close.start_byte(),
+                );
             }
             (Some(open), Some(close))
-                if open.kind().ends_with("start_tag") && close.kind() == "end_tag" =>
+                if open.kind().ends_with("start_tag")
+                    && close.kind() == "end_tag"
+                    && open.end_position().row < close.start_position().row =>
             {
-                if open.end_position().row < close.start_position().row {
-                    add(
-                        open.start_position().row,
-                        open.end_byte(),
-                        close.start_byte(),
-                    );
-                }
+                add(
+                    open.start_position().row,
+                    open.end_byte(),
+                    close.start_byte(),
+                );
             }
             // `do … end`, `def … end`, `class … end` and friends.
             (Some(_), Some(close)) if !close.is_named() && close.kind() == "end" => {

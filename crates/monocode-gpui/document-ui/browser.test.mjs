@@ -1,0 +1,40 @@
+import {test,before,after} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {chromium} from '@playwright/test';
+let browser;
+const instrumentation=await readFile(new URL('../src/browser/page.js',import.meta.url),'utf8');
+before(async()=>browser=await chromium.launch({channel:'chrome',headless:true}));
+after(async()=>browser?.close());
+test('tab mute applies to dynamically inserted media and resists page unmute',async()=>{
+ const page=await browser.newPage();await page.setContent('<video id="first"></video>');await page.addScriptTag({content:instrumentation});
+ await page.evaluate(()=>{window.__monocodeBrowser.run({action:'mute',muted:true});const media=document.createElement('audio');media.id='late';document.body.append(media);});
+ await page.waitForFunction(()=>document.querySelector('#late').muted);
+ assert.equal(await page.locator('#first').evaluate(e=>e.muted),true);
+ await page.locator('#first').evaluate(e=>e.muted=false);await page.waitForFunction(()=>document.querySelector('#first').muted);
+ await page.evaluate(()=>window.__monocodeBrowser.run({action:'mute',muted:false}));assert.equal(await page.locator('#late').evaluate(e=>e.muted),false);await page.close();
+});
+test('browser actions operate the observed document and snapshots omit field values',async()=>{
+ const page=await browser.newPage();
+ await page.setContent('<input id="name"><input id="password" type="password" value="secret"><select id="choice"><option>a</option><option>b</option></select><button id="apply" onclick="document.querySelector(\'output\').textContent=document.querySelector(\'#name\').value">Apply</button><output></output>');
+ await page.addScriptTag({content:instrumentation});
+ const run=input=>page.evaluate(input=>window.__monocodeBrowser.run(input),input);
+ await run({action:'type',selector:'#name',text:'reviewed'});
+ await run({action:'select',selector:'#choice',text:'b'});
+ await run({action:'click',selector:'#apply'});
+ assert.equal(await page.locator('output').textContent(),'reviewed');
+ assert.equal(await page.locator('select').inputValue(),'b');
+ const snap=await run({action:'snapshot'});assert.ok(snap.elements.some(e=>e.selector==='#apply'));assert.ok(!JSON.stringify(snap).includes('secret'));
+ const capture=await run({action:'capture',selector:'body'});assert.ok(!capture.html.includes('secret'));assert.ok(capture.css.display);
+ assert.ok(await page.locator('div[aria-hidden=true]').count());
+ await page.close();
+});
+test('browser console is bounded and picker captures DOM and styles without an app bridge',async()=>{
+ const page=await browser.newPage();await page.setContent('<button id="target" style="padding:12px">Selected</button>');await page.addScriptTag({content:instrumentation});
+ await page.evaluate(()=>{for(let i=0;i<250;i++)console.log('message '+i);window.__monocodeBrowser.run({action:'pick'});});
+ await page.locator('#target').click();
+ const status=await page.evaluate(()=>window.__monocodeBrowser.run({action:'status'}));assert.equal(status.pick.selector,'#target');assert.equal(status.pick.css.padding,'12px');
+ assert.equal(await page.evaluate(()=>window.__monocodeBrowser.run({action:'console'}).length),200);
+ assert.equal(await page.evaluate(()=>Boolean(window.webkit?.messageHandlers)),false);
+ await page.close();
+});

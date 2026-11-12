@@ -23,6 +23,7 @@ mod media;
 mod parity_tests;
 mod search;
 mod selection;
+pub(crate) mod studio;
 
 actions!(
     file_editor,
@@ -174,6 +175,7 @@ pub(crate) struct FileEditor {
     markdown: Option<Entity<TranscriptView>>,
     markdown_source: SharedString,
     navigation: Option<(usize, usize)>,
+    studio: studio::State,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -271,7 +273,7 @@ impl FileEditor {
             }
         })
         .detach();
-        Self {
+        let mut this = Self {
             path,
             cwd: git.read(cx).project().to_owned(),
             git,
@@ -317,9 +319,12 @@ impl FileEditor {
             markdown: None,
             markdown_source: "".into(),
             navigation: None,
+            studio: studio::State::default(),
             _subscriptions: subscriptions,
             _poll: poll,
-        }
+        };
+        this.load_editor_preferences(cx);
+        this
     }
     pub(crate) fn navigate(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
         self.navigation = Some((line, column));
@@ -364,6 +369,9 @@ impl FileEditor {
         if let Some(media) = &self.media {
             media.update(cx, |m, _| m.set_visible(visible));
         }
+        if !visible {
+            self.hide_studio(cx);
+        }
         if visible && !was {
             self.load(false, cx);
             self.refresh_git(cx);
@@ -379,6 +387,9 @@ impl FileEditor {
     }
     fn load(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.loading || self.saving {
+            return;
+        }
+        if self.load_studio(force, cx) {
             return;
         }
         self.loading = true;
@@ -424,6 +435,7 @@ impl FileEditor {
                         }
                         this.apply_navigation(cx);
                         this.update_preview(cx);
+                        this.prepare_text_studio(cx);
                         this.schedule_analysis(cx);
                         cx.emit(FileEvent::Dirty);
                     }
@@ -544,7 +556,7 @@ impl FileEditor {
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.selection.dismiss();
         let Some(doc) = &self.document else { return };
-        let dirty = self.input.read(cx).content.as_ref() != doc.text;
+        let dirty = self.current_source(cx) != doc.text;
         if self.dirty != dirty {
             self.dirty = dirty;
             cx.emit(FileEvent::Dirty);
@@ -681,7 +693,7 @@ impl FileEditor {
         if self.document.is_none() || self.saving || self.input.read(cx).is_composing() {
             return;
         }
-        let source = self.input.read(cx).content.clone();
+        let source: SharedString = self.current_source(cx).into();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
         self.formatting = Some(cx.spawn(async move |this, cx| {
@@ -704,15 +716,22 @@ impl FileEditor {
         }));
     }
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
+        if self.studio.neovim.is_some() {
+            self.error = Some("Save Neovim buffers with :write before closing Neovim.".into());
+            cx.emit(FileEvent::SaveFailed);
+            cx.notify();
+            return;
+        }
         if self.saving || self.input.read(cx).is_composing() || self.document.is_none() {
             return;
         }
         let source = self.input.read(cx).content.clone();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
-        let format = cx
-            .try_global::<crate::settings::Preferences>()
-            .is_none_or(|p| p.format_on_save);
+        let format = !self.studio.is_structured()
+            && cx
+                .try_global::<crate::settings::Preferences>()
+                .is_none_or(|p| p.format_on_save);
         self.saving = true;
         self.error = None;
         cx.spawn(async move |this, cx| {
@@ -749,15 +768,24 @@ impl FileEditor {
                 Some((
                     PathBuf::from(&this.path),
                     this.document.clone()?,
-                    this.input.read(cx).content.to_string(),
+                    this.current_source(cx),
                 ))
             }) else {
                 return;
             };
             let text = saved.clone();
+            let structured = this
+                .update(cx, |this, _| this.studio.is_structured())
+                .unwrap_or(false);
             let result = cx
                 .background_executor()
-                .spawn(async move { document::save_document(&path, &doc, &text) })
+                .spawn(async move {
+                    if structured {
+                        document::save_structured_document(&path, &doc, &text)
+                    } else {
+                        document::save_document(&path, &doc, &text)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.saving = false;
@@ -851,6 +879,11 @@ impl FileEditor {
             });
         }
         self.update_preview(cx);
+        if self.preview {
+            self.prepare_text_studio(cx);
+        } else {
+            self.hide_studio(cx);
+        }
         window.focus(&self.focus_handle(cx), cx);
         cx.notify();
     }
@@ -984,16 +1017,21 @@ impl FileEditor {
 impl gpui::Render for FileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.document.is_some();
-        let controls = ready.then(|| {
+        let controls = Some({
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .when(!self.preview, |d| d.child(self.word_wrap_control(cx)))
-                .when(self.is_markdown() || self.is_svg(), |d| {
-                    d.child(self.view_mode_control(cx))
+                .when(ready && !self.preview, |d| {
+                    d.child(self.word_wrap_control(cx))
+                        .child(self.editor_options(cx))
                 })
+                .when(
+                    self.is_markdown() || self.is_svg() || self.studio.available(),
+                    |d| d.child(self.view_mode_control(cx)),
+                )
+                .child(self.studio_controls(cx))
                 .into_any_element()
         });
         let selection_menu = self.code_selection_menu(window, cx);
@@ -1020,7 +1058,11 @@ impl gpui::Render for FileEditor {
             None if self.preview => self.svg_preview.clone().map(ImageSource::Render),
             None => None,
         };
-        let body: AnyElement = if let Some(media) = &self.media {
+        let body: AnyElement = if let Some(studio) = self.studio_view() {
+            studio.into_any_element()
+        } else if let Some(terminal) = &self.studio.neovim {
+            terminal.clone().into_any_element()
+        } else if let Some(media) = &self.media {
             media.clone().into_any_element()
         } else if let Some(image) = preview_image {
             div()
@@ -1049,7 +1091,12 @@ impl gpui::Render for FileEditor {
                     .map(|m| m.into_any_element())
                     .unwrap_or_else(|| div().into_any_element())
             } else {
-                self.input.clone().into_any_element()
+                div()
+                    .size_full()
+                    .flex()
+                    .child(div().flex_1().min_w_0().h_full().child(self.input.clone()))
+                    .children(self.editor_minimap(cx))
+                    .into_any_element()
             }
         } else {
             div()
