@@ -109,7 +109,7 @@ fn record_turn_locked(
         receipt.cost_usd = estimate_cost_with_pricing(
             pricing,
             receipt.input_tokens,
-            receipt.output_tokens,
+            receipt.output_tokens.saturating_add(receipt.other_tokens),
             receipt.cache_read_tokens,
             receipt.cache_write_tokens,
         );

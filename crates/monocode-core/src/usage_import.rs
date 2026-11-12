@@ -31,6 +31,45 @@ use std::{
     },
     time::UNIX_EPOCH,
 };
+/// Import progress phase representing the granular lifecycle of a scan operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportPhase {
+    WaitingLock,
+    Discovering,
+    Parsing,
+    Reconciling,
+    Writing,
+    Completed,
+    Cancelled,
+}
+
+/// Progress snapshot emitted during usage scan and import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProgress {
+    pub phase: ImportPhase,
+    pub harness: Option<String>,
+    pub account: Option<String>,
+    pub files_scanned: usize,
+    pub files_total: usize,
+    pub receipts_imported: usize,
+    pub receipts_duplicate: usize,
+}
+
+impl ImportProgress {
+    pub fn new(phase: ImportPhase) -> Self {
+        Self {
+            phase,
+            harness: None,
+            account: None,
+            files_scanned: 0,
+            files_total: 0,
+            receipts_imported: 0,
+            receipts_duplicate: 0,
+        }
+    }
+}
+
+const WRITE_BATCH_SIZE: usize = 256;
 
 /// Per-source coverage status reflecting parsing fidelity and reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +145,8 @@ impl ImportReport {
 pub(crate) struct ImportItem {
     pub receipt: UsageReceipt,
     pub provenance: ReceiptProvenance,
+    pub identity_timestamp: Option<u64>,
+    pub identity_alias: Option<String>,
 }
 
 pub(crate) struct ParseOutcome {
@@ -154,12 +195,31 @@ struct HistoryOrigin {
     created: u64,
     project: Option<String>,
 }
-fn history_origins(source: &Source, files: &[(PathBuf, String)]) -> HashMap<String, HistoryOrigin> {
+fn history_origins(
+    source: &Source,
+    files: &[(PathBuf, String)],
+    cache: &CheckpointStore,
+) -> HashMap<String, HistoryOrigin> {
     if !matches!(source.harness.as_str(), "omp" | "pi") {
         return HashMap::new();
     }
     let mut origins = HashMap::new();
-    for (path, _) in files {
+    for (path, fingerprint) in files {
+        if cache.is_unchanged(path, fingerprint) {
+            if let Some(value) = cache.parser_state(path).map(|state| &state["origin"]) {
+                if let Some(id) = value["id"].as_str() {
+                    let origin = HistoryOrigin {
+                        id: id.into(),
+                        parent: value["parent"].as_str().map(str::to_owned),
+                        created: readers::at(&value["created"]),
+                        project: value["project"].as_str().map(str::to_owned),
+                    };
+                    origins.insert(id.into(), origin.clone());
+                    origins.insert(path.to_string_lossy().into_owned(), origin);
+                    continue;
+                }
+            }
+        }
         let Ok(reader) = readers::open_reader(path) else {
             continue;
         };
@@ -225,7 +285,7 @@ fn scope_items(
         // OMP/Pi entry IDs are short and session-local. Their immutable recorded
         // timestamp disambiguates independently minted IDs while surviving forks.
         let identity=if matches!(source.harness.as_str(),"omp"|"pi") {
-            if let Some(at)=item.receipt.started_at {format!("{native}:{at}")} else {
+            if let Some(at)=item.identity_timestamp.or(item.receipt.started_at) {format!("{native}:{at}")} else {
                 reasons.push("Legacy assistant entry has no timestamp; fork identity coverage is partial".into());
                 format!("legacy:{native}")
             }
@@ -236,6 +296,12 @@ fn scope_items(
             item.receipt.completed_at=Some(0);
             reasons.push("Undated history is included only in All time totals".into());
         }
+        item.identity_alias = item.identity_alias.take().map(|old| {
+            let old_identity = if let Some(at) = item.identity_timestamp.or(item.receipt.started_at) {
+                format!("{old}:{at}")
+            } else { format!("legacy:{old}") };
+            format!("native:{namespace}:{old_identity}")
+        });
         let id=format!("native:{namespace}:{identity}");
         item.receipt.id=id.clone();
         item.provenance.receipt_id=id.clone();
@@ -261,22 +327,43 @@ fn now_ms() -> u64 {
 /// Incremental checkpoints are maintained beside the ledger to skip unchanged files.
 /// Incomplete trailing JSON, compressed files, and independent source failures are handled gracefully.
 pub fn refresh(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -> ImportReport {
-    with_accounting_lock(cancel, || refresh_locked(ledger_path, sources, cancel)).unwrap_or_else(
-        || {
-            let now = now_ms();
-            ImportReport {
-                sources: Vec::new(),
-                total_scanned: 0,
-                total_imported: 0,
-                total_duplicate: 0,
-                total_ambiguous: 0,
-                total_errors: 0,
-                started_at_ms: now,
-                completed_at_ms: now,
-                cancelled: true,
-            }
-        },
-    )
+    refresh_with_progress(ledger_path, sources, cancel, |_| {})
+}
+
+/// Refreshes historical usage from discovered provider histories, reporting progress at each phase.
+pub fn refresh_with_progress<F>(
+    ledger_path: &Path,
+    sources: &[Source],
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> ImportReport
+where
+    F: FnMut(ImportProgress),
+{
+    on_progress(ImportProgress::new(ImportPhase::WaitingLock));
+    with_accounting_lock(cancel, || {
+        refresh_locked(ledger_path, sources, cancel, &mut on_progress)
+    })
+    .unwrap_or_else(|| {
+        on_progress(ImportProgress::new(ImportPhase::Cancelled));
+        let now = now_ms();
+        ImportReport {
+            sources: Vec::new(),
+            total_scanned: 0,
+            total_imported: 0,
+            total_duplicate: 0,
+            total_ambiguous: 0,
+            total_errors: 0,
+            started_at_ms: now,
+            completed_at_ms: now,
+            cancelled: true,
+        }
+    })
+}
+
+/// Last persisted coverage/freshness report. Contains no transcript content.
+pub fn cached_report(ledger_path: &Path) -> Option<ImportReport> {
+    CheckpointStore::load(ledger_path).last_report
 }
 
 /// Orders native scans and live receipt reconciliation in this app process.
@@ -303,7 +390,15 @@ pub fn with_accounting_lock<T>(cancel: &AtomicBool, work: impl FnOnce() -> T) ->
     Some(work())
 }
 
-fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -> ImportReport {
+fn refresh_locked<F>(
+    ledger_path: &Path,
+    sources: &[Source],
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> ImportReport
+where
+    F: FnMut(ImportProgress),
+{
     let started_at_ms = now_ms();
     let ledger = match Ledger::open(ledger_path) {
         Ok(l) => l,
@@ -371,6 +466,15 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
             errors: Vec::new(),
             last_scan_ms: now_ms(),
         };
+        on_progress(ImportProgress {
+            phase: ImportPhase::Discovering,
+            harness: Some(source.harness.clone()),
+            account: Some(source.account.clone()),
+            files_scanned: total_scanned,
+            files_total: total_scanned,
+            receipts_imported: total_imported,
+            receipts_duplicate: total_duplicate,
+        });
 
         // Bounded candidate walk reuse from session_discovery
         let candidate_files = match readers::usage_candidates(source, cancel) {
@@ -386,11 +490,13 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
             }
         };
 
-        let origins = history_origins(source, &candidate_files);
+        let origins = history_origins(source, &candidate_files, &checkpoint_store);
         let mut source_partial_reasons = Vec::new();
         let mut source_items: Vec<ImportItem> = Vec::new();
-        let mut updated_checkpoints: Vec<(PathBuf, String, u64, usize)> = Vec::new();
+        let mut updated_checkpoints: Vec<(PathBuf, String, u64, usize, Option<serde_json::Value>)> =
+            Vec::new();
         let mut unchanged_files = 0usize;
+        let candidate_total = candidate_files.len();
 
         for (path, fingerprint) in candidate_files {
             if cancel.load(Ordering::Acquire) {
@@ -401,6 +507,16 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
             report.files_scanned += 1;
             total_scanned += 1;
 
+            on_progress(ImportProgress {
+                phase: ImportPhase::Parsing,
+                harness: Some(source.harness.clone()),
+                account: Some(source.account.clone()),
+                files_scanned: total_scanned,
+                files_total: total_scanned + (candidate_total.saturating_sub(report.files_scanned)),
+                receipts_imported: total_imported,
+                receipts_duplicate: total_duplicate,
+            });
+
             if checkpoint_store.is_unchanged(&path, &fingerprint) {
                 // Skip unchanged input file
                 unchanged_files += 1;
@@ -409,8 +525,23 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
 
             let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
+            let mut parser_state = None;
             let outcome = match source.harness.as_str() {
-                "omp" | "pi" => omp_pi::parse_omp_pi_file(source, &path, cancel),
+                "omp" | "pi" => {
+                    // An mtime-only change may be an in-place edit, not append.
+                    let old = checkpoint_store
+                        .files
+                        .get(&checkpoint::canonical_key(&path));
+                    let previous = old
+                        .filter(|old| file_size > old.file_size)
+                        .and_then(|old| old.parser_state.as_ref());
+                    omp_pi::parse_omp_pi_incremental(source, &path, cancel, previous).map(
+                        |(outcome, state)| {
+                            parser_state = state;
+                            outcome
+                        },
+                    )
+                }
                 "claude" => claude::parse_claude_file(source, &path, cancel),
                 "codex" => codex::parse_codex_file(source, &path, cancel),
                 "opencode" => opencode::parse_opencode_source(source, &path, cancel),
@@ -437,13 +568,26 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
             source_partial_reasons.extend(outcome.partial_reasons);
             let count = outcome.items.len();
             source_items.extend(outcome.items);
-            updated_checkpoints.push((path, fingerprint, file_size, count));
+            updated_checkpoints.push((path, fingerprint, file_size, count, parser_state));
         }
 
         if cancelled {
+            report.coverage = SourceCoverage::Partial {
+                reason: "Scan cancelled before this source completed".into(),
+            };
             source_reports.push(report);
             break;
         }
+
+        on_progress(ImportProgress {
+            phase: ImportPhase::Reconciling,
+            harness: Some(source.harness.clone()),
+            account: Some(source.account.clone()),
+            files_scanned: total_scanned,
+            files_total: total_scanned,
+            receipts_imported: total_imported,
+            receipts_duplicate: total_duplicate,
+        });
 
         source_items = scope_items(source, source_items, &mut source_partial_reasons, &origins);
 
@@ -454,39 +598,83 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
         report.receipts_ambiguous += ambiguous_count;
         total_ambiguous += ambiguous_count;
 
-        // Batch insert reconciled items into usage ledger
-        let batch_refs: Vec<(&UsageReceipt, Option<&ReceiptProvenance>)> = reconciled_items
-            .iter()
-            .map(|item| (&item.receipt, Some(&item.provenance)))
-            .collect();
+        // Batch insert reconciled items into usage ledger in chunks of WRITE_BATCH_SIZE (256)
+        let mut source_batch_committed = true;
+        if !reconciled_items.is_empty() {
+            for chunk in reconciled_items.chunks(WRITE_BATCH_SIZE) {
+                if cancel.load(Ordering::Acquire) {
+                    cancelled = true;
+                    source_batch_committed = false;
+                    break;
+                }
 
-        if !batch_refs.is_empty() {
-            match ledger.record_batch_with_provenance(&batch_refs) {
-                Ok(inserted) => {
-                    report.receipts_imported += inserted;
-                    report.receipts_duplicate += batch_refs.len() - inserted;
-                    total_imported += inserted;
-                    total_duplicate += batch_refs.len() - inserted;
+                on_progress(ImportProgress {
+                    phase: ImportPhase::Writing,
+                    harness: Some(source.harness.clone()),
+                    account: Some(source.account.clone()),
+                    files_scanned: total_scanned,
+                    files_total: total_scanned,
+                    receipts_imported: total_imported,
+                    receipts_duplicate: total_duplicate,
+                });
 
-                    // Update checkpoints only after successful import
-                    let now = now_ms();
-                    for (path, fp, sz, count) in updated_checkpoints {
-                        checkpoint_store.update(&path, fp, sz, count, now);
+                let batch_refs: Vec<(&UsageReceipt, Option<&ReceiptProvenance>)> = chunk
+                    .iter()
+                    .map(|item| (&item.receipt, Some(&item.provenance)))
+                    .collect();
+
+                let aliases: Vec<_> = chunk
+                    .iter()
+                    .filter_map(|item| {
+                        item.identity_alias
+                            .as_deref()
+                            .map(|old| (old, item.receipt.id.as_str()))
+                    })
+                    .collect();
+                match ledger.refresh_native_batch_with_aliases(&batch_refs, &aliases) {
+                    Ok(inserted) => {
+                        report.receipts_imported += inserted;
+                        report.receipts_duplicate += batch_refs.len() - inserted;
+                        total_imported += inserted;
+                        total_duplicate += batch_refs.len() - inserted;
+
+                        on_progress(ImportProgress {
+                            phase: ImportPhase::Writing,
+                            harness: Some(source.harness.clone()),
+                            account: Some(source.account.clone()),
+                            files_scanned: total_scanned,
+                            files_total: total_scanned,
+                            receipts_imported: total_imported,
+                            receipts_duplicate: total_duplicate,
+                        });
+                    }
+                    Err(e) => {
+                        let msg = format!("Failed to record receipt batch: {e}");
+                        report.errors.push(msg.clone());
+                        total_errors += 1;
+                        source_partial_reasons.push(msg);
+                        source_batch_committed = false;
+                        break;
                     }
                 }
-                Err(e) => {
-                    let msg = format!("Failed to record receipt batch: {e}");
-                    report.errors.push(msg.clone());
-                    total_errors += 1;
-                    source_partial_reasons.push(msg);
-                }
             }
-        } else {
-            // No new items to insert, but candidate files were processed safely
+        }
+
+        cancelled |= cancel.load(Ordering::Acquire);
+        if source_batch_committed && !cancelled {
             let now = now_ms();
-            for (path, fp, sz, count) in updated_checkpoints {
+            for (path, fp, sz, count, state) in updated_checkpoints {
                 checkpoint_store.update(&path, fp, sz, count, now);
+                checkpoint_store.set_parser_state(&path, state);
             }
+        }
+
+        if cancelled {
+            report.coverage = SourceCoverage::Partial {
+                reason: "Scan cancelled before this source completed".into(),
+            };
+            source_reports.push(report);
+            break;
         }
 
         // Formulate final coverage status
@@ -540,14 +728,23 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
         source_reports.push(report);
     }
 
-    // Persist updated checkpoints beside ledger only after successful import round
-    if !cancelled {
-        let _ = checkpoint_store.save(ledger_path);
-    }
-
     let completed_at_ms = now_ms();
 
-    ImportReport {
+    let final_phase = if cancelled {
+        ImportPhase::Cancelled
+    } else {
+        ImportPhase::Completed
+    };
+    on_progress(ImportProgress {
+        phase: final_phase,
+        harness: None,
+        account: None,
+        files_scanned: total_scanned,
+        files_total: total_scanned,
+        receipts_imported: total_imported,
+        receipts_duplicate: total_duplicate,
+    });
+    let report = ImportReport {
         sources: source_reports,
         total_scanned,
         total_imported,
@@ -557,7 +754,10 @@ fn refresh_locked(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -
         started_at_ms,
         completed_at_ms,
         cancelled,
-    }
+    };
+    checkpoint_store.last_report = Some(report.clone());
+    let _ = checkpoint_store.save(ledger_path);
+    report
 }
 
 /// Identifies receipts that cannot be safely reconciled with existing live receipts,

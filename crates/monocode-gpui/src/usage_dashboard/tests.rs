@@ -2,7 +2,7 @@ use super::*;
 use monocode_core::usage_history::{Ledger, UsagePeriod, UsageReceipt};
 use std::path::PathBuf;
 
-fn test_dir() -> PathBuf {
+pub(super) fn test_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "monocode-test-usage-{}-{}",
         std::process::id(),
@@ -12,13 +12,137 @@ fn test_dir() -> PathBuf {
     dir
 }
 
-fn sample_receipt(id: &str, provider: &str, model: &str, input: u64, output: u64) -> UsageReceipt {
+#[test]
+fn cached_coverage_is_reused_until_stale_or_a_new_source_is_added() {
+    let source = Source {
+        harness: "omp".into(),
+        root: "/fixture/omp".into(),
+        account: "default".into(),
+        label: "OMP".into(),
+    };
+    let mut report = ImportReport {
+        sources: vec![monocode_core::usage_import::SourceReport {
+            source: source.clone(),
+            coverage: SourceCoverage::Full,
+            files_scanned: 2,
+            receipts_imported: 1,
+            receipts_duplicate: 0,
+            receipts_ambiguous: 0,
+            errors: vec![],
+            last_scan_ms: 10_000,
+        }],
+        total_scanned: 2,
+        total_imported: 1,
+        total_duplicate: 0,
+        total_ambiguous: 0,
+        total_errors: 0,
+        started_at_ms: 10_000,
+        completed_at_ms: 10_000,
+        cancelled: false,
+    };
+    assert!(!source_refresh_due(
+        Some(&report),
+        std::slice::from_ref(&source),
+        39_999
+    ));
+    assert!(source_refresh_due(
+        Some(&report),
+        std::slice::from_ref(&source),
+        40_000
+    ));
+    report.sources.clear();
+    assert!(source_refresh_due(Some(&report), &[source], 10_001));
+    assert!(source_refresh_due(None, &[], 10_001));
+}
+
+#[gpui::test]
+fn scan_cancellation_refreshes_partial_results_and_rejects_old_completions(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = test_dir();
+    let path = dir.join("usage-history.sqlite");
+    let ledger = Ledger::open(&path).unwrap();
+    ledger
+        .record(&sample_receipt("partial", "omp", "model", 10, 2))
+        .unwrap();
+    let view = cx.new(|cx| UsageDashboardView::new(Some(path), String::new(), cx));
+    cx.run_until_parked();
+    let report = ImportReport {
+        sources: vec![],
+        total_scanned: 10,
+        total_imported: 1,
+        total_duplicate: 0,
+        total_ambiguous: 0,
+        total_errors: 0,
+        started_at_ms: 1,
+        completed_at_ms: 2,
+        cancelled: true,
+    };
+    view.update(cx, |view, cx| {
+        view.scan_generation = 7;
+        view.is_scanning = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        view.scan_cancel = Some(cancel.clone());
+        view.scan_progress = Some(ImportProgress {
+            phase: ImportPhase::Writing,
+            harness: Some("omp".into()),
+            account: Some("default".into()),
+            files_scanned: 10,
+            files_total: 10,
+            receipts_imported: 1,
+            receipts_duplicate: 0,
+        });
+        view.scan_elapsed_secs = 3;
+        assert!(view.format_scan_progress_summary().contains("1 imported"));
+        assert!(view.format_scan_progress_detail().contains("3s"));
+        view.cancel_scan(cx);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!view.is_scanning);
+        assert!(view.scan_progress.is_none());
+        view.finish_scan(7, report.clone(), cx);
+        assert!(view.last_import_report.as_ref().unwrap().cancelled);
+        // A restarted scan owns a new generation; an older completion cannot
+        // clear its spinner, cancellation handle or progress.
+        view.scan_generation = 8;
+        view.is_scanning = true;
+        view.scan_progress = Some(ImportProgress::new(ImportPhase::Parsing));
+        view.finish_scan(7, report, cx);
+        assert!(view.is_scanning);
+        assert_eq!(
+            view.scan_progress.as_ref().unwrap().phase,
+            ImportPhase::Parsing
+        );
+        view.is_scanning = false;
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.dashboard_data
+                .as_ref()
+                .unwrap()
+                .report
+                .summary
+                .receipt_count,
+            1
+        )
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+pub(super) fn sample_receipt(
+    id: &str,
+    provider: &str,
+    model: &str,
+    input: u64,
+    output: u64,
+) -> UsageReceipt {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
 
     UsageReceipt {
+        other_tokens: 0,
         id: id.into(),
         session_id: Some("session-1".into()),
         project: Some("/work/project-a".into()),

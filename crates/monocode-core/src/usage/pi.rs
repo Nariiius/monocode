@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -55,20 +57,13 @@ impl PiUsageProvider {
     }
 }
 
-pub(super) fn fetch_pi_usage(provider: PiUsageProvider) -> PiUsageResult {
-    let Some(dir) = agent_dir(
-        std::env::var_os("PI_CODING_AGENT_DIR"),
-        crate::accounts::home().map(|p| p.to_string_lossy().into_owned()),
-    ) else {
-        return unavailable(
-            "Pi usage needs an absolute configuration directory. Check PI_CODING_AGENT_DIR.",
-        );
-    };
-    read_usage(&dir, provider, |credential| {
+pub(super) fn fetch_pi_usage_at(provider: PiUsageProvider, dir: &Path) -> PiUsageResult {
+    read_usage(dir, provider, |credential| {
         request_usage(provider, credential, provider.endpoint())
     })
 }
 
+#[cfg(test)]
 fn agent_dir(override_dir: Option<std::ffi::OsString>, home: Option<String>) -> Option<PathBuf> {
     if let Some(value) = override_dir.filter(|v| !v.is_empty()) {
         let path = PathBuf::from(value);

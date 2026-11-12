@@ -97,11 +97,31 @@ impl Ledger {
         self.dashboard_at(filter, now_ms(), &Local)
     }
 
+    /// API-equivalent prices across the same totals, tables and calendar days.
+    /// Provider-reported costs in the durable ledger remain unchanged.
+    pub fn query_api_dashboard(
+        &self,
+        filter: &UsageFilter,
+        rates: &[api_pricing::ApiRate],
+    ) -> Result<UsageDashboard, UsageError> {
+        self.dashboard_with_rates(filter, now_ms(), &Local, Some(rates))
+    }
+
     fn dashboard_at<T: TimeZone>(
         &self,
         filter: &UsageFilter,
         now: u64,
         zone: &T,
+    ) -> Result<UsageDashboard, UsageError> {
+        self.dashboard_with_rates(filter, now, zone, None)
+    }
+
+    fn dashboard_with_rates<T: TimeZone>(
+        &self,
+        filter: &UsageFilter,
+        now: u64,
+        zone: &T,
+        rates: Option<&[api_pricing::ApiRate]>,
     ) -> Result<UsageDashboard, UsageError> {
         filter.validate()?;
         let mut filter = filter.clone();
@@ -116,6 +136,9 @@ impl Ledger {
         filter.until_ms = Some(filter.until_ms.unwrap_or(now).min(i64::MAX as u64));
         let spans = day_spans(filter.since_ms.unwrap(), filter.until_ms.unwrap(), zone);
         let mut conn = self.open_read_only()?;
+        if let Some(rates) = rates {
+            api_pricing::install_cost_view(&conn, rates)?;
+        }
         let tx = conn.transaction()?;
         let report = Self::report_on(&tx, &filter)?;
         let (clause, values) = Self::build_filter_clause(&filter);
@@ -154,7 +177,7 @@ impl Ledger {
                     COALESCE(SUM(CASE WHEN id IS NOT NULL AND cost_usd IS NULL THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0),
                     SUM(CASE WHEN cost_kind = 'recorded' THEN cost_usd ELSE NULL END),
-                    SUM(cost_usd)
+                    SUM(cost_usd), COALESCE(SUM(other_tokens), 0)
                  FROM days LEFT JOIN usage_receipts
                     ON COALESCE(completed_at, started_at, created_at) >= days.start_ms
                     AND COALESCE(completed_at, started_at, created_at) < days.end_ms
@@ -167,6 +190,7 @@ impl Ledger {
                 let output = row.get::<_, i64>(4)?.max(0) as u64;
                 let read = row.get::<_, i64>(5)?.max(0) as u64;
                 let write = row.get::<_, i64>(6)?.max(0) as u64;
+                let other = row.get::<_, i64>(12)?.max(0) as u64;
                 Ok(UsageSummary {
                     receipt_count: row.get::<_, i64>(1)?.max(0) as u64,
                     duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
@@ -174,7 +198,8 @@ impl Ledger {
                     output_tokens: output,
                     cache_read_tokens: read,
                     cache_write_tokens: write,
-                    total_tokens: input + output + read + write,
+                    other_tokens: other,
+                    total_tokens: input + output + read + write + other,
                     estimated_cost_usd: row.get(7)?,
                     unknown_pricing_count: row.get::<_, i64>(8)?.max(0) as u64,
                     known_pricing_count: row.get::<_, i64>(9)?.max(0) as u64,

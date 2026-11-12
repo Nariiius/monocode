@@ -141,6 +141,7 @@ fn parse_opencode_sqlite(
         let receipt_id = format!("opencode:{effective_session}:{mid}");
 
         let receipt = UsageReceipt {
+            other_tokens: 0,
             id: receipt_id.clone(),
             session_id: Some(effective_session.clone()),
             project: directory.clone(),
@@ -175,6 +176,8 @@ fn parse_opencode_sqlite(
         items.push(ImportItem {
             receipt,
             provenance,
+            identity_timestamp: None,
+            identity_alias: None,
         });
     }
 
@@ -314,6 +317,7 @@ fn parse_opencode_json(
             let receipt_id = format!("opencode:{session_id}:{mid}");
 
             let receipt = UsageReceipt {
+                other_tokens: 0,
                 id: receipt_id.clone(),
                 session_id: Some(session_id.clone()),
                 project: project.clone(),
@@ -348,6 +352,8 @@ fn parse_opencode_json(
             items.push(ImportItem {
                 receipt,
                 provenance,
+                identity_timestamp: None,
+                identity_alias: None,
             });
         }
     }

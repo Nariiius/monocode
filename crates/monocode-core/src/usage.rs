@@ -1,9 +1,15 @@
 //! Subscription usage, ported from rateLimits.ts and src-tauri/rate_limits.rs.
 //! Blocking probes belong on a worker. Credentials are read only, never rotated.
 pub(crate) mod claude;
+mod cursor;
 mod devin;
+pub(crate) mod freebuff;
+mod kiro;
+mod native;
 mod opencode;
 mod pi;
+
+pub use native::Source;
 
 use crate::{catalog, provider::Kind};
 use serde_json::Value;
@@ -18,6 +24,7 @@ pub struct Window {
 impl Window {
     pub fn label(&self) -> String {
         match self.minutes {
+            0 => "quota".into(),
             300 => "5h".into(),
             1_440 => "1d".into(),
             10_080 => "wk".into(),
@@ -50,6 +57,46 @@ pub struct Snapshot {
     pub extra_usage_balance: Option<f64>,
     #[serde(default)]
     pub identity: Option<crate::accounts::Identity>,
+    /// Native meter titles and incremental regeneration times, aligned with windows.
+    #[serde(default)]
+    pub window_details: Vec<WindowDetail>,
+    #[serde(default)]
+    pub native: Option<NativeQuota>,
+}
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NativeQuota {
+    pub provider: String,
+    pub model_id: String,
+    pub meters: Vec<QuotaMeter>,
+    pub notes: Vec<String>,
+}
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct QuotaMeter {
+    pub id: String,
+    pub label: String,
+    pub window_label: Option<String>,
+    pub window: Option<Window>,
+    pub model_id: Option<String>,
+    pub tier: Option<String>,
+    pub shared: bool,
+    pub unit: String,
+    pub used: Option<f64>,
+    pub limit: Option<f64>,
+    pub remaining: Option<f64>,
+    pub status: Option<String>,
+    pub notes: Vec<String>,
+    pub description: Option<String>,
+    pub reset_label: Option<String>,
+    pub resets_at: Option<i64>,
+    pub applies_to_current_model: bool,
+}
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct WindowDetail {
+    pub label: String,
+    pub resets_at: Option<i64>,
+    pub reset_label: Option<String>,
 }
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ResetCredits {
@@ -133,14 +180,37 @@ pub fn fetch_for(
     profile: &crate::accounts::Profile,
     model: Option<&str>,
 ) -> Result<Snapshot, FetchError> {
+    fetch_for_source(kind, profile, model, &Source::default())
+}
+/// Like `fetch_for`, with the exact environment/imported home used by the session.
+pub fn fetch_for_source(
+    kind: Kind,
+    profile: &crate::accounts::Profile,
+    model: Option<&str>,
+    source: &Source,
+) -> Result<Snapshot, FetchError> {
+    if kind == Kind::Freebuff {
+        return freebuff::fetch(source, model);
+    }
+    if kind.is_pi() {
+        return native::fetch(kind, profile, model, source);
+    }
+    if matches!(kind, Kind::Kiro | Kind::Cursor) && source.remote {
+        return Err(FetchError::unavailable(
+            "Account quota is unavailable for this remote CLI session.",
+        ));
+    }
+    if kind == Kind::Kiro {
+        return kiro::fetch(profile);
+    }
+    if kind == Kind::Cursor {
+        return cursor::fetch();
+    }
     if kind == Kind::Devin {
         return fetch_devin();
     }
     if kind == Kind::OpenCode {
         return fetch_opencode();
-    }
-    if kind == Kind::Pi {
-        return fetch_pi(model);
     }
     if !kind.subscription_usage() {
         return Err(FetchError::unavailable(format!(
@@ -269,7 +339,7 @@ fn parse_opencode(value: &Value) -> Snapshot {
         ..Default::default()
     }
 }
-fn fetch_pi(model: Option<&str>) -> Result<Snapshot, FetchError> {
+fn fetch_pi_at(model: Option<&str>, dir: &std::path::Path) -> Result<Snapshot, FetchError> {
     let model = model.unwrap_or("").trim_start_matches("pi:");
     let billing = if model.starts_with("anthropic/") {
         pi::PiUsageProvider::Anthropic
@@ -280,7 +350,7 @@ fn fetch_pi(model: Option<&str>) -> Result<Snapshot, FetchError> {
             "Subscription usage is unavailable for this Pi model",
         ));
     };
-    match pi::fetch_pi_usage(billing) {
+    match pi::fetch_pi_usage_at(billing, dir) {
         pi::PiUsageResult::Ok { windows } => Ok(Snapshot {
             windows: [windows.session, windows.weekly]
                 .into_iter()

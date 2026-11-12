@@ -20,7 +20,22 @@ const CLIENT_REQUEST_EXISTS: &str = "SELECT EXISTS(
     AND EXISTS(SELECT 1 FROM usage_receipts r WHERE r.id = p.receipt_id
         AND r.provider = ?2 AND r.account_id IS ?3))";
 
+const CLIENT_REQUEST_EXISTS_EXCLUDING: &str = "SELECT EXISTS(
+    SELECT 1 FROM receipt_provenance p WHERE p.client_request_id = ?1
+    AND EXISTS(SELECT 1 FROM usage_receipts r WHERE r.id = p.receipt_id
+        AND r.provider = ?2 AND r.account_id IS ?3 AND r.id != ?4))";
+
+const SOURCE_TURN_EXISTS_EXCLUDING: &str = "SELECT EXISTS(
+    SELECT 1 FROM receipt_provenance p
+    JOIN usage_receipts r ON p.receipt_id = r.id
+    WHERE r.provider = ?1
+      AND (r.account_id = ?2 OR (r.account_id IS NULL AND ?2 IS NULL))
+      AND p.source_session_id = ?3
+      AND p.source_turn_id = ?4
+      AND r.id != ?5)";
+
 mod analytics;
+pub mod api_pricing;
 pub use analytics::{DailyUsage, UsageDashboard, MAX_TREND_DAYS};
 
 /// Errors encountered while operating the usage ledger.
@@ -109,6 +124,9 @@ pub struct UsageReceipt {
     pub cache_read_tokens: u64,
     /// Cache write / creation input tokens.
     pub cache_write_tokens: u64,
+    /// Reported reasoning or otherwise unclassified tokens, separate from output.
+    #[serde(default)]
+    pub other_tokens: u64,
     /// Explicit or pre-calculated USD cost, if known.
     pub cost_usd: Option<f64>,
 }
@@ -120,7 +138,8 @@ impl UsageReceipt {
             .input_tokens
             .checked_add(self.output_tokens)
             .and_then(|n| n.checked_add(self.cache_read_tokens))
-            .and_then(|n| n.checked_add(self.cache_write_tokens));
+            .and_then(|n| n.checked_add(self.cache_write_tokens))
+            .and_then(|n| n.checked_add(self.other_tokens));
         if total.is_none_or(|n| n > i64::MAX as u64) {
             return Err(UsageError::InvalidReceipt(
                 "Token total exceeds SQLite integer range".into(),
@@ -164,6 +183,7 @@ impl UsageReceipt {
             ("output_tokens", self.output_tokens),
             ("cache_read_tokens", self.cache_read_tokens),
             ("cache_write_tokens", self.cache_write_tokens),
+            ("other_tokens", self.other_tokens),
         ] {
             if val > i64::MAX as u64 {
                 return Err(UsageError::InvalidReceipt(format!(
@@ -176,7 +196,11 @@ impl UsageReceipt {
 
     /// Total tokens recorded on this receipt without double-counting.
     pub fn total_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
+        self.input_tokens
+            + self.output_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
+            + self.other_tokens
     }
 
     /// Construct a receipt directly from parent's `TurnInfo` and session context.
@@ -230,6 +254,7 @@ impl UsageReceipt {
             output_tokens: m.output_tokens,
             cache_read_tokens: m.cache_read_tokens,
             cache_write_tokens: m.cache_write_tokens,
+            other_tokens: m.other_tokens,
             cost_usd: explicit_cost,
         };
         receipt.validate()?;
@@ -365,7 +390,10 @@ pub struct UsageSummary {
     pub cache_read_tokens: u64,
     /// Tokens written to cache.
     pub cache_write_tokens: u64,
-    /// Total tokens = input + output + cache_read + cache_write without double-counting.
+    /// Reported reasoning or otherwise unclassified tokens, separate from output.
+    #[serde(default)]
+    pub other_tokens: u64,
+    /// Total tokens includes reasoning/other without changing named categories.
     pub total_tokens: u64,
     /// Sum of estimated cost in USD for turns where pricing was available.
     pub estimated_cost_usd: Option<f64>,
@@ -441,6 +469,9 @@ pub struct ModelUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Reported reasoning or otherwise unclassified tokens, separate from output.
+    #[serde(default)]
+    pub other_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing: bool,
@@ -459,6 +490,9 @@ pub struct ProviderUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Reported reasoning or otherwise unclassified tokens, separate from output.
+    #[serde(default)]
+    pub other_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing_count: u64,
@@ -475,6 +509,9 @@ pub struct AccountUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Reported reasoning or otherwise unclassified tokens, separate from output.
+    #[serde(default)]
+    pub other_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing_count: u64,
@@ -490,6 +527,9 @@ pub struct ProjectUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Reported reasoning or otherwise unclassified tokens, separate from output.
+    #[serde(default)]
+    pub other_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing_count: u64,
@@ -745,6 +785,8 @@ pub fn estimate_cost_with_pricing(
     }
 }
 
+type ReceiptPricing = (Option<f64>, Option<CostKind>, Option<f64>);
+
 /// Durable SQLite usage ledger.
 #[derive(Clone, Debug)]
 pub struct Ledger {
@@ -772,6 +814,7 @@ impl Ledger {
                  output_tokens INTEGER NOT NULL,
                  cache_read_tokens INTEGER NOT NULL,
                  cache_write_tokens INTEGER NOT NULL,
+                 other_tokens INTEGER NOT NULL DEFAULT 0,
                  cost_usd REAL,
                  cost_kind TEXT,
                  automatic_cost_usd REAL,
@@ -836,6 +879,13 @@ impl Ledger {
         if !has_automatic {
             conn.execute(
                 "ALTER TABLE usage_receipts ADD COLUMN automatic_cost_usd REAL",
+                [],
+            )?;
+        }
+        let has_other: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_receipts') WHERE name='other_tokens')", [], |row| row.get(0))?;
+        if !has_other {
+            conn.execute(
+                "ALTER TABLE usage_receipts ADD COLUMN other_tokens INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -967,7 +1017,7 @@ impl Ledger {
         };
 
         let sql = format!(
-            "SELECT id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+            "SELECT id, input_tokens, output_tokens + other_tokens, cache_read_tokens, cache_write_tokens
              FROM usage_receipts
              WHERE {account_clause} AND (cost_kind = 'estimated' OR (cost_kind IS NULL AND cost_usd IS NULL))"
         );
@@ -1092,7 +1142,7 @@ impl Ledger {
             };
 
             let sql = format!(
-                "SELECT id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, automatic_cost_usd
+                "SELECT id, input_tokens, output_tokens + other_tokens, cache_read_tokens, cache_write_tokens, automatic_cost_usd
                  FROM usage_receipts
                  WHERE {account_clause} AND cost_kind = 'estimated'"
             );
@@ -1155,6 +1205,58 @@ impl Ledger {
         Ok(count)
     }
 
+    fn resolve_receipt_pricing(
+        conn: &Connection,
+        receipt: &UsageReceipt,
+        prov_opt: Option<&ReceiptProvenance>,
+    ) -> Result<ReceiptPricing, UsageError> {
+        let (mut cost, mut cost_kind) = if let Some(c) = receipt.cost_usd {
+            let kind = prov_opt.and_then(|p| p.cost_kind);
+            (Some(c), kind)
+        } else {
+            let override_opt = Self::find_override_on(
+                conn,
+                &receipt.provider,
+                receipt.account_id.as_deref(),
+                &receipt.model,
+            )?;
+            if let Some(price_override) = override_opt {
+                let estimated = price_override.estimate_cost(
+                    receipt.input_tokens,
+                    receipt.output_tokens.saturating_add(receipt.other_tokens),
+                    receipt.cache_read_tokens,
+                    receipt.cache_write_tokens,
+                );
+                (estimated, Some(CostKind::Estimated))
+            } else {
+                (None, None)
+            }
+        };
+
+        if cost_kind == Some(CostKind::Estimated) {
+            if let Some(price) = Self::find_override_on(
+                conn,
+                &receipt.provider,
+                receipt.account_id.as_deref(),
+                &receipt.model,
+            )? {
+                cost = price.estimate_cost(
+                    receipt.input_tokens,
+                    receipt.output_tokens.saturating_add(receipt.other_tokens),
+                    receipt.cache_read_tokens,
+                    receipt.cache_write_tokens,
+                );
+                cost_kind = Some(CostKind::Estimated);
+            }
+        }
+
+        let automatic_cost_usd = receipt
+            .cost_usd
+            .filter(|_| prov_opt.is_some_and(|p| p.cost_kind == Some(CostKind::Estimated)));
+
+        Ok((cost, cost_kind, automatic_cost_usd))
+    }
+
     /// Records a usage receipt idempotently with optional provenance metadata.
     ///
     /// Native request copies (`is_copy = true`) and duplicate requests are safely ignored
@@ -1207,45 +1309,8 @@ impl Ledger {
             }
         }
 
-        let (mut cost, mut cost_kind) = if let Some(c) = receipt.cost_usd {
-            let kind = provenance.and_then(|p| p.cost_kind);
-            (Some(c), kind)
-        } else {
-            let override_opt = Self::find_override_on(
-                &tx,
-                &receipt.provider,
-                receipt.account_id.as_deref(),
-                &receipt.model,
-            )?;
-            if let Some(price_override) = override_opt {
-                let estimated = price_override.estimate_cost(
-                    receipt.input_tokens,
-                    receipt.output_tokens,
-                    receipt.cache_read_tokens,
-                    receipt.cache_write_tokens,
-                );
-                (estimated, Some(CostKind::Estimated))
-            } else {
-                (None, None)
-            }
-        };
-
-        if cost_kind == Some(CostKind::Estimated) {
-            if let Some(price) = Self::find_override_on(
-                &tx,
-                &receipt.provider,
-                receipt.account_id.as_deref(),
-                &receipt.model,
-            )? {
-                cost = price.estimate_cost(
-                    receipt.input_tokens,
-                    receipt.output_tokens,
-                    receipt.cache_read_tokens,
-                    receipt.cache_write_tokens,
-                );
-                cost_kind = Some(CostKind::Estimated);
-            }
-        }
+        let (cost, cost_kind, automatic_cost_usd) =
+            Self::resolve_receipt_pricing(&tx, receipt, provenance)?;
         let now = analytics::now_ms();
 
         let rows = tx.execute(
@@ -1253,8 +1318,8 @@ impl Ledger {
                 id, session_id, project, provider, account_id,
                 model, model_id, started_at, completed_at, duration_ms,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                cost_usd, cost_kind, created_at, automatic_cost_usd
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO NOTHING",
             params![
                 receipt.id,
@@ -1274,7 +1339,8 @@ impl Ledger {
                 cost,
                 cost_kind.map(|k| k.as_str()),
                 now as i64,
-                receipt.cost_usd.filter(|_|provenance.is_some_and(|p|p.cost_kind==Some(CostKind::Estimated))),
+                automatic_cost_usd,
+                receipt.other_tokens as i64,
             ],
         )?;
 
@@ -1324,8 +1390,8 @@ impl Ledger {
                     id, session_id, project, provider, account_id,
                     model, model_id, started_at, completed_at, duration_ms,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    cost_usd, cost_kind, created_at, automatic_cost_usd
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                    cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(id) DO NOTHING",
             )?;
 
@@ -1373,45 +1439,8 @@ impl Ledger {
                     }
                 }
 
-                let (mut cost, mut cost_kind) = if let Some(c) = receipt.cost_usd {
-                    let kind = prov_opt.and_then(|p| p.cost_kind);
-                    (Some(c), kind)
-                } else {
-                    let override_opt = Self::find_override_on(
-                        &tx,
-                        &receipt.provider,
-                        receipt.account_id.as_deref(),
-                        &receipt.model,
-                    )?;
-                    if let Some(price_override) = override_opt {
-                        let estimated = price_override.estimate_cost(
-                            receipt.input_tokens,
-                            receipt.output_tokens,
-                            receipt.cache_read_tokens,
-                            receipt.cache_write_tokens,
-                        );
-                        (estimated, Some(CostKind::Estimated))
-                    } else {
-                        (None, None)
-                    }
-                };
-
-                if cost_kind == Some(CostKind::Estimated) {
-                    if let Some(price) = Self::find_override_on(
-                        &tx,
-                        &receipt.provider,
-                        receipt.account_id.as_deref(),
-                        &receipt.model,
-                    )? {
-                        cost = price.estimate_cost(
-                            receipt.input_tokens,
-                            receipt.output_tokens,
-                            receipt.cache_read_tokens,
-                            receipt.cache_write_tokens,
-                        );
-                        cost_kind = Some(CostKind::Estimated);
-                    }
-                }
+                let (cost, cost_kind, automatic_cost_usd) =
+                    Self::resolve_receipt_pricing(&tx, receipt, *prov_opt)?;
                 let rows = insert_receipt_stmt.execute(params![
                     receipt.id,
                     receipt.session_id,
@@ -1430,9 +1459,8 @@ impl Ledger {
                     cost,
                     cost_kind.map(|k| k.as_str()),
                     now as i64,
-                    receipt.cost_usd.filter(
-                        |_| prov_opt.is_some_and(|p| p.cost_kind == Some(CostKind::Estimated))
-                    ),
+                    automatic_cost_usd,
+                    receipt.other_tokens as i64,
                 ])?;
 
                 if rows > 0 {
@@ -1455,6 +1483,228 @@ impl Ledger {
 
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Atomically refreshes or inserts a batch of native receipts and their provenance.
+    ///
+    /// Rejects non-`native:` receipt IDs.
+    /// Skips copied turns (`is_copy = true`) and provenance aliases to another existing request.
+    /// Inserts new native IDs, and updates changed native receipt categories, model, project,
+    /// timestamps, automatic baseline, reported/estimated costs, and provenance for the same immutable ID.
+    pub fn refresh_native_batch(
+        &self,
+        items: &[(&UsageReceipt, Option<&ReceiptProvenance>)],
+    ) -> Result<usize, UsageError> {
+        self.refresh_native_batch_with_aliases(items, &[])
+    }
+
+    /// Migrate exact former native keys supplied by the source parser in the
+    /// same transaction as corrections. Never renames live or other-account rows.
+    pub fn refresh_native_batch_with_aliases(
+        &self,
+        items: &[(&UsageReceipt, Option<&ReceiptProvenance>)],
+        aliases: &[(&str, &str)],
+    ) -> Result<usize, UsageError> {
+        for (receipt, _) in items {
+            receipt.validate()?;
+            if !receipt.id.starts_with("native:") {
+                return Err(UsageError::InvalidReceipt(format!(
+                    "Receipt id '{}' is not native (expected prefix 'native:')",
+                    receipt.id
+                )));
+            }
+        }
+
+        let mut conn = self.open_conn()?;
+        let tx = conn.transaction()?;
+        for &(old, new) in aliases {
+            let Some((receipt, provenance)) = items.iter().find(|(receipt, _)| receipt.id == new)
+            else {
+                return Err(UsageError::InvalidReceipt(
+                    "Alias target is missing from the native batch".into(),
+                ));
+            };
+            if !old.starts_with("native:") || !new.starts_with("native:") {
+                return Err(UsageError::InvalidReceipt(
+                    "Only native receipt aliases may be corrected".into(),
+                ));
+            }
+            if old == new || provenance.is_some_and(|p| p.is_copy) {
+                continue;
+            }
+            let owned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_receipts WHERE id=?1 AND provider=?2 AND account_id IS ?3)",
+                params![old, receipt.provider, receipt.account_id], |row|row.get(0),
+            )?;
+            if !owned {
+                continue;
+            }
+            let canonical: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_receipts WHERE id=?1)",
+                [new],
+                |row| row.get(0),
+            )?;
+            if canonical {
+                tx.execute("DELETE FROM receipt_provenance WHERE receipt_id=?1", [old])?;
+                tx.execute("DELETE FROM usage_receipts WHERE id=?1", [old])?;
+            } else {
+                tx.execute(
+                    "UPDATE usage_receipts SET id=?2 WHERE id=?1",
+                    params![old, new],
+                )?;
+                tx.execute(
+                    "UPDATE receipt_provenance SET receipt_id=?2 WHERE receipt_id=?1",
+                    params![old, new],
+                )?;
+            }
+        }
+        let mut refreshed = 0;
+        let now = analytics::now_ms();
+
+        {
+            let mut insert_receipt_stmt = tx.prepare(
+                "INSERT INTO usage_receipts (
+                    id, session_id, project, provider, account_id,
+                    model, model_id, started_at, completed_at, duration_ms,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                    cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    project = excluded.project,
+                    provider = excluded.provider,
+                    account_id = excluded.account_id,
+                    model = excluded.model,
+                    model_id = excluded.model_id,
+                    started_at = excluded.started_at,
+                    completed_at = excluded.completed_at,
+                    duration_ms = excluded.duration_ms,
+                    input_tokens = excluded.input_tokens,
+                    output_tokens = excluded.output_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    cache_write_tokens = excluded.cache_write_tokens,
+                    other_tokens = excluded.other_tokens,
+                    cost_usd = excluded.cost_usd,
+                    cost_kind = excluded.cost_kind,
+                    automatic_cost_usd = excluded.automatic_cost_usd
+                 WHERE
+                    usage_receipts.session_id IS NOT excluded.session_id OR
+                    usage_receipts.project IS NOT excluded.project OR
+                    usage_receipts.provider IS NOT excluded.provider OR
+                    usage_receipts.account_id IS NOT excluded.account_id OR
+                    usage_receipts.model IS NOT excluded.model OR
+                    usage_receipts.model_id IS NOT excluded.model_id OR
+                    usage_receipts.started_at IS NOT excluded.started_at OR
+                    usage_receipts.completed_at IS NOT excluded.completed_at OR
+                    usage_receipts.duration_ms IS NOT excluded.duration_ms OR
+                    usage_receipts.input_tokens IS NOT excluded.input_tokens OR
+                    usage_receipts.output_tokens IS NOT excluded.output_tokens OR
+                    usage_receipts.cache_read_tokens IS NOT excluded.cache_read_tokens OR
+                    usage_receipts.cache_write_tokens IS NOT excluded.cache_write_tokens OR
+                    usage_receipts.other_tokens IS NOT excluded.other_tokens OR
+                    usage_receipts.cost_usd IS NOT excluded.cost_usd OR
+                    usage_receipts.cost_kind IS NOT excluded.cost_kind OR
+                    usage_receipts.automatic_cost_usd IS NOT excluded.automatic_cost_usd",
+            )?;
+
+            let mut insert_prov_stmt = tx.prepare(
+                "INSERT INTO receipt_provenance (
+                    receipt_id, source_session_id, source_turn_id, provider_turn_id,
+                    client_request_id, is_copy, cost_kind, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(receipt_id) DO UPDATE SET
+                    source_session_id = excluded.source_session_id,
+                    source_turn_id = excluded.source_turn_id,
+                    provider_turn_id = excluded.provider_turn_id,
+                    client_request_id = excluded.client_request_id,
+                    is_copy = excluded.is_copy,
+                    cost_kind = excluded.cost_kind
+                 WHERE
+                    receipt_provenance.source_session_id IS NOT excluded.source_session_id OR
+                    receipt_provenance.source_turn_id IS NOT excluded.source_turn_id OR
+                    receipt_provenance.provider_turn_id IS NOT excluded.provider_turn_id OR
+                    receipt_provenance.client_request_id IS NOT excluded.client_request_id OR
+                    receipt_provenance.is_copy IS NOT excluded.is_copy OR
+                    receipt_provenance.cost_kind IS NOT excluded.cost_kind",
+            )?;
+
+            let mut client_req_stmt = tx.prepare(CLIENT_REQUEST_EXISTS_EXCLUDING)?;
+            let mut source_turn_stmt = tx.prepare(SOURCE_TURN_EXISTS_EXCLUDING)?;
+
+            for (receipt, prov_opt) in items {
+                if let Some(prov) = prov_opt {
+                    if prov.is_copy {
+                        continue;
+                    }
+                    if let Some(req_id) = &prov.client_request_id {
+                        let exists: bool = client_req_stmt.query_row(
+                            params![req_id, receipt.provider, receipt.account_id, receipt.id],
+                            |row| row.get(0),
+                        )?;
+                        if exists {
+                            continue;
+                        }
+                    }
+                    if let (Some(s_id), Some(t_id)) =
+                        (&prov.source_session_id, &prov.source_turn_id)
+                    {
+                        let exists: bool = source_turn_stmt.query_row(
+                            params![receipt.provider, receipt.account_id, s_id, t_id, receipt.id],
+                            |row| row.get(0),
+                        )?;
+                        if exists {
+                            continue;
+                        }
+                    }
+                }
+
+                let (cost, cost_kind, automatic_cost_usd) =
+                    Self::resolve_receipt_pricing(&tx, receipt, *prov_opt)?;
+
+                let receipt_rows = insert_receipt_stmt.execute(params![
+                    receipt.id,
+                    receipt.session_id,
+                    receipt.project,
+                    receipt.provider,
+                    receipt.account_id,
+                    receipt.model,
+                    receipt.model_id,
+                    receipt.started_at.map(|s| s as i64),
+                    receipt.completed_at.map(|c| c as i64),
+                    receipt.duration_ms as i64,
+                    receipt.input_tokens as i64,
+                    receipt.output_tokens as i64,
+                    receipt.cache_read_tokens as i64,
+                    receipt.cache_write_tokens as i64,
+                    cost,
+                    cost_kind.map(|k| k.as_str()),
+                    now as i64,
+                    automatic_cost_usd,
+                    receipt.other_tokens as i64,
+                ])?;
+
+                let mut prov_rows = 0;
+                if let Some(prov) = prov_opt {
+                    prov_rows = insert_prov_stmt.execute(params![
+                        receipt.id,
+                        prov.source_session_id,
+                        prov.source_turn_id,
+                        prov.provider_turn_id,
+                        prov.client_request_id,
+                        if prov.is_copy { 1 } else { 0 },
+                        cost_kind.map(|k| k.as_str()),
+                        now as i64,
+                    ])?;
+                }
+
+                if receipt_rows > 0 || prov_rows > 0 {
+                    refreshed += 1;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(refreshed)
     }
 
     /// Retrieves provenance metadata for a receipt, if available.
@@ -1590,7 +1840,7 @@ impl Ledger {
                 COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0),
                 SUM(CASE WHEN cost_kind = 'recorded' THEN cost_usd ELSE NULL END),
-                SUM(cost_usd)
+                SUM(cost_usd), COALESCE(SUM(other_tokens), 0)
              FROM usage_receipts {where_clause}"
         );
 
@@ -1614,7 +1864,9 @@ impl Ledger {
             let output_u64 = output.max(0) as u64;
             let cache_read_u64 = cache_read.max(0) as u64;
             let cache_write_u64 = cache_write.max(0) as u64;
-            let total_tokens = input_u64 + output_u64 + cache_read_u64 + cache_write_u64;
+            let other_tokens = row.get::<_, i64>(11)?.max(0) as u64;
+            let total_tokens =
+                input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(UsageSummary {
                 receipt_count: count.max(0) as u64,
@@ -1623,6 +1875,7 @@ impl Ledger {
                 output_tokens: output_u64,
                 cache_read_tokens: cache_read_u64,
                 cache_write_tokens: cache_write_u64,
+                other_tokens,
                 total_tokens,
                 estimated_cost_usd,
                 unknown_pricing_count: unknown_count.max(0) as u64,
@@ -1664,10 +1917,10 @@ impl Ledger {
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
                 COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0),
-                provider
+                provider, COALESCE(SUM(other_tokens), 0)
              FROM usage_receipts {where_clause}
              GROUP BY provider, model
-             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC, provider, model"
+             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, provider, model"
         );
 
         let mut stmt_models = conn.prepare(&sql_models)?;
@@ -1685,7 +1938,9 @@ impl Ledger {
             let output_u64 = output.max(0) as u64;
             let cache_read_u64 = cache_read.max(0) as u64;
             let cache_write_u64 = cache_write.max(0) as u64;
-            let total_tokens = input_u64 + output_u64 + cache_read_u64 + cache_write_u64;
+            let other_tokens = row.get::<_, i64>(9)?.max(0) as u64;
+            let total_tokens =
+                input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(ModelUsage {
                 provider: row.get(8)?,
@@ -1695,6 +1950,7 @@ impl Ledger {
                 output_tokens: output_u64,
                 cache_read_tokens: cache_read_u64,
                 cache_write_tokens: cache_write_u64,
+                other_tokens,
                 total_tokens,
                 cost_usd,
                 unknown_pricing: unknown_count > 0,
@@ -1718,10 +1974,10 @@ impl Ledger {
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
-                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0)
              FROM usage_receipts {where_clause}
              GROUP BY provider
-             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC, provider"
+             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, provider"
         );
 
         let mut stmt_prov = conn.prepare(&sql_prov)?;
@@ -1739,7 +1995,9 @@ impl Ledger {
             let output_u64 = output.max(0) as u64;
             let cache_read_u64 = cache_read.max(0) as u64;
             let cache_write_u64 = cache_write.max(0) as u64;
-            let total_tokens = input_u64 + output_u64 + cache_read_u64 + cache_write_u64;
+            let other_tokens = row.get::<_, i64>(8)?.max(0) as u64;
+            let total_tokens =
+                input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(ProviderUsage {
                 provider,
@@ -1748,6 +2006,7 @@ impl Ledger {
                 output_tokens: output_u64,
                 cache_read_tokens: cache_read_u64,
                 cache_write_tokens: cache_write_u64,
+                other_tokens,
                 total_tokens,
                 cost_usd,
                 unknown_pricing_count: unknown_count.max(0) as u64,
@@ -1771,10 +2030,10 @@ impl Ledger {
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
-                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0)
              FROM usage_receipts {where_clause}
              GROUP BY provider, account_id
-             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC, provider, account_id"
+             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, provider, account_id"
         );
 
         let mut stmt_acc = conn.prepare(&sql_acc)?;
@@ -1793,7 +2052,9 @@ impl Ledger {
             let output_u64 = output.max(0) as u64;
             let cache_read_u64 = cache_read.max(0) as u64;
             let cache_write_u64 = cache_write.max(0) as u64;
-            let total_tokens = input_u64 + output_u64 + cache_read_u64 + cache_write_u64;
+            let other_tokens = row.get::<_, i64>(9)?.max(0) as u64;
+            let total_tokens =
+                input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(AccountUsage {
                 provider,
@@ -1803,6 +2064,7 @@ impl Ledger {
                 output_tokens: output_u64,
                 cache_read_tokens: cache_read_u64,
                 cache_write_tokens: cache_write_u64,
+                other_tokens,
                 total_tokens,
                 cost_usd,
                 unknown_pricing_count: unknown_count.max(0) as u64,
@@ -1825,10 +2087,10 @@ impl Ledger {
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
-                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0)
              FROM usage_receipts {where_clause}
              GROUP BY project
-             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC, project"
+             ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, project"
         );
 
         let mut stmt_proj = conn.prepare(&sql_proj)?;
@@ -1846,7 +2108,9 @@ impl Ledger {
             let output_u64 = output.max(0) as u64;
             let cache_read_u64 = cache_read.max(0) as u64;
             let cache_write_u64 = cache_write.max(0) as u64;
-            let total_tokens = input_u64 + output_u64 + cache_read_u64 + cache_write_u64;
+            let other_tokens = row.get::<_, i64>(8)?.max(0) as u64;
+            let total_tokens =
+                input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(ProjectUsage {
                 project,
@@ -1855,6 +2119,7 @@ impl Ledger {
                 output_tokens: output_u64,
                 cache_read_tokens: cache_read_u64,
                 cache_write_tokens: cache_write_u64,
+                other_tokens,
                 total_tokens,
                 cost_usd,
                 unknown_pricing_count: unknown_count.max(0) as u64,
@@ -2009,7 +2274,7 @@ impl Ledger {
                 id, session_id, project, provider, account_id,
                 model, model_id, started_at, completed_at, duration_ms,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                cost_usd
+                cost_usd, other_tokens
              FROM usage_receipts {where_clause} {limit_clause}"
         );
 
@@ -2049,6 +2314,7 @@ impl Ledger {
                 output_tokens: output_tokens.max(0) as u64,
                 cache_read_tokens: cache_read_tokens.max(0) as u64,
                 cache_write_tokens: cache_write_tokens.max(0) as u64,
+                other_tokens: row.get::<_, i64>(15)?.max(0) as u64,
                 cost_usd,
             })
         })?;
@@ -2087,6 +2353,7 @@ mod tests {
 
     pub(super) fn test_receipt(id: &str, provider: &str, model: &str) -> UsageReceipt {
         UsageReceipt {
+            other_tokens: 0,
             id: id.into(),
             session_id: Some("session-1".into()),
             project: Some("/workspace/project-a".into()),
@@ -2103,6 +2370,62 @@ mod tests {
             cache_write_tokens: 100,
             cost_usd: None,
         }
+    }
+
+    #[test]
+    fn legacy_ledger_migration_and_native_repair_keep_other_tokens_out_of_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite");
+        let ledger = Ledger::open(&path).unwrap();
+        let mut receipt = test_receipt("native:source:entry", "omp", "model");
+        receipt.input_tokens = 100;
+        receipt.output_tokens = 50;
+        receipt.cache_read_tokens = 200;
+        receipt.cache_write_tokens = 30;
+        receipt.started_at = None;
+        receipt.completed_at = Some(analytics::now_ms());
+        ledger.record(&receipt).unwrap();
+        ledger
+            .open_conn()
+            .unwrap()
+            .execute("ALTER TABLE usage_receipts DROP COLUMN other_tokens", [])
+            .unwrap();
+        let migrated = Ledger::open(&path).unwrap();
+        assert_eq!(
+            migrated.list_receipts(&UsageFilter::new(), None).unwrap()[0].other_tokens,
+            0
+        );
+        receipt.other_tokens = 20;
+        assert_eq!(
+            migrated.refresh_native_batch(&[(&receipt, None)]).unwrap(),
+            1
+        );
+        assert_eq!(
+            migrated.refresh_native_batch(&[(&receipt, None)]).unwrap(),
+            0
+        );
+        let dashboard = migrated.query_dashboard(&UsageFilter::new()).unwrap();
+        let summary = &dashboard.report.summary;
+        assert_eq!(summary.receipt_count, 1);
+        assert_eq!(summary.output_tokens, 50);
+        assert_eq!(summary.other_tokens, 20);
+        assert_eq!(summary.total_tokens, 400);
+        assert_eq!(dashboard.report.models[0].total_tokens, 400);
+        assert_eq!(dashboard.report.providers[0].total_tokens, 400);
+        assert_eq!(dashboard.report.accounts[0].total_tokens, 400);
+        assert_eq!(dashboard.report.projects[0].total_tokens, 400);
+        assert_eq!(
+            dashboard
+                .days
+                .iter()
+                .map(|day| day.summary.total_tokens)
+                .sum::<u64>(),
+            400
+        );
+        assert_eq!(
+            migrated.list_receipts(&UsageFilter::new(), None).unwrap()[0].total_tokens(),
+            400
+        );
     }
 
     #[test]
@@ -2313,6 +2636,7 @@ mod tests {
             provider: "anthropic".into(),
             model: "claude-opus".into(),
             metrics: Some(TurnMetrics {
+                other_tokens: 0,
                 input_tokens: 0,
                 output_tokens: 0,
                 cache_read_tokens: 0,
@@ -2336,6 +2660,7 @@ mod tests {
     #[test]
     fn cache_ratio_and_accounting_without_double_counting() {
         let mut summary = UsageSummary {
+            other_tokens: 0,
             receipt_count: 1,
             duration_ms: 1000,
             input_tokens: 800,
@@ -2415,6 +2740,7 @@ mod tests {
             completed_at: Some(3500),
             first_token_ms: None,
             metrics: Some(TurnMetrics {
+                other_tokens: 0,
                 input_tokens: 500,
                 output_tokens: 150,
                 cache_read_tokens: 50,
@@ -2980,5 +3306,287 @@ mod tests {
                 .unwrap());
         }
         assert_eq!(ledger.query(&UsageFilter::new()).unwrap().receipt_count, 2);
+    }
+
+    #[test]
+    fn refresh_native_batch_corrects_old_row_without_incrementing_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("usage.db")).unwrap();
+
+        let mut old_receipt = test_receipt("native:ant:turn-1", "anthropic", "claude-3-5-sonnet");
+        old_receipt.input_tokens = 1000;
+        old_receipt.output_tokens = 500;
+        old_receipt.cache_read_tokens = 0;
+        old_receipt.cache_write_tokens = 0;
+        old_receipt.cost_usd = Some(0.015);
+        let old_prov = ReceiptProvenance {
+            receipt_id: "native:ant:turn-1".into(),
+            source_session_id: Some("sess-1".into()),
+            source_turn_id: Some("turn-1".into()),
+            client_request_id: Some("req-1".into()),
+            is_copy: false,
+            cost_kind: Some(CostKind::Estimated),
+            ..Default::default()
+        };
+        assert!(ledger
+            .record_with_provenance(&old_receipt, Some(&old_prov))
+            .unwrap());
+
+        let initial_query = ledger.query(&UsageFilter::new()).unwrap();
+        assert_eq!(initial_query.receipt_count, 1);
+        assert_eq!(initial_query.total_tokens, 1500);
+        assert_eq!(initial_query.total_cost_usd, Some(0.015));
+
+        // Reparser sends corrected tokens and cost for same native ID
+        let mut corrected_receipt =
+            test_receipt("native:ant:turn-1", "anthropic", "claude-3-5-sonnet");
+        corrected_receipt.input_tokens = 2000;
+        corrected_receipt.output_tokens = 1000;
+        corrected_receipt.cache_read_tokens = 0;
+        corrected_receipt.cache_write_tokens = 0;
+        corrected_receipt.cost_usd = Some(0.030);
+        let corrected_prov = ReceiptProvenance {
+            receipt_id: "native:ant:turn-1".into(),
+            source_session_id: Some("sess-1".into()),
+            source_turn_id: Some("turn-1".into()),
+            client_request_id: Some("req-1".into()),
+            is_copy: false,
+            cost_kind: Some(CostKind::Estimated),
+            ..Default::default()
+        };
+
+        let refreshed = ledger
+            .refresh_native_batch(&[(&corrected_receipt, Some(&corrected_prov))])
+            .unwrap();
+        assert_eq!(refreshed, 1);
+
+        let updated_query = ledger.query(&UsageFilter::new()).unwrap();
+        assert_eq!(
+            updated_query.receipt_count, 1,
+            "receipt count must not increment on update"
+        );
+        assert_eq!(updated_query.total_tokens, 3000);
+        assert_eq!(updated_query.total_cost_usd, Some(0.030));
+    }
+
+    #[test]
+    fn refresh_native_batch_preserves_live_rows_and_rejects_non_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("usage.db")).unwrap();
+
+        // 1. Live row (does not start with native:)
+        let mut live_receipt = test_receipt("live:turn-1", "anthropic", "claude-3-5-sonnet");
+        live_receipt.input_tokens = 500;
+        live_receipt.output_tokens = 250;
+        live_receipt.cost_usd = Some(0.05);
+        let live_prov = ReceiptProvenance {
+            receipt_id: "live:turn-1".into(),
+            source_session_id: Some("sess-live".into()),
+            source_turn_id: Some("turn-live".into()),
+            client_request_id: Some("req-live-1".into()),
+            is_copy: false,
+            cost_kind: Some(CostKind::Recorded),
+            ..Default::default()
+        };
+        assert!(ledger
+            .record_with_provenance(&live_receipt, Some(&live_prov))
+            .unwrap());
+
+        // 2. Refresh batch must reject non-native receipt IDs
+        let mut invalid_receipt =
+            test_receipt("non-native:turn-2", "anthropic", "claude-3-5-sonnet");
+        invalid_receipt.cost_usd = Some(0.01);
+        let err = ledger
+            .refresh_native_batch(&[(&invalid_receipt, None)])
+            .unwrap_err();
+        match err {
+            UsageError::InvalidReceipt(msg) => assert!(msg.contains("native:")),
+            other => panic!("expected InvalidReceipt, got {other:?}"),
+        }
+
+        // 3. Native receipt attempting to alias existing live request is skipped
+        let mut aliasing_native =
+            test_receipt("native:ant:turn-2", "anthropic", "claude-3-5-sonnet");
+        aliasing_native.cost_usd = Some(0.02);
+        let aliasing_prov = ReceiptProvenance {
+            receipt_id: "native:ant:turn-2".into(),
+            source_session_id: Some("sess-live".into()),
+            source_turn_id: Some("turn-live".into()),
+            client_request_id: Some("req-live-1".into()),
+            is_copy: false,
+            cost_kind: Some(CostKind::Recorded),
+            ..Default::default()
+        };
+        let refreshed = ledger
+            .refresh_native_batch(&[(&aliasing_native, Some(&aliasing_prov))])
+            .unwrap();
+        assert_eq!(refreshed, 0, "aliased turn must be skipped");
+
+        // Verify live receipt remains completely unchanged
+        let live_check = ledger
+            .list_receipts(&UsageFilter::new().session("session-1"), None)
+            .unwrap();
+        assert_eq!(live_check.len(), 1);
+        assert_eq!(live_check[0].id, "live:turn-1");
+        assert_eq!(live_check[0].input_tokens, 500);
+        assert_eq!(live_check[0].cost_usd, Some(0.05));
+    }
+
+    #[test]
+    fn refresh_native_batch_preserves_overrides_and_restores_corrected_automatic_on_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("usage.db")).unwrap();
+
+        // 1. Initial native receipt: 1M input, 1M output, automatic baseline = $1.00
+        let mut receipt = test_receipt("native:gpt:1", "openai", "gpt-4o");
+        receipt.account_id = None;
+        receipt.input_tokens = 1_000_000;
+        receipt.output_tokens = 1_000_000;
+        receipt.cache_read_tokens = 0;
+        receipt.cache_write_tokens = 0;
+        receipt.cost_usd = Some(1.00);
+        let prov = ReceiptProvenance {
+            cost_kind: Some(CostKind::Estimated),
+            ..Default::default()
+        };
+        assert!(ledger
+            .record_with_provenance(&receipt, Some(&prov))
+            .unwrap());
+
+        // 2. Set price override for openai / gpt-4o: $2/M input, $3/M output = $5 total
+        let price =
+            PriceOverride::new("openai", "gpt-4o").with_rates(Some(2.0), Some(3.0), None, None);
+        ledger.set_price_override(&price).unwrap();
+        assert_eq!(
+            ledger.query(&UsageFilter::new()).unwrap().total_cost_usd,
+            Some(5.0)
+        );
+
+        // 3. Importer reparses corrected tokens: 2M input, 2M output, new automatic baseline = $2.00
+        receipt.input_tokens = 2_000_000;
+        receipt.output_tokens = 2_000_000;
+        receipt.cost_usd = Some(2.00);
+
+        let refreshed = ledger
+            .refresh_native_batch(&[(&receipt, Some(&prov))])
+            .unwrap();
+        assert_eq!(refreshed, 1);
+
+        // Custom override still effective on updated tokens: 2M * 2 + 2M * 3 = $10 total
+        let query_with_override = ledger.query(&UsageFilter::new()).unwrap();
+        assert_eq!(query_with_override.receipt_count, 1);
+        assert_eq!(query_with_override.total_tokens, 4_000_000);
+        assert_eq!(query_with_override.total_cost_usd, Some(10.0));
+
+        // 4. Resetting price override restores the CORRECTED automatic cost ($2.00, not old $1.00)
+        ledger.reset_all_price_overrides().unwrap();
+        let query_after_reset = ledger.query(&UsageFilter::new()).unwrap();
+        assert_eq!(query_after_reset.total_cost_usd, Some(2.0));
+    }
+
+    #[test]
+    fn refresh_native_batch_idempotent_on_repeated_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("usage.db")).unwrap();
+
+        let mut r = test_receipt("native:idem:1", "anthropic", "claude-3-5-sonnet");
+        r.cost_usd = Some(0.01);
+        let prov = ReceiptProvenance {
+            receipt_id: "native:idem:1".into(),
+            source_session_id: Some("sess-idem".into()),
+            source_turn_id: Some("turn-idem".into()),
+            cost_kind: Some(CostKind::Recorded),
+            ..Default::default()
+        };
+
+        // First run: newly inserted -> 1
+        assert_eq!(
+            ledger.refresh_native_batch(&[(&r, Some(&prov))]).unwrap(),
+            1
+        );
+        assert_eq!(ledger.query(&UsageFilter::new()).unwrap().receipt_count, 1);
+
+        // Second run: duplicate unchanged -> 0
+        assert_eq!(
+            ledger.refresh_native_batch(&[(&r, Some(&prov))]).unwrap(),
+            0
+        );
+        assert_eq!(ledger.query(&UsageFilter::new()).unwrap().receipt_count, 1);
+    }
+
+    #[test]
+    fn refresh_native_batch_atomic_failure_leaves_previous_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("usage.db")).unwrap();
+
+        let mut initial = test_receipt("native:safe:1", "anthropic", "claude-3-5-sonnet");
+        initial.input_tokens = 500;
+        initial.cost_usd = Some(0.05);
+        assert!(ledger.record(&initial).unwrap());
+
+        // Batch contains:
+        // 1. Updated version of native:safe:1 (which would change tokens to 9999)
+        // 2. An invalid receipt (negative cost)
+        let mut update_valid = test_receipt("native:safe:1", "anthropic", "claude-3-5-sonnet");
+        update_valid.input_tokens = 9999;
+        let mut bad_receipt = test_receipt("native:bad:2", "anthropic", "claude-3-5-sonnet");
+        bad_receipt.cost_usd = Some(-5.0);
+
+        let err = ledger
+            .refresh_native_batch(&[(&update_valid, None), (&bad_receipt, None)])
+            .unwrap_err();
+        match err {
+            UsageError::InvalidCost(_) => {}
+            other => panic!("expected InvalidCost, got {other:?}"),
+        }
+
+        // Old receipt unchanged: tokens still 500, cost still 0.05
+        let list = ledger.list_receipts(&UsageFilter::new(), None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "native:safe:1");
+        assert_eq!(list[0].input_tokens, 500);
+        assert_eq!(list[0].cost_usd, Some(0.05));
+    }
+
+    #[test]
+    fn refresh_native_batch_copied_turn_never_creates_or_overwrites_bill() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("usage.db")).unwrap();
+
+        // 1. Existing bill
+        let mut orig = test_receipt("native:bill:1", "anthropic", "claude-3-5-sonnet");
+        orig.input_tokens = 1000;
+        orig.cost_usd = Some(0.01);
+        assert!(ledger.record(&orig).unwrap());
+
+        // 2. Refresh with is_copy = true for existing ID
+        let mut copy_attempt = test_receipt("native:bill:1", "anthropic", "claude-3-5-sonnet");
+        copy_attempt.input_tokens = 99999;
+        copy_attempt.cost_usd = Some(99.0);
+        let copy_prov = ReceiptProvenance {
+            receipt_id: "native:bill:1".into(),
+            is_copy: true,
+            cost_kind: Some(CostKind::Recorded),
+            ..Default::default()
+        };
+        let count = ledger
+            .refresh_native_batch(&[(&copy_attempt, Some(&copy_prov))])
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Verify bill was NOT overwritten
+        let bill = &ledger.list_receipts(&UsageFilter::new(), None).unwrap()[0];
+        assert_eq!(bill.input_tokens, 1000);
+        assert_eq!(bill.cost_usd, Some(0.01));
+
+        // 3. Refresh with is_copy = true for non-existent ID
+        let new_copy = test_receipt("native:new-copy:2", "anthropic", "claude-3-5-sonnet");
+        let count2 = ledger
+            .refresh_native_batch(&[(&new_copy, Some(&copy_prov))])
+            .unwrap();
+        assert_eq!(count2, 0);
+
+        // Verify bill was NOT created
+        assert_eq!(ledger.query(&UsageFilter::new()).unwrap().receipt_count, 1);
     }
 }

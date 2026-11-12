@@ -12,7 +12,7 @@ use monocode_core::{
         DailyUsage, Ledger, PriceOverride, UsageDashboard, UsageError, UsageFilter,
         UsageFilterOptions, UsagePeriod, UsageReport, UsageSummary,
     },
-    usage_import::{ImportReport, SourceCoverage},
+    usage_import::{ImportPhase, ImportProgress, ImportReport, SourceCoverage},
 };
 use std::{
     path::PathBuf,
@@ -21,10 +21,26 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+mod filters;
 #[cfg(test)]
 mod tests;
+use filters::OpenFilterPicker;
 
 const RED: u32 = 0xf87171;
+fn source_refresh_due(report: Option<&ImportReport>, sources: &[Source], now_ms: u64) -> bool {
+    let Some(report) = report else {
+        return true;
+    };
+    now_ms.saturating_sub(report.completed_at_ms) >= 30_000
+        || sources.iter().any(|source| {
+            !report.sources.iter().any(|cached| {
+                cached.source.harness == source.harness
+                    && cached.source.account == source.account
+                    && cached.source.root == source.root
+            })
+        })
+}
+
 fn red(alpha: f32) -> gpui::Hsla {
     let mut c: gpui::Hsla = rgb(RED).into();
     c.a = alpha;
@@ -90,7 +106,10 @@ pub(crate) struct UsageDashboardView {
     selected_model: Option<String>,
     selected_project: Option<String>,
     filter_options: UsageFilterOptions,
+    filter_anchors: [crate::popover::AnchorSlot; 4],
+    filter_picker: Option<OpenFilterPicker>,
     dashboard_data: Option<UsageDashboard>,
+    reported_cost_usd: Option<f64>,
     trend_metric: TrendMetric,
     breakdown_tab: BreakdownTab,
     sort_column: SortColumn,
@@ -113,7 +132,9 @@ pub(crate) struct UsageDashboardView {
     scan_generation: u64,
     is_scanning: bool,
     last_import_report: Option<ImportReport>,
-    has_scanned_on_open: bool,
+    scan_progress: Option<ImportProgress>,
+    scan_elapsed_secs: u64,
+    _scan_timer: Option<gpui::Task<()>>,
     custom_date_error: Option<String>,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -177,7 +198,10 @@ impl UsageDashboardView {
             selected_model: None,
             selected_project: None,
             filter_options: UsageFilterOptions::default(),
+            filter_anchors: std::array::from_fn(|_| Default::default()),
+            filter_picker: None,
             dashboard_data: None,
+            reported_cost_usd: None,
             trend_metric: TrendMetric::Tokens,
             breakdown_tab: BreakdownTab::Models,
             sort_column: SortColumn::Tokens,
@@ -200,28 +224,27 @@ impl UsageDashboardView {
             scan_generation: 0,
             is_scanning: false,
             last_import_report: None,
-            has_scanned_on_open: false,
+            scan_progress: None,
+            scan_elapsed_secs: 0,
+            _scan_timer: None,
             custom_date_error: None,
             scroll: ScrollHandle::new(),
             _subscriptions: Vec::new(),
         };
-
         this.refresh(cx);
         this
     }
 
     pub(crate) fn set_sources(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
         self.sources = sources;
+        self.sync_filter_picker(cx);
         cx.notify();
     }
 
     pub(crate) fn open_initialize_scan(&mut self, cx: &mut Context<Self>) {
-        if !self.has_scanned_on_open {
-            self.has_scanned_on_open = true;
-            self.start_scan(cx);
-        } else {
-            self.refresh(cx);
-        }
+        // Show the durable ledger first. A source refresh can run behind it;
+        // it resumes saved file offsets instead of reparsing cached histories.
+        self.refresh_cached(true, cx);
     }
 
     pub(crate) fn start_scan(&mut self, cx: &mut Context<Self>) {
@@ -241,25 +264,72 @@ impl UsageDashboardView {
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let current_gen = self.scan_generation;
         self.is_scanning = true;
+        self.scan_progress = Some(ImportProgress::new(ImportPhase::WaitingLock));
+        self.scan_elapsed_secs = 0;
+
+        let (progress_tx, progress_rx) = async_channel::bounded::<ImportProgress>(8);
+
+        let timer = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let res = this.update(cx, |this, cx| {
+                    if this.scan_generation == current_gen && this.is_scanning {
+                        this.scan_elapsed_secs = this.scan_elapsed_secs.saturating_add(1);
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
+        self._scan_timer = Some(timer);
 
         let sources = self.sources.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { monocode_core::usage_import::refresh(&path, &sources, &cancel) });
+        let cancel_for_work = cancel.clone();
+        let work = cx.background_executor().spawn(async move {
+            let mut last_phase = None;
+            let mut last_sent = std::time::Instant::now();
+            monocode_core::usage_import::refresh_with_progress(
+                &path,
+                &sources,
+                &cancel_for_work,
+                |p| {
+                    if last_phase != Some(p.phase)
+                        || last_sent.elapsed() >= std::time::Duration::from_millis(100)
+                    {
+                        let phase = p.phase;
+                        if progress_tx.try_send(p).is_ok() {
+                            last_phase = Some(phase);
+                            last_sent = std::time::Instant::now();
+                        }
+                    }
+                },
+            )
+        });
+
+        // Forward progress updates to the UI worker
+        cx.spawn(async move |this, cx| {
+            while let Ok(progress) = progress_rx.recv().await {
+                let updated = this.update(cx, |this, cx| {
+                    if this.scan_generation == current_gen && this.is_scanning {
+                        this.scan_progress = Some(progress);
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             let report = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.scan_generation != current_gen {
-                    return;
-                }
-                this.is_scanning = false;
-                this.scan_cancel = None;
-                if !report.cancelled {
-                    this.last_import_report = Some(report);
-                    this.refresh(cx);
-                }
-                cx.notify();
+                this.finish_scan(current_gen, report, cx);
             });
         })
         .detach();
@@ -270,7 +340,91 @@ impl UsageDashboardView {
         if let Some(cancel) = self.scan_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
             self.is_scanning = false;
+            self.scan_progress = None;
+            self.scan_elapsed_secs = 0;
+            self._scan_timer = None;
+            // Completion of this cancelled scan may refresh partial commits.
+            // Starting a new scan increments the generation and rejects it.
             cx.notify();
+        }
+    }
+
+    fn finish_scan(&mut self, generation: u64, report: ImportReport, cx: &mut Context<Self>) {
+        if self.scan_generation != generation {
+            return;
+        }
+        self.is_scanning = false;
+        self.scan_cancel = None;
+        self._scan_timer = None;
+        self.scan_progress = None;
+        self.scan_elapsed_secs = 0;
+        self.last_import_report = Some(report);
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn format_scan_progress_summary(&self) -> String {
+        let elapsed = format!("{}s", self.scan_elapsed_secs);
+        let Some(p) = self.scan_progress.as_ref() else {
+            return format!("Scanning… ({elapsed})");
+        };
+        match p.phase {
+            ImportPhase::WaitingLock => format!("Waiting for lock… ({elapsed})"),
+            ImportPhase::Discovering => {
+                let target = p.harness.as_deref().unwrap_or("sources");
+                format!("Discovering {target}… ({elapsed})")
+            }
+            ImportPhase::Parsing => {
+                let target = p.harness.as_deref().unwrap_or("sources");
+                if p.files_total > 0 {
+                    format!(
+                        "Parsing {target} ({}/{} files) ({elapsed})",
+                        p.files_scanned, p.files_total
+                    )
+                } else {
+                    format!("Parsing {target} ({} files) ({elapsed})", p.files_scanned)
+                }
+            }
+            ImportPhase::Reconciling => format!("Reconciling receipts… ({elapsed})"),
+            ImportPhase::Writing => format!(
+                "Writing receipts ({} imported) ({elapsed})",
+                p.receipts_imported
+            ),
+            ImportPhase::Completed => "Completed".into(),
+            ImportPhase::Cancelled => "Cancelled".into(),
+        }
+    }
+
+    pub(crate) fn format_scan_progress_detail(&self) -> String {
+        let elapsed = format!("{}s", self.scan_elapsed_secs);
+        let Some(p) = self.scan_progress.as_ref() else {
+            return format!("Scanning sources… ({elapsed})");
+        };
+        let label = match (&p.harness, &p.account) {
+            (Some(h), Some(a)) if !a.is_empty() && a != "default" => format!("{h} ({a})"),
+            (Some(h), _) => h.clone(),
+            _ => "sources".into(),
+        };
+        match p.phase {
+            ImportPhase::WaitingLock => format!("Waiting for lock… ({elapsed})"),
+            ImportPhase::Discovering => format!("Discovering {label}… ({elapsed})"),
+            ImportPhase::Parsing => {
+                if p.files_total > 0 {
+                    format!(
+                        "Parsing {label}: {}/{} files ({elapsed})",
+                        p.files_scanned, p.files_total
+                    )
+                } else {
+                    format!("Parsing {label}: {} files ({elapsed})", p.files_scanned)
+                }
+            }
+            ImportPhase::Reconciling => format!("Reconciling {label}… ({elapsed})"),
+            ImportPhase::Writing => format!(
+                "Writing {label}: {} imported · {} dup ({elapsed})",
+                p.receipts_imported, p.receipts_duplicate
+            ),
+            ImportPhase::Completed => "Scan completed".into(),
+            ImportPhase::Cancelled => "Scan cancelled".into(),
         }
     }
 
@@ -365,6 +519,10 @@ impl UsageDashboardView {
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_cached(false, cx);
+    }
+
+    fn refresh_cached(&mut self, check_sources: bool, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         if self.is_custom_period {
             match self.parse_custom_dates(cx) {
@@ -399,15 +557,27 @@ impl UsageDashboardView {
         };
 
         let current_gen = self.generation;
+        let scan_generation = self.scan_generation;
         self.loading = true;
         self.error = None;
 
         let work = cx.background_executor().spawn(async move {
             let ledger = Ledger::open(&path)?;
-            let dashboard = ledger.query_dashboard(&filter)?;
+            let reported_cost = ledger.query(&filter)?.recorded_cost_usd;
+            // OMP publishes the cross-provider catalog without inference. Its
+            // normal catalog cache bounds refreshes; failures leave rates unknown.
+            if !cfg!(test) {
+                let _ = monocode_core::catalog::models(monocode_core::provider::Kind::Omp);
+                let _ = monocode_core::catalog::online::load_cached(
+                    &crate::data_dir().join("model-metadata.json"),
+                );
+            }
+            let rates = monocode_core::catalog::cached_api_rates();
+            let dashboard = ledger.query_api_dashboard(&filter, &rates)?;
             let options = ledger.filter_options()?;
             let overrides = ledger.list_price_overrides().unwrap_or_default();
-            Ok::<_, UsageError>((dashboard, options, overrides))
+            let cached_report = monocode_core::usage_import::cached_report(&path);
+            Ok::<_, UsageError>((dashboard, options, overrides, cached_report, reported_cost))
         });
 
         cx.spawn(async move |this, cx| {
@@ -418,11 +588,35 @@ impl UsageDashboardView {
                 }
                 this.loading = false;
                 match result {
-                    Ok((dashboard, options, overrides)) => {
+                    Ok((dashboard, options, overrides, cached_report, reported_cost)) => {
                         this.dashboard_data = Some(dashboard);
+                        this.reported_cost_usd = reported_cost;
                         this.filter_options = options;
+                        this.sync_filter_picker(cx);
                         this.price_overrides = overrides;
+                        if cached_report.as_ref().is_some_and(|cached| {
+                            this.last_import_report.as_ref().is_none_or(|current| {
+                                cached.completed_at_ms > current.completed_at_ms
+                            })
+                        }) {
+                            this.last_import_report = cached_report;
+                        }
                         this.error = None;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        if check_sources
+                            && !this.is_scanning
+                            && this.scan_generation == scan_generation
+                            && source_refresh_due(
+                                this.last_import_report.as_ref(),
+                                &this.sources,
+                                now,
+                            )
+                        {
+                            this.start_scan(cx);
+                        }
                     }
                     Err(e) => {
                         this.error = Some(e.to_string());
@@ -467,6 +661,7 @@ impl UsageDashboardView {
     }
 
     pub(crate) fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.filter_picker = None;
         self.period = UsagePeriod::Last30Days;
         self.is_custom_period = false;
         self.selected_provider = None;
@@ -653,7 +848,15 @@ impl UsageDashboardView {
                         )
                     })
                     .when(self.is_scanning, |d| {
+                        let progress_text = self.format_scan_progress_summary();
                         d.child(
+                            div()
+                                .id("scan-progress-label")
+                                .text_size(px(11.))
+                                .text_color(content(0.6))
+                                .child(progress_text),
+                        )
+                        .child(
                             div()
                                 .id("cancel-scan-btn")
                                 .role(Role::Button)
@@ -873,261 +1076,6 @@ impl UsageDashboardView {
             .child(self.render_dimension_selectors(cx))
     }
 
-    fn render_dimension_selectors(&self, cx: &mut Context<Self>) -> Div {
-        let providers = &self.filter_options.providers;
-        let accounts = &self.filter_options.accounts;
-        let models = &self.filter_options.models;
-        let projects = &self.filter_options.projects;
-
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .pt_1()
-            // Provider selector pills
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(content(0.4))
-                            .child("Provider:"),
-                    )
-                    .child(
-                        div()
-                            .id("usage-prov-all")
-                            .cursor_pointer()
-                            .px_2()
-                            .py(px(2.))
-                            .rounded_md()
-                            .text_size(px(10.))
-                            .map(|d| {
-                                if self.selected_provider.is_none() {
-                                    d.bg(content(0.1)).text_color(content(0.95))
-                                } else {
-                                    d.bg(content(0.02)).text_color(content(0.5))
-                                }
-                            })
-                            .child("All")
-                            .on_click(cx.listener(|this, _, _, cx| this.set_provider(None, cx))),
-                    )
-                    .children(providers.iter().take(6).map(|p| {
-                        let val = p.clone();
-                        let selected = self.selected_provider.as_deref() == Some(&val);
-                        div()
-                            .id(SharedString::from(format!("usage-prov-{}", val)))
-                            .cursor_pointer()
-                            .px_2()
-                            .py(px(2.))
-                            .rounded_md()
-                            .text_size(px(10.))
-                            .map(|d| {
-                                if selected {
-                                    d.bg(content(0.1)).text_color(content(0.95))
-                                } else {
-                                    d.bg(content(0.02)).text_color(content(0.5))
-                                }
-                            })
-                            .child(val.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_provider(Some(val.clone()), cx);
-                            }))
-                    })),
-            )
-            // Model selector
-            .when(!models.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(content(0.4))
-                                .child("Model:"),
-                        )
-                        .child(
-                            div()
-                                .id("usage-mod-all")
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .text_size(px(10.))
-                                .map(|d| {
-                                    if self.selected_model.is_none() {
-                                        d.bg(content(0.1)).text_color(content(0.95))
-                                    } else {
-                                        d.bg(content(0.02)).text_color(content(0.5))
-                                    }
-                                })
-                                .child("All")
-                                .on_click(cx.listener(|this, _, _, cx| this.set_model(None, cx))),
-                        )
-                        .children(models.iter().take(5).map(|m| {
-                            let val = m.clone();
-                            let selected = self.selected_model.as_deref() == Some(&val);
-                            div()
-                                .id(SharedString::from(format!("usage-mod-{}", val)))
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .text_size(px(10.))
-                                .map(|d| {
-                                    if selected {
-                                        d.bg(content(0.1)).text_color(content(0.95))
-                                    } else {
-                                        d.bg(content(0.02)).text_color(content(0.5))
-                                    }
-                                })
-                                .child(val.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_model(Some(val.clone()), cx);
-                                }))
-                        })),
-                )
-            })
-            // Account selector
-            .when(!accounts.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(content(0.4))
-                                .child("Account:"),
-                        )
-                        .child(
-                            div()
-                                .id("usage-acc-all")
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .text_size(px(10.))
-                                .map(|d| {
-                                    if self.selected_account.is_none() {
-                                        d.bg(content(0.1)).text_color(content(0.95))
-                                    } else {
-                                        d.bg(content(0.02)).text_color(content(0.5))
-                                    }
-                                })
-                                .child("All")
-                                .on_click(cx.listener(|this, _, _, cx| this.set_account(None, cx))),
-                        )
-                        .child(
-                            div()
-                                .id("usage-acc-unknown")
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .text_size(px(10.))
-                                .map(|d| {
-                                    if self.selected_account.as_deref() == Some("") {
-                                        d.bg(content(0.1)).text_color(content(0.95))
-                                    } else {
-                                        d.bg(content(0.02)).text_color(content(0.5))
-                                    }
-                                })
-                                .child("Unknown")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_account(Some("".into()), cx);
-                                })),
-                        )
-                        .children(accounts.iter().take(4).map(|acc| {
-                            let val = acc.clone();
-                            let selected = self.selected_account.as_deref() == Some(&val);
-                            div()
-                                .id(SharedString::from(format!("usage-acc-{}", val)))
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .text_size(px(10.))
-                                .map(|d| {
-                                    if selected {
-                                        d.bg(content(0.1)).text_color(content(0.95))
-                                    } else {
-                                        d.bg(content(0.02)).text_color(content(0.5))
-                                    }
-                                })
-                                .child(val.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_account(Some(val.clone()), cx);
-                                }))
-                        })),
-                )
-            })
-            // Project selector
-            .when(!projects.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(content(0.4))
-                                .child("Project:"),
-                        )
-                        .child(
-                            div()
-                                .id("usage-proj-all")
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .text_size(px(10.))
-                                .map(|d| {
-                                    if self.selected_project.is_none() {
-                                        d.bg(content(0.1)).text_color(content(0.95))
-                                    } else {
-                                        d.bg(content(0.02)).text_color(content(0.5))
-                                    }
-                                })
-                                .child("All")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_project_filter(None, cx);
-                                })),
-                        )
-                        .children(projects.iter().take(4).map(|proj| {
-                            let val = proj.clone();
-                            let label = project_name(&val);
-                            let selected = self.selected_project.as_deref() == Some(&val);
-                            div()
-                                .id(SharedString::from(format!("usage-proj-{}", label)))
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .text_size(px(10.))
-                                .map(|d| {
-                                    if selected {
-                                        d.bg(content(0.1)).text_color(content(0.95))
-                                    } else {
-                                        d.bg(content(0.02)).text_color(content(0.5))
-                                    }
-                                })
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_project_filter(Some(val.clone()), cx);
-                                }))
-                        })),
-                )
-            })
-    }
-
     fn render_metrics(&self, summary: &UsageSummary) -> Div {
         let total_tokens = summary.total_tokens;
         let uncached_input = summary.input_tokens;
@@ -1192,7 +1140,18 @@ impl UsageDashboardView {
                                 format_tokens(output_tokens),
                                 format_tokens(cache_read.saturating_add(cache_write))
                             )),
-                    ),
+                    )
+                    .when(summary.other_tokens > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(content(0.5))
+                                .child(format!(
+                                    "{} reasoning / other",
+                                    format_tokens(summary.other_tokens)
+                                )),
+                        )
+                    }),
             )
             // Cache Performance
             .child(
@@ -1248,7 +1207,7 @@ impl UsageDashboardView {
                         div()
                             .text_size(px(11.))
                             .text_color(content(0.45))
-                            .child("Known usage cost"),
+                            .child("API cost estimate"),
                     )
                     .child(
                         div()
@@ -1260,15 +1219,8 @@ impl UsageDashboardView {
                     .child(div().text_size(px(10.)).text_color(content(0.45)).child(
                         if priced_count > 0 {
                             format!(
-                                "{} estimated · {} reported · {priced_count} priced records",
-                                summary
-                                    .estimated_cost_usd
-                                    .map(|v| format!("${v:.2}"))
-                                    .unwrap_or_else(|| "—".into()),
-                                summary
-                                    .recorded_cost_usd
-                                    .map(|v| format!("${v:.2}"))
-                                    .unwrap_or_else(|| "—".into())
+                                "{priced_count} priced · {unpriced_count} unpriced · {} provider reported",
+                                self.reported_cost_usd.map(|v| format!("${v:.2}")).unwrap_or_else(|| "—".into())
                             )
                         } else {
                             "API estimates only · subscription bills separate".to_string()
@@ -1309,7 +1261,7 @@ impl UsageDashboardView {
                         div()
                             .text_size(px(10.))
                             .text_color(content(0.4))
-                            .child("Unknown cost · no pricing rate"),
+                            .child("Missing rate or token detail"),
                     ),
             )
     }
@@ -2338,11 +2290,13 @@ impl UsageDashboardView {
                             .items_center()
                             .gap_2()
                             .when(is_scanning, |d| {
+                                let progress_text = self.format_scan_progress_detail();
                                 d.child(
                                     div()
+                                        .id("sources-scan-progress-label")
                                         .text_size(px(11.))
                                         .text_color(content(0.5))
-                                        .child("Scanning sources…"),
+                                        .child(progress_text),
                                 )
                             })
                             .when(!is_scanning && report.is_some(), |d| {
@@ -2671,7 +2625,7 @@ impl UsageDashboardView {
                         div()
                             .text_size(px(10.))
                             .text_color(content(0.4))
-                            .child("All token costs shown above are API-rate estimates and reported per-turn actuals. Subscription plans, fixed monthly billing cycles, and invoice discounts are managed exclusively by providers."),
+                            .child("Costs above use current model API rates, including cache rates and your price overrides. Provider-reported amounts remain separate. Unpriced records are excluded from estimates."),
                     ),
             )
     }
@@ -2813,5 +2767,8 @@ impl Render for UsageDashboardView {
                             .child(self.render_quotas_and_notices(cx))
                     }),
             )
+            .when_some(self.filter_picker.as_ref(), |d, picker| {
+                d.child(self.render_filter_popover(picker, cx))
+            })
     }
 }
