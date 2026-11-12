@@ -364,7 +364,7 @@ fn web_handoff_survives_failed_send_and_is_consumed_only_after_acceptance() {
     let mut prior = Transcript::default();
     prior.begin("user");
     prior.append("Read the attached file");
-    prior.attach_files(&[file.clone()]);
+    prior.attach_files(std::slice::from_ref(&file));
     prior.begin("assistant");
     prior.append("I read it");
     store.write_rows(id, 0, &prior.rows).unwrap();

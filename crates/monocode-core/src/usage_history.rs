@@ -2729,6 +2729,7 @@ mod tests {
     #[test]
     fn turn_info_conversion() {
         let turn = TurnInfo {
+            stopped: false,
             joined_turn: None,
             provider_turn_id: Some("turn-123".into()),
             provider: "anthropic".into(),

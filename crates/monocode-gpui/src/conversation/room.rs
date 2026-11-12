@@ -24,399 +24,6 @@ pub(super) struct State {
     sides: HashMap<String, Arc<AtomicBool>>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::TestAppContext;
-    use monocode_core::{response::Target, store::Store};
-    use std::sync::Mutex;
-
-    #[gpui::test]
-    fn waiting_handoff_preserves_draft_attachments_and_modes(cx: &mut TestAppContext) {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let session = store.create("codex", "/repo").unwrap();
-        let state = store
-            .add_room_actor(
-                &session,
-                Settings::default(),
-                "omp",
-                "Free Models Router",
-                Settings {
-                    model: Some("openrouter/free".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        store
-            .queue_room_handoff(
-                session.id,
-                "primary",
-                &state.recipient,
-                "Review the patch",
-                "handoff",
-            )
-            .unwrap();
-        let next = store
-            .take_room_handoff(session.id, "lead answer")
-            .unwrap()
-            .unwrap();
-        let db = Arc::new(Mutex::new(store));
-        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
-        chat.update(cx, |chat, cx| {
-            chat.loaded = true;
-            chat.input
-                .update(cx, |i, cx| i.set_text("Keep my draft".into(), cx));
-            chat.attachments.push("draft-image.png".into());
-            chat.settings.plan = true;
-            chat.continue_room_handoff(next, cx);
-            assert_eq!(chat.input.read(cx).content.as_ref(), "Keep my draft");
-            assert_eq!(
-                chat.attachments,
-                vec![std::path::PathBuf::from("draft-image.png")]
-            );
-            assert!(chat.settings.plan);
-            assert!(!chat.busy);
-        });
-    }
-
-    #[gpui::test]
-    fn addressed_send_queues_full_turn_and_keeps_recipient_and_attachments(
-        cx: &mut TestAppContext,
-    ) {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let session = store.create("codex", "/repo").unwrap();
-        // An adapter without a text-only background runtime still receives an
-        // ordinary message. Sending must not invoke the consultation runtime.
-        let state = store
-            .add_room_actor(
-                &session,
-                Settings::default(),
-                "opencode",
-                "Reviewer",
-                Settings {
-                    model: Some("test-model".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let recipient = state.recipient.clone();
-        let db = Arc::new(Mutex::new(store));
-        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
-        chat.update(cx, |chat, cx| {
-            chat.loaded = true;
-            chat.room.loaded = true;
-            chat.room.saved = Some(state);
-            chat.busy = true;
-            chat.room.working = Some("primary".into());
-            chat.input
-                .update(cx, |i, cx| i.set_text("Implement the fix".into(), cx));
-            chat.attachments.push("spec.png".into());
-            chat.settings.plan = true;
-            chat.send(cx);
-            assert!(chat.room.sides.is_empty());
-            let queued = &chat.follow_ups.state.messages[0];
-            assert_eq!(queued.room_actor.as_deref(), Some(recipient.as_str()));
-            assert_eq!(queued.text, "Implement the fix");
-            assert_eq!(
-                queued.attachments,
-                vec![std::path::PathBuf::from("spec.png")]
-            );
-            assert_eq!(queued.mode.as_deref(), Some("plan"));
-            assert!(!queued.can_steer());
-            assert!(!queued.steer);
-            assert!(chat.input.read(cx).content.is_empty());
-            assert!(chat.attachments.is_empty());
-            chat.room.saved.as_mut().unwrap().recipient = "primary".into();
-        });
-        cx.run_until_parked();
-        let restored = locked(&db)
-            .unwrap()
-            .follow_ups(chat.read_with(cx, |chat, _| chat.summary.id))
-            .unwrap();
-        assert_eq!(
-            restored.messages[0].room_actor.as_deref(),
-            Some(recipient.as_str())
-        );
-        assert!(
-            locked(&db)
-                .unwrap()
-                .room(chat.read_with(cx, |chat, _| chat.summary.id))
-                .unwrap()
-                .unwrap()
-                .exchanges
-                .is_empty()
-        );
-    }
-
-    #[gpui::test]
-    fn stopping_during_recipient_preparation_keeps_message_paused(cx: &mut TestAppContext) {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let session = store.create("codex", "/repo").unwrap();
-        let state = store
-            .add_room_actor(
-                &session,
-                Settings::default(),
-                "omp",
-                "Reviewer",
-                Settings::default(),
-            )
-            .unwrap();
-        let db = Arc::new(Mutex::new(store));
-        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
-        chat.update(cx, |chat, cx| {
-            chat.loaded = true;
-            chat.room.loaded = true;
-            chat.room.saved = Some(state.clone());
-            let message = chat.message("Keep queued".into(), vec![], None, cx);
-            chat.follow_ups.sending = Some(message.id.clone());
-            chat.follow_ups.state.messages.push(message.clone());
-            chat.launch_room_message(message, state.recipient, None, cx);
-            chat.stop(cx);
-        });
-        cx.run_until_parked();
-        chat.update(cx, |chat, cx| {
-            assert!(!chat.busy);
-            assert!(chat.follow_ups.state.paused);
-            assert!(chat.follow_ups.sending.is_none());
-            assert_eq!(chat.follow_ups.state.messages[0].text, "Keep queued");
-            assert!(chat.transcript.read(cx).source_rows().is_empty());
-        });
-    }
-
-    #[gpui::test]
-    fn participant_controls_change_recipient_without_borrowing_the_draft(cx: &mut TestAppContext) {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let session = store.create("codex", "/repo").unwrap();
-        let state = store
-            .add_room_actor(
-                &session,
-                Settings {
-                    model: Some("gpt-6-luna".into()),
-                    ..Default::default()
-                },
-                "omp",
-                "Free Models Router",
-                Settings {
-                    model: Some("openrouter/free".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let db = Arc::new(Mutex::new(store));
-        let window = cx.update(|cx| {
-            input::bind(cx);
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| {
-                    let mut chat = Conversation::new(session, db, cx);
-                    chat.loaded = true;
-                    chat.room.loaded = true;
-                    chat.install_room(state, cx);
-                    chat.input
-                        .update(cx, |i, cx| i.set_text("My next message".into(), cx));
-                    chat.attachments.push("unsent.png".into());
-                    chat.settings.plan = true;
-                    chat
-                })
-            })
-            .unwrap()
-        });
-        cx.run_until_parked();
-        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.refresh().unwrap();
-        let strip = visual.debug_bounds("room-participants").unwrap();
-        let primary = visual.debug_bounds("room-actor-primary").unwrap();
-        assert!(primary.size.height >= px(24.));
-        assert!(primary.right() <= strip.right());
-        visual.simulate_click(primary.center(), Default::default());
-        visual.run_until_parked();
-        window
-            .update(visual, |chat, _, cx| {
-                assert_eq!(chat.room.saved.as_ref().unwrap().recipient, "primary");
-                assert_eq!(chat.input.read(cx).content.as_ref(), "My next message");
-                assert_eq!(chat.attachments.len(), 1);
-                assert!(chat.settings.plan);
-                assert!(!chat.busy);
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    #[ignore = "Opt-in: scripts/test-native-room.py (fixture), or MONOCODE_ROOM_LIVE=1 (real requested models)"]
-    fn shared_room_round_trip(cx: &mut TestAppContext) {
-        let live = std::env::var("MONOCODE_ROOM_LIVE").as_deref() == Ok("1");
-        if !live {
-            assert!(
-                std::env::var("MONOCODE_CODEX_BINARY")
-                    .unwrap()
-                    .ends_with("room-smoke-provider")
-            );
-            assert!(
-                std::env::var("MONOCODE_OMP_BINARY")
-                    .unwrap()
-                    .ends_with("room-smoke-provider")
-            );
-        }
-        let project =
-            std::env::temp_dir().join(format!("monocode-room-{}", monocode_core::mono::new_id()));
-        std::fs::create_dir_all(&project).unwrap();
-        let store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
-        let mut session = store.create("codex", project.to_str().unwrap()).unwrap();
-        session.title = "Room test".into();
-        let id = session.id;
-        let db = Arc::new(Mutex::new(store));
-        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
-        chat.update(cx, |chat, cx| {
-            chat.folder_selected = true;
-            chat.install_transfer(
-                Settings {
-                    model: Some("gpt-6-luna".into()),
-                    effort: Some("low".into()),
-                    access: AccessMode::ReadOnly,
-                    ..Default::default()
-                },
-                None,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        chat.update(cx, |chat, cx| {
-            chat.input.update(cx, |i, cx| {
-                i.set_text(
-                    "Remember the test word plum. Reply exactly ROOM_BASELINE. Do not use tools."
-                        .into(),
-                    cx,
-                )
-            });
-            chat.send(cx);
-        });
-        cx.run_until_parked();
-        chat.update(cx, |chat, cx| {
-            assert!(!chat.busy, "{}", chat.status);
-            assert!(
-                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows())
-                    .contains("ROOM_BASELINE"),
-                "{}",
-                chat.status
-            );
-            chat.add_room_agent(
-                Target {
-                    provider: "omp".into(),
-                    model: Some("openrouter/free".into()),
-                    effort: Some("low".into()),
-                    settings: Default::default(),
-                },
-                Default::default(),
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        chat.update(cx, |chat, cx| {
-            let other = chat
-                .room
-                .saved
-                .as_ref()
-                .expect("room should be installed")
-                .recipient
-                .clone();
-            chat.input
-                .update(cx, |i, cx| i.set_text("Preserve my draft".into(), cx));
-            chat.attachments.push("unsent.png".into());
-            chat.start_room_side(
-                Some("primary".into()),
-                &other,
-                "What test word did the user ask to remember? Reply with that word only.".into(),
-                "ask",
-                None,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        chat.update(cx,|chat,cx|{
-            assert!(chat.room.sides.is_empty(),"{}",chat.status);
-            let state=locked(&db).unwrap().room(id).unwrap().unwrap();
-            let exchange=&state.exchanges[0];
-            assert_eq!(exchange.status,"completed","{}",exchange.answer);
-            assert!(exchange.answer.to_lowercase().contains("plum"),"{}",exchange.answer);
-            assert_eq!(chat.input.read(cx).content.as_ref(),"Preserve my draft");
-            assert_eq!(chat.attachments.len(),1);
-            chat.attachments.clear();
-            chat.room.saved.as_mut().unwrap().recipient="primary".into();
-            chat.input.update(cx,|i,cx|i.set_text("Read the other agent's side answer. Reply exactly ROOM_INTEGRATED followed by the test word. Do not use tools.".into(),cx));
-            chat.send(cx);
-        });
-        cx.run_until_parked();
-        chat.update(cx, |chat, cx| {
-            assert!(!chat.busy, "{}", chat.status);
-            let answer =
-                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows());
-            assert!(
-                answer.contains("ROOM_INTEGRATED") && answer.to_lowercase().contains("plum"),
-                "{answer}; {}",
-                chat.status
-            );
-            assert_eq!(chat.settings.model.as_deref(), Some("gpt-6-luna"));
-            assert_eq!(chat.settings.effort.as_deref(), Some("low"));
-            assert_eq!(chat.room.saved.as_ref().unwrap().actors.len(), 2);
-            let other = chat.room.saved.as_ref().unwrap().actors[1].id.clone();
-            chat.room.saved.as_mut().unwrap().recipient = other;
-            chat.input.update(cx, |i, cx| {
-                i.set_text(
-                    "Reply exactly ROOM_ADDRESSED followed by the test word. Do not use tools."
-                        .into(),
-                    cx,
-                )
-            });
-            chat.send(cx);
-            // Selecting someone else after Send must not redirect that message.
-            chat.room.saved.as_mut().unwrap().recipient = "primary".into();
-        });
-        cx.run_until_parked();
-        chat.update(cx, |chat, cx| {
-            assert!(!chat.busy, "{}", chat.status);
-            let answer =
-                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows());
-            assert!(
-                answer.contains("ROOM_ADDRESSED") && answer.to_lowercase().contains("plum"),
-                "{answer}; {}",
-                chat.status
-            );
-            assert_eq!(chat.settings.model.as_deref(), Some("openrouter/free"));
-            assert!(
-                chat.room.saved.as_ref().unwrap().actors[1]
-                    .provider_id
-                    .is_some()
-            );
-            assert_eq!(
-                chat.room.saved.as_ref().unwrap().exchanges.len(),
-                1,
-                "User messages must not become consultations"
-            );
-            assert!(chat.follow_ups.state.messages.is_empty());
-            chat.room.saved.as_mut().unwrap().recipient = "primary".into();
-            chat.input.update(cx, |i, cx| {
-                i.set_text(
-                    "Reply exactly ROOM_RETURNED followed by the test word. Do not use tools."
-                        .into(),
-                    cx,
-                )
-            });
-            chat.send(cx);
-        });
-        cx.run_until_parked();
-        chat.update(cx, |chat, cx| {
-            let answer =
-                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows());
-            assert!(
-                answer.contains("ROOM_RETURNED") && answer.to_lowercase().contains("plum"),
-                "{answer}; {}",
-                chat.status
-            );
-            assert_eq!(chat.settings.model.as_deref(), Some("gpt-6-luna"));
-            assert_eq!(chat.settings.effort.as_deref(), Some("low"));
-            assert!(chat.follow_ups.state.messages.is_empty());
-        });
-    }
-}
 impl Drop for State {
     fn drop(&mut self) {
         for cancel in self.sides.values() {
@@ -1187,5 +794,399 @@ impl Conversation {
             );
         }
         Some(bar.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use monocode_core::{response::Target, store::Store};
+    use std::sync::Mutex;
+
+    #[gpui::test]
+    fn waiting_handoff_preserves_draft_attachments_and_modes(cx: &mut TestAppContext) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let state = store
+            .add_room_actor(
+                &session,
+                Settings::default(),
+                "omp",
+                "Free Models Router",
+                Settings {
+                    model: Some("openrouter/free".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .queue_room_handoff(
+                session.id,
+                "primary",
+                &state.recipient,
+                "Review the patch",
+                "handoff",
+            )
+            .unwrap();
+        let next = store
+            .take_room_handoff(session.id, "lead answer")
+            .unwrap()
+            .unwrap();
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.input
+                .update(cx, |i, cx| i.set_text("Keep my draft".into(), cx));
+            chat.attachments.push("draft-image.png".into());
+            chat.settings.plan = true;
+            chat.continue_room_handoff(next, cx);
+            assert_eq!(chat.input.read(cx).content.as_ref(), "Keep my draft");
+            assert_eq!(
+                chat.attachments,
+                vec![std::path::PathBuf::from("draft-image.png")]
+            );
+            assert!(chat.settings.plan);
+            assert!(!chat.busy);
+        });
+    }
+
+    #[gpui::test]
+    fn addressed_send_queues_full_turn_and_keeps_recipient_and_attachments(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        // An adapter without a text-only background runtime still receives an
+        // ordinary message. Sending must not invoke the consultation runtime.
+        let state = store
+            .add_room_actor(
+                &session,
+                Settings::default(),
+                "opencode",
+                "Reviewer",
+                Settings {
+                    model: Some("test-model".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let recipient = state.recipient.clone();
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.room.loaded = true;
+            chat.room.saved = Some(state);
+            chat.busy = true;
+            chat.room.working = Some("primary".into());
+            chat.input
+                .update(cx, |i, cx| i.set_text("Implement the fix".into(), cx));
+            chat.attachments.push("spec.png".into());
+            chat.settings.plan = true;
+            chat.send(cx);
+            assert!(chat.room.sides.is_empty());
+            let queued = &chat.follow_ups.state.messages[0];
+            assert_eq!(queued.room_actor.as_deref(), Some(recipient.as_str()));
+            assert_eq!(queued.text, "Implement the fix");
+            assert_eq!(
+                queued.attachments,
+                vec![std::path::PathBuf::from("spec.png")]
+            );
+            assert_eq!(queued.mode.as_deref(), Some("plan"));
+            assert!(!queued.can_steer());
+            assert!(!queued.steer);
+            assert!(chat.input.read(cx).content.is_empty());
+            assert!(chat.attachments.is_empty());
+            chat.room.saved.as_mut().unwrap().recipient = "primary".into();
+        });
+        cx.run_until_parked();
+        let restored = locked(&db)
+            .unwrap()
+            .follow_ups(chat.read_with(cx, |chat, _| chat.summary.id))
+            .unwrap();
+        assert_eq!(
+            restored.messages[0].room_actor.as_deref(),
+            Some(recipient.as_str())
+        );
+        assert!(
+            locked(&db)
+                .unwrap()
+                .room(chat.read_with(cx, |chat, _| chat.summary.id))
+                .unwrap()
+                .unwrap()
+                .exchanges
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn stopping_during_recipient_preparation_keeps_message_paused(cx: &mut TestAppContext) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let state = store
+            .add_room_actor(
+                &session,
+                Settings::default(),
+                "omp",
+                "Reviewer",
+                Settings::default(),
+            )
+            .unwrap();
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.room.loaded = true;
+            chat.room.saved = Some(state.clone());
+            let message = chat.message("Keep queued".into(), vec![], None, cx);
+            chat.follow_ups.sending = Some(message.id.clone());
+            chat.follow_ups.state.messages.push(message.clone());
+            chat.launch_room_message(message, state.recipient, None, cx);
+            chat.stop(cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.busy);
+            assert!(chat.follow_ups.state.paused);
+            assert!(chat.follow_ups.sending.is_none());
+            assert_eq!(chat.follow_ups.state.messages[0].text, "Keep queued");
+            assert!(chat.transcript.read(cx).source_rows().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn participant_controls_change_recipient_without_borrowing_the_draft(cx: &mut TestAppContext) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let state = store
+            .add_room_actor(
+                &session,
+                Settings {
+                    model: Some("gpt-6-luna".into()),
+                    ..Default::default()
+                },
+                "omp",
+                "Free Models Router",
+                Settings {
+                    model: Some("openrouter/free".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let db = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut chat = Conversation::new(session, db, cx);
+                    chat.loaded = true;
+                    chat.room.loaded = true;
+                    chat.install_room(state, cx);
+                    chat.input
+                        .update(cx, |i, cx| i.set_text("My next message".into(), cx));
+                    chat.attachments.push("unsent.png".into());
+                    chat.settings.plan = true;
+                    chat
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let strip = visual.debug_bounds("room-participants").unwrap();
+        let primary = visual.debug_bounds("room-actor-primary").unwrap();
+        assert!(primary.size.height >= px(24.));
+        assert!(primary.right() <= strip.right());
+        visual.simulate_click(primary.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |chat, _, cx| {
+                assert_eq!(chat.room.saved.as_ref().unwrap().recipient, "primary");
+                assert_eq!(chat.input.read(cx).content.as_ref(), "My next message");
+                assert_eq!(chat.attachments.len(), 1);
+                assert!(chat.settings.plan);
+                assert!(!chat.busy);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    #[ignore = "Opt-in: scripts/test-native-room.py (fixture), or MONOCODE_ROOM_LIVE=1 (real requested models)"]
+    fn shared_room_round_trip(cx: &mut TestAppContext) {
+        let live = std::env::var("MONOCODE_ROOM_LIVE").as_deref() == Ok("1");
+        if !live {
+            assert!(
+                std::env::var("MONOCODE_CODEX_BINARY")
+                    .unwrap()
+                    .ends_with("room-smoke-provider")
+            );
+            assert!(
+                std::env::var("MONOCODE_OMP_BINARY")
+                    .unwrap()
+                    .ends_with("room-smoke-provider")
+            );
+        }
+        let project =
+            std::env::temp_dir().join(format!("monocode-room-{}", monocode_core::mono::new_id()));
+        std::fs::create_dir_all(&project).unwrap();
+        let store = Store::open_monocode(std::path::Path::new(":memory:")).unwrap();
+        let mut session = store.create("codex", project.to_str().unwrap()).unwrap();
+        session.title = "Room test".into();
+        let id = session.id;
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
+        chat.update(cx, |chat, cx| {
+            chat.folder_selected = true;
+            chat.install_transfer(
+                Settings {
+                    model: Some("gpt-6-luna".into()),
+                    effort: Some("low".into()),
+                    access: AccessMode::ReadOnly,
+                    ..Default::default()
+                },
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            chat.input.update(cx, |i, cx| {
+                i.set_text(
+                    "Remember the test word plum. Reply exactly ROOM_BASELINE. Do not use tools."
+                        .into(),
+                    cx,
+                )
+            });
+            chat.send(cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.busy, "{}", chat.status);
+            assert!(
+                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows())
+                    .contains("ROOM_BASELINE"),
+                "{}",
+                chat.status
+            );
+            chat.add_room_agent(
+                Target {
+                    provider: "omp".into(),
+                    model: Some("openrouter/free".into()),
+                    effort: Some("low".into()),
+                    settings: Default::default(),
+                },
+                Default::default(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            let other = chat
+                .room
+                .saved
+                .as_ref()
+                .expect("room should be installed")
+                .recipient
+                .clone();
+            chat.input
+                .update(cx, |i, cx| i.set_text("Preserve my draft".into(), cx));
+            chat.attachments.push("unsent.png".into());
+            chat.start_room_side(
+                Some("primary".into()),
+                &other,
+                "What test word did the user ask to remember? Reply with that word only.".into(),
+                "ask",
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        chat.update(cx,|chat,cx|{
+            assert!(chat.room.sides.is_empty(),"{}",chat.status);
+            let state=locked(&db).unwrap().room(id).unwrap().unwrap();
+            let exchange=&state.exchanges[0];
+            assert_eq!(exchange.status,"completed","{}",exchange.answer);
+            assert!(exchange.answer.to_lowercase().contains("plum"),"{}",exchange.answer);
+            assert_eq!(chat.input.read(cx).content.as_ref(),"Preserve my draft");
+            assert_eq!(chat.attachments.len(),1);
+            chat.attachments.clear();
+            chat.room.saved.as_mut().unwrap().recipient="primary".into();
+            chat.input.update(cx,|i,cx|i.set_text("Read the other agent's side answer. Reply exactly ROOM_INTEGRATED followed by the test word. Do not use tools.".into(),cx));
+            chat.send(cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.busy, "{}", chat.status);
+            let answer =
+                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows());
+            assert!(
+                answer.contains("ROOM_INTEGRATED") && answer.to_lowercase().contains("plum"),
+                "{answer}; {}",
+                chat.status
+            );
+            assert_eq!(chat.settings.model.as_deref(), Some("gpt-6-luna"));
+            assert_eq!(chat.settings.effort.as_deref(), Some("low"));
+            assert_eq!(chat.room.saved.as_ref().unwrap().actors.len(), 2);
+            let other = chat.room.saved.as_ref().unwrap().actors[1].id.clone();
+            chat.room.saved.as_mut().unwrap().recipient = other;
+            chat.input.update(cx, |i, cx| {
+                i.set_text(
+                    "Reply exactly ROOM_ADDRESSED followed by the test word. Do not use tools."
+                        .into(),
+                    cx,
+                )
+            });
+            chat.send(cx);
+            // Selecting someone else after Send must not redirect that message.
+            chat.room.saved.as_mut().unwrap().recipient = "primary".into();
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.busy, "{}", chat.status);
+            let answer =
+                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows());
+            assert!(
+                answer.contains("ROOM_ADDRESSED") && answer.to_lowercase().contains("plum"),
+                "{answer}; {}",
+                chat.status
+            );
+            assert_eq!(chat.settings.model.as_deref(), Some("openrouter/free"));
+            assert!(
+                chat.room.saved.as_ref().unwrap().actors[1]
+                    .provider_id
+                    .is_some()
+            );
+            assert_eq!(
+                chat.room.saved.as_ref().unwrap().exchanges.len(),
+                1,
+                "User messages must not become consultations"
+            );
+            assert!(chat.follow_ups.state.messages.is_empty());
+            chat.room.saved.as_mut().unwrap().recipient = "primary".into();
+            chat.input.update(cx, |i, cx| {
+                i.set_text(
+                    "Reply exactly ROOM_RETURNED followed by the test word. Do not use tools."
+                        .into(),
+                    cx,
+                )
+            });
+            chat.send(cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            let answer =
+                monocode_core::response::final_prose(chat.transcript.read(cx).source_rows());
+            assert!(
+                answer.contains("ROOM_RETURNED") && answer.to_lowercase().contains("plum"),
+                "{answer}; {}",
+                chat.status
+            );
+            assert_eq!(chat.settings.model.as_deref(), Some("gpt-6-luna"));
+            assert_eq!(chat.settings.effort.as_deref(), Some("low"));
+            assert!(chat.follow_ups.state.messages.is_empty());
+        });
     }
 }

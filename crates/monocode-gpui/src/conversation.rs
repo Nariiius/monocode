@@ -2977,7 +2977,7 @@ impl Conversation {
                     }
                 }
                 if let Some(menu) = menu {
-                    if !this.menu.as_ref().is_some_and(|open| open.menu == menu) {
+                    if this.menu.as_ref().is_none_or(|open| open.menu != menu) {
                         return;
                     }
                     let mut items = match &result {
@@ -4227,13 +4227,13 @@ async fn load_web_controls(
 
 fn web_thinking_items(controls: &serde_json::Value) -> Vec<MenuAction> {
     let mut items = vec![];
-    if controls["thinkingAvailable"] == true {
-        if let Some(enabled) = controls["thinkingEnabled"].as_bool() {
-            items.push(
-                MenuAction::new(format!("web-thinking:{}", !enabled), "Extended thinking")
-                    .checked(enabled),
-            );
-        }
+    if controls["thinkingAvailable"] == true
+        && let Some(enabled) = controls["thinkingEnabled"].as_bool()
+    {
+        items.push(
+            MenuAction::new(format!("web-thinking:{}", !enabled), "Extended thinking")
+                .checked(enabled),
+        );
     }
     for option in controls["effortOptions"].as_array().into_iter().flatten() {
         if let Some(label) = option["label"].as_str().filter(|s| !s.trim().is_empty()) {

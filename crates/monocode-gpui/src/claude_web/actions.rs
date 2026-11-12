@@ -23,10 +23,10 @@ pub(crate) fn parse_actions(markdown: &str, cwd: Option<&Path>) -> (Vec<Action>,
                 current_block = Some((info.trim().to_string(), String::new()));
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((info, content)) = current_block.take() {
-                    if let Some(action) = classify_block(&info, content, cwd) {
-                        actions.push(action);
-                    }
+                if let Some((info, content)) = current_block.take()
+                    && let Some(action) = classify_block(&info, content, cwd)
+                {
+                    actions.push(action);
                 }
             }
             Event::Text(text) | Event::Code(text) => {
@@ -86,13 +86,13 @@ fn classify_block(info: &str, content: String, cwd: Option<&Path>) -> Option<Act
     }
 
     // Check if the fence label directly names a valid relative file path
-    if is_safe_relative_path(trimmed_info) {
-        if trimmed_info.contains('.') || cwd.is_some_and(|c| c.join(trimmed_info).exists()) {
-            return Some(Action::WriteFile {
-                path: trimmed_info.to_string(),
-                content,
-            });
-        }
+    if is_safe_relative_path(trimmed_info)
+        && (trimmed_info.contains('.') || cwd.is_some_and(|c| c.join(trimmed_info).exists()))
+    {
+        return Some(Action::WriteFile {
+            path: trimmed_info.to_string(),
+            content,
+        });
     }
 
     None
@@ -116,10 +116,10 @@ fn is_potential_file_path(token: &str, cwd: Option<&Path>) -> bool {
     if token.contains('.') || token.contains('/') {
         return true;
     }
-    if let Some(cwd) = cwd {
-        if cwd.join(token).exists() {
-            return true;
-        }
+    if let Some(cwd) = cwd
+        && cwd.join(token).exists()
+    {
+        return true;
     }
     false
 }

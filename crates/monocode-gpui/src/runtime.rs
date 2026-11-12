@@ -1068,16 +1068,16 @@ fn run_turn_using(
                                             tool.output.lines().next().unwrap_or("Done")
                                         ));
                                     }
-                                    if operator_enabled && !tool_results.is_empty() {
-                                        if let Ok(store_lock) = locked(&store) {
-                                            let follow_up = format!(
-                                                "Local execution completed:\n{}\nContinue with next steps.",
-                                                tool_results.join("\n")
-                                            );
-                                            let _ = store_lock.prepare_app_prompt(
-                                                summary.id, &follow_up, &follow_up,
-                                            );
-                                        }
+                                    if operator_enabled
+                                        && !tool_results.is_empty()
+                                        && let Ok(store_lock) = locked(&store)
+                                    {
+                                        let follow_up = format!(
+                                            "Local execution completed:\n{}\nContinue with next steps.",
+                                            tool_results.join("\n")
+                                        );
+                                        let _ = store_lock
+                                            .prepare_app_prompt(summary.id, &follow_up, &follow_up);
                                     }
                                 }
                                 if !file_requests.is_empty() {

@@ -1123,7 +1123,7 @@ impl WebView {
                 return;
             }
             if active.started.elapsed().as_secs() >= 10
-                && active.started.elapsed().as_secs() % 10 == 0
+                && active.started.elapsed().as_secs().is_multiple_of(10)
             {
                 log::warn!(
                     "Claude Web reader waiting for user ownership: users={} baseline={}, new_assistant={}, busy={}, complete={}",
@@ -1140,7 +1140,7 @@ impl WebView {
         }
         if !new_reply {
             if active.started.elapsed().as_secs() >= 10
-                && active.started.elapsed().as_secs() % 10 == 0
+                && active.started.elapsed().as_secs().is_multiple_of(10)
             {
                 log::warn!(
                     "Claude Web reader waiting for a new reply identity: users={} baseline={}, assistants={} baseline={}, user_identity={}, assistant_identity={}",

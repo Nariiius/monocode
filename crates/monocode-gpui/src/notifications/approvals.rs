@@ -62,6 +62,7 @@ impl SessionInputs {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Action {
     OpenSession {
         session_id: String,

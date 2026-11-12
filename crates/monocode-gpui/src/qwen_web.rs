@@ -1,10 +1,12 @@
 //! A normal Qwen website window for each explicitly selected account. The
 //! adapter acts only on chat.qwen.ai; login remains an ordinary human interaction.
 
+#[allow(clippy::duplicate_mod)]
 #[path = "claude_web/activity.rs"]
 mod activity;
 #[cfg(all(feature = "ui-audit", target_os = "macos"))]
 mod audit;
+#[allow(clippy::duplicate_mod)]
 #[path = "claude_web/downloads.rs"]
 mod downloads;
 mod generated_files;
@@ -1144,7 +1146,7 @@ impl WebView {
                 return;
             }
             if active.started.elapsed().as_secs() >= 10
-                && active.started.elapsed().as_secs() % 10 == 0
+                && active.started.elapsed().as_secs().is_multiple_of(10)
             {
                 log::warn!(
                     "Qwen Web reader waiting for user ownership: users={} baseline={}, new_assistant={}, busy={}, complete={}",
@@ -1161,7 +1163,7 @@ impl WebView {
         }
         if !new_reply {
             if active.started.elapsed().as_secs() >= 10
-                && active.started.elapsed().as_secs() % 10 == 0
+                && active.started.elapsed().as_secs().is_multiple_of(10)
             {
                 log::warn!(
                     "Qwen Web reader waiting for a new reply identity: users={} baseline={}, assistants={} baseline={}, user_identity={}, assistant_identity={}",
