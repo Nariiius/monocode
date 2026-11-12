@@ -976,6 +976,12 @@ impl Store {
             |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
         ))?;
         Ok(used.filter(|u| *u >= 0).map(|used| Usage {
+            estimated: self
+                .setting(&format!("context-estimated:{id}"))
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("true"),
             used: used as u64,
             window: window.filter(|w| *w > 0).map(|w| w as u64),
         }))
@@ -1783,6 +1789,7 @@ fn follow_up(value: &Value) -> crate::follow_up::Message {
         id: value["id"].as_str().unwrap_or("").into(),
         text: value["text"].as_str().unwrap_or("").into(),
         prepared_prompt: value["preparedPrompt"].as_str().map(str::to_owned),
+        room_actor: value["roomActor"].as_str().map(str::to_owned),
         attachments: value["attachments"]
             .as_array()
             .into_iter()
@@ -1799,6 +1806,7 @@ fn update_follow_up(value: &mut Value, message: &crate::follow_up::Message) {
     value["id"] = json!(message.id);
     value["text"] = json!(message.text);
     value["preparedPrompt"] = json!(message.prepared_prompt);
+    value["roomActor"] = json!(message.room_actor);
     if let Some(mode) = &message.mode {
         value["intent"] = json!(mode);
     }

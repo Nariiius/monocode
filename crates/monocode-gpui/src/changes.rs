@@ -634,6 +634,23 @@ impl Changes {
             cx,
         );
     }
+    fn push_with_lease(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some("lease-plan".into());
+        let cwd = self.cwd.clone();
+        let path = PathBuf::from(&cwd);
+        let work = cx
+            .background_executor()
+            .spawn(async move { monocode_core::documents::push_lease(&path) });
+        cx.spawn_in(window,async move|this,cx|{let result=work.await;let Ok(Some(plan))=this.update_in(cx,|this,window,cx|{this.busy=None;if this.cwd!=cwd{return None;}match result{Ok(plan)=>Some(plan),Err(e)=>{Self::fail(e,window,cx);None}}})else{return;};
+            let details=format!("Push {} to {}:{}?\n\nThis replaces {} remote commits.\nExpected remote SHA: {}\n\nIf the remote branch changes, Git will reject this push.",&plan.local[..12],plan.remote,plan.reference,plan.replaced,plan.expected);
+            let Ok(answer)=this.update_in(cx,|_,window,cx|window.prompt(PromptLevel::Warning,"Push with lease",Some(&details),&["Push with Lease","Cancel"],cx))else{return;};
+            if matches!(answer.await,Ok(0)){let _=this.update_in(cx,|this,window,cx|{if this.cwd!=cwd{return;}this.run_git("push-lease".into(),move|path|monocode_core::documents::push_with_lease(&path,&plan),|this,_,cx|this.set_status("Push complete",cx),window,cx);});}
+        }).detach();
+        cx.notify();
+    }
     fn cancel_generate(&mut self) {
         if let Some(cancel) = self.generate_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
@@ -899,6 +916,9 @@ impl Changes {
                         .icon(if pulling { "loader" } else { "refresh-cw" })
                         .disabled(self.busy.is_some() || !can_pull)
                         .into(),
+                    MenuAction::new("push-lease", "Push with Lease…")
+                        .disabled(self.busy.is_some() || !can_pull)
+                        .into(),
                 ]
             }
             MenuKind::Commit => {
@@ -918,7 +938,7 @@ impl Changes {
             }
         };
         let (label, width) = match kind {
-            MenuKind::Branch => ("Branch actions", 144.),
+            MenuKind::Branch => ("Branch actions", 176.),
             MenuKind::Commit => ("Commit options", 192.),
         };
         let menu = cx.new(|cx| {
@@ -934,6 +954,7 @@ impl Changes {
                 if let MenuEvent::Picked(id, _) = event {
                     match id.as_ref() {
                         "pull" => this.pull(window, cx),
+                        "push-lease" => this.push_with_lease(window, cx),
                         "push" => this.commit(true, false, window, cx),
                         "push-pr" => this.commit(true, true, window, cx),
                         "amend" => this.toggle_amend(window, cx),

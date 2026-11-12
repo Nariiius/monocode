@@ -4,6 +4,43 @@
 use super::*;
 use std::collections::VecDeque;
 
+/// A dropped transport during a prompt is worth replaying, but only a few
+/// times and only while the turn has produced nothing the user can see.
+const PROMPT_RETRIES: u32 = 3;
+/// Each attempt replays the whole history and can take tens of seconds to
+/// reach the first byte, so retries spread out instead of hammering the same
+/// degraded path at a fixed interval.
+const PROMPT_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+const PROMPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(20);
+
+fn prompt_retry_delay(retries: u32) -> Duration {
+    let doublings = retries.saturating_sub(1).min(8);
+    (PROMPT_RETRY_BASE_DELAY * 2u32.pow(doublings)).min(PROMPT_RETRY_MAX_DELAY)
+}
+
+/// Wording ACP providers use for a transport that went away. Auth, quota and
+/// model errors must keep reaching the user unchanged.
+fn transient_connection(detail: &str) -> bool {
+    let detail = detail.to_lowercase();
+    [
+        "interrupted",
+        "connection",
+        "disconnect",
+        "reconnect",
+        "econnreset",
+        "econnrefused",
+        "network",
+        "socket",
+        "broken pipe",
+        "timed out",
+        "timeout",
+        "stream closed",
+        "unexpected end",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Stage {
     #[default]
@@ -46,11 +83,22 @@ pub(super) struct State {
     notices: Vec<Event>,
     stale_model: Option<String>,
     mode: Option<&'static str>,
+    /// Prompt retries already used for this turn, and when the next one runs.
+    retries: u32,
+    retry_at: Option<Instant>,
+    /// Whether this turn already streamed text, reasoning or a tool call.
+    turn_output: bool,
+    /// The pending retry continues a turn that already showed output, so it
+    /// sends a short follow-up instead of replaying the original prompt.
+    continue_turn: bool,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
     let settings = &request.settings;
     match request.kind {
+        Kind::Kiro => {
+            command.args(["acp", "--agent-engine=v3", "--auth-method=cli"]);
+        }
         Kind::Antigravity => {
             if cfg!(target_os = "linux") {
                 command.arg("--uid=");
@@ -107,11 +155,18 @@ impl Protocol {
         ) {
             list.push(app);
         }
+        if let (Some(list), Some(room)) = (
+            servers.as_array_mut(),
+            crate::room::bridge::acp_server(&settings.environment),
+        ) {
+            list.push(room);
+        }
         servers
     }
     pub(super) fn acp_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.acp.cancelling = true;
         self.acp.deadline = None;
+        self.acp.retry_at = None;
         self.acp.background.clear();
         if matches!(self.request.kind, Kind::Antigravity | Kind::Devin) {
             for (_, (wire, _, _)) in self.approvals.drain() {
@@ -162,6 +217,14 @@ impl Protocol {
                 true,
                 stdin,
             )?;
+        }
+        if self.acp.retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.acp.retry_at = None;
+            if std::mem::take(&mut self.acp.continue_turn) {
+                self.acp_continue_prompt(stdin)?;
+            } else {
+                self.acp_prompt(stdin)?;
+            }
         }
         if self.acp.stage == Stage::Background
             && self
@@ -234,6 +297,10 @@ impl Protocol {
     pub(super) fn acp_resume_warm(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.acp.message = 0;
         self.acp.cancelling = false;
+        self.acp.retries = 0;
+        self.acp.retry_at = None;
+        self.acp.turn_output = false;
+        self.acp.continue_turn = false;
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
@@ -318,13 +385,29 @@ impl Protocol {
                 stdin,
             )
         } else {
-            self.acp_send(
-                Stage::Prompt,
-                "session/prompt",
-                json!({"sessionId":self.acp.session,"prompt":self.request.acp_content()?}),
-                stdin,
-            )
+            self.acp_prompt(stdin)
         }
+    }
+    fn acp_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
+        self.acp_send(
+            Stage::Prompt,
+            "session/prompt",
+            json!({"sessionId":self.acp.session,"prompt":self.request.acp_content()?}),
+            stdin,
+        )
+    }
+    /// Resume a turn cut off by a dropped connection after it already showed
+    /// output. The session keeps its history, so only the instruction is sent.
+    fn acp_continue_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
+        self.acp_send(
+            Stage::Prompt,
+            "session/prompt",
+            json!({"sessionId":self.acp.session,"prompt":[{
+                "type":"text",
+                "text":"The connection was interrupted mid-turn. Continue the previous request from where you stopped. Do not repeat text you already wrote or tool actions that already completed; check the current state first if unsure."
+            }]}),
+            stdin,
+        )
     }
     fn acp_options(&mut self, setup: &Value) -> Result<(), String> {
         let kind = self.request.kind;
@@ -409,7 +492,8 @@ impl Protocol {
         if let Some(model) = selected_model
             .as_ref()
             .filter(|model| {
-                !matches!(kind, Kind::Hermes | Kind::Devin) || model.as_str() != "default"
+                !matches!(kind, Kind::Hermes | Kind::Devin | Kind::Kiro)
+                    || model.as_str() != "default"
             })
             .filter(|model| {
                 !matches!(kind, Kind::Hermes | Kind::Grok)
@@ -441,7 +525,7 @@ impl Protocol {
                         json!({"sessionId":self.acp.session,"configId":"model","value":model}),
                     ));
                 }
-            } else if matches!(kind, Kind::Fx | Kind::Cursor) {
+            } else if matches!(kind, Kind::Fx | Kind::Cursor | Kind::Kiro) {
                 self.acp.options.push_back((
                     "session/set_config_option",
                     json!({"sessionId":self.acp.session,"configId":"model","value":model}),
@@ -461,6 +545,17 @@ impl Protocol {
         let kind = self.request.kind;
         let settings = &self.request.settings;
         let mut selected = settings.model_settings.clone();
+        if kind == Kind::Kiro {
+            selected.insert(
+                "autopilot".into(),
+                if settings.access == AccessMode::FullAccess && !settings.plan {
+                    "on"
+                } else {
+                    "off"
+                }
+                .into(),
+            );
+        }
         if let Some(effort) = &settings.effort {
             selected
                 .entry("effort".into())
@@ -621,6 +716,34 @@ impl Protocol {
             }
             _ => {}
         }
+        // Retry a prompt whose transport dropped. A turn that produced nothing
+        // is replayed as is. A turn that already showed output is never
+        // replayed, because that would duplicate text and tool actions; it
+        // continues with a short follow-up on the same session instead.
+        if self.acp.stage == Stage::Prompt
+            && self.acp.pending_method == "session/prompt"
+            && !self.acp.cancelling
+            && self.acp.retries < PROMPT_RETRIES
+            && transient_connection(detail)
+        {
+            self.acp.retries += 1;
+            let delay = prompt_retry_delay(self.acp.retries);
+            self.acp.continue_turn = self.acp.turn_output;
+            self.acp.deadline = None;
+            self.acp.retry_at = Some(Instant::now() + delay);
+            self.acp.notices.push(Event::Status(format!(
+                "{} connection dropped; {} in {}s ({}/{PROMPT_RETRIES})…",
+                kind.label(),
+                if self.acp.continue_turn {
+                    "continuing"
+                } else {
+                    "retrying"
+                },
+                delay.as_secs(),
+                self.acp.retries
+            )));
+            return Ok(());
+        }
         // A JSON-RPC failure is not evidence that the user needs to log in.
         Err(format!("{}: {detail}", kind.label()))
     }
@@ -681,8 +804,9 @@ impl Protocol {
                         .unwrap_or_else(|| serde_json::to_string_pretty(tool).unwrap_or_default());
                     let id = v["id"].to_string();
                     let mut permission = request.clone();
-                    if self.request.kind == Kind::Devin
-                        && self.request.settings.access != AccessMode::FullAccess
+                    if self.request.kind == Kind::Kiro
+                        || (self.request.kind == Kind::Devin
+                            && self.request.settings.access != AccessMode::FullAccess)
                     {
                         permission["_monocodeOneTime"] = true.into();
                     }
@@ -732,7 +856,7 @@ impl Protocol {
                             id,
                             title,
                             detail,
-                            can_remember: self.request.kind != Kind::Devin
+                            can_remember: !matches!(self.request.kind, Kind::Devin | Kind::Kiro)
                                 && request["options"].as_array().is_some_and(|options| {
                                     options.iter().any(|o| o["kind"] == "allow_always")
                                 }),
@@ -949,6 +1073,19 @@ impl Protocol {
             .or_else(|| update["session_update"].as_str())
             .or_else(|| update["type"].as_str())
             .unwrap_or("");
+        if self.acp.stage == Stage::Prompt
+            && matches!(
+                kind,
+                "agent_message_chunk"
+                    | "agent_message"
+                    | "agent_thought_chunk"
+                    | "agent_thought"
+                    | "tool_call"
+                    | "tool_call_update"
+            )
+        {
+            self.acp.turn_output = true;
+        }
         match kind {
             "agent_message_chunk" | "agent_message" => self.text(
                 &format!("acp-{}", self.acp.message),
@@ -1044,10 +1181,10 @@ impl Protocol {
                     events.push(Event::Model(model.into()));
                 }
             }
-            "config_option_update" | "config_options_update" => {
-                if update["configOptions"].is_array() {
-                    self.acp.setup["configOptions"] = update["configOptions"].clone();
-                }
+            "config_option_update" | "config_options_update"
+                if update["configOptions"].is_array() =>
+            {
+                self.acp.setup["configOptions"] = update["configOptions"].clone();
             }
             "plan" => {
                 let text = update["entries"]
@@ -1165,6 +1302,7 @@ fn setting_option<'a>(options: &'a [Value], setting: &str) -> Option<&'a Value> 
                         matches!(
                             id,
                             "effort"
+                                | "effortLevel"
                                 | "reasoning"
                                 | "reasoning_effort"
                                 | "thought_level"
@@ -1333,6 +1471,7 @@ fn usage_events(update: &Value, events: &mut Vec<Event>) {
     if input.is_some() || output.is_some() || read.is_some() || write.is_some() {
         let total = input.unwrap_or(0) + read.unwrap_or(0) + write.unwrap_or(0);
         events.push(Event::Metrics(TurnMetrics {
+            other_tokens: 0,
             input_tokens: input.unwrap_or(0),
             output_tokens: output.unwrap_or(0),
             cache_read_tokens: read.unwrap_or(0),
@@ -1439,6 +1578,85 @@ mod tests {
         serde_json::from_str(text.lines().last().unwrap()).unwrap()
     }
     #[test]
+    fn kiro_named_model_uses_v3_config_before_the_model_option_is_advertised() {
+        let mut p = protocol(Kind::Kiro);
+        p.request.model = Some("claude-haiku-4.5".into());
+        p.acp_options(&json!({"configOptions":[]})).unwrap();
+        assert_eq!(p.acp.options.len(), 1);
+        assert_eq!(p.acp.options[0].0, "session/set_config_option");
+        assert_eq!(p.acp.options[0].1["configId"], "model");
+        assert_eq!(p.acp.options[0].1["value"], "claude-haiku-4.5");
+    }
+    #[test]
+    fn kiro_default_does_not_set_an_invented_model_and_supervision_disables_autopilot() {
+        let mut p = protocol(Kind::Kiro);
+        p.request.model = Some("default".into());
+        p.request.settings.access = AccessMode::Supervised;
+        let setup = json!({"configOptions":[
+            {"id":"autopilot","type":"select","currentValue":"on",
+                "options":[{"value":"on"},{"value":"off"}]}
+        ]});
+        p.acp_options(&setup).unwrap();
+        assert!(p.acp.options.is_empty());
+        p.acp_settings(&setup);
+        assert_eq!(p.acp.options.len(), 1);
+        assert_eq!(p.acp.options[0].0, "session/set_config_option");
+        assert_eq!(p.acp.options[0].1["value"], "off");
+    }
+    #[test]
+    fn acknowledged_providers_reject_steers_without_ending_or_acknowledging_a_retry() {
+        for kind in [Kind::Pi, Kind::Omp, Kind::Hermes, Kind::OpenCode] {
+            let mut p = protocol(kind);
+            p.follow_up_ready = true;
+            p.acp.stage = Stage::Prompt;
+            p.acp.session = "thread".into();
+            let message = crate::follow_up::Message {
+                id: "retained".into(),
+                text: "keep me".into(),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            assert!(p.steer(message.clone(), &mut out).unwrap().is_empty());
+            let first: Value = serde_json::from_slice(&out).unwrap();
+            let response = if kind.is_pi() {
+                json!({"type":"response","id":first["id"],"success":false,"error":"closing"})
+            } else {
+                json!({"id":first["id"],"error":{"message":"closing"}})
+            };
+            assert_eq!(
+                p.frame(response, &mut out).unwrap(),
+                vec![Event::FollowUpFailed {
+                    id: message.id.clone(),
+                    error: "closing".into()
+                }]
+            );
+            assert!(
+                !p.done,
+                "{kind:?}: steer rejection must not finish the active turn"
+            );
+            out.clear();
+            assert!(p.steer(message.clone(), &mut out).unwrap().is_empty());
+            let retry: Value = serde_json::from_slice(&out).unwrap();
+            assert_ne!(first["id"], retry["id"]);
+            let accepted = |id: &Value| {
+                if kind.is_pi() {
+                    json!({"type":"response","id":id,"success":true})
+                } else {
+                    json!({"id":id,"result":{}})
+                }
+            };
+            assert!(p
+                .frame(accepted(&first["id"]), &mut out)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                p.frame(accepted(&retry["id"]), &mut out).unwrap(),
+                vec![Event::FollowUp(message)]
+            );
+        }
+    }
+
+    #[test]
     fn every_acp_provider_runs_its_native_session_lifecycle() {
         for kind in Kind::ALL.into_iter().filter(|k| k.is_acp()) {
             let mut p = protocol(kind);
@@ -1492,7 +1710,7 @@ mod tests {
         assert!(p.acp.options.is_empty());
     }
     #[test]
-    fn resuming_mutes_replay_and_replaces_missing_sessions_like_the_desktop() {
+    fn resuming_mutes_replay_and_preserves_missing_sessions() {
         let mut p = protocol(Kind::Grok);
         p.request.provider_id = Some("saved".into());
         let mut out = Vec::new();
@@ -1507,22 +1725,17 @@ mod tests {
         let request = last(&mut out);
         assert_eq!(request["method"], "session/load");
         assert!(p.frame(json!({"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Old history"}}}}),&mut out).unwrap().is_empty());
-        p.frame(
-            json!({"id":request["id"],"error":{"message":"Session missing"}}),
-            &mut out,
-        )
-        .unwrap();
-        let replacement = last(&mut out);
-        assert_eq!(replacement["method"], "session/new");
-        let events = p
+        assert!(p
             .frame(
-                json!({"id":replacement["id"],"result":{"sessionId":"replacement"}}),
+                json!({"id":request["id"],"error":{"message":"Session missing"}}),
                 &mut out,
             )
-            .unwrap();
-        assert!(events.contains(&Event::SessionId("replacement".into())));
-        assert_eq!(p.acp.session, "replacement");
-        assert_eq!(last(&mut out)["method"], "session/prompt");
+            .is_err());
+        assert!(
+            out.is_empty(),
+            "a failed resume must not start a blank conversation"
+        );
+        assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
     }
     #[test]
     fn permissions_use_semantic_kinds_and_never_guess_opaque_allow_options() {
@@ -1708,54 +1921,141 @@ mod tests {
             assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
         }
     }
+    #[test]
+    fn a_dropped_connection_replays_a_prompt_that_produced_nothing() {
+        let mut p = protocol(Kind::Kiro);
+        p.acp.stage = Stage::Prompt;
+        p.acp.pending_method = "session/prompt";
+        p.acp.session = "s".into();
+        let mut out = Vec::new();
+        assert!(p
+            .acp_failure(
+                &json!({"message":"Your connection was interrupted. Please try again in a moment."}),
+                false,
+                &mut out
+            )
+            .is_ok());
+        assert!(!p.done, "a retry must not end the turn");
+        assert_eq!(p.acp.retries, 1);
+        assert!(p.acp.retry_at.is_some());
+        // The tick sends the same prompt again once the delay has passed.
+        p.acp.retry_at = Some(Instant::now());
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::Status(text) if text.contains("retrying in 2s (1/3)"))));
+        assert_eq!(last(&mut out)["method"], "session/prompt");
+    }
+    #[test]
+    fn prompt_retries_back_off_and_stay_capped() {
+        assert_eq!(prompt_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(prompt_retry_delay(2), Duration::from_secs(4));
+        assert_eq!(prompt_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(prompt_retry_delay(9), PROMPT_RETRY_MAX_DELAY);
+        assert_eq!(prompt_retry_delay(0), Duration::from_secs(2));
+    }
+    #[test]
+    fn a_prompt_that_already_streamed_output_continues_instead_of_replaying() {
+        let mut p = protocol(Kind::Kiro);
+        p.acp.stage = Stage::Prompt;
+        p.acp.pending_method = "session/prompt";
+        p.acp.session = "s".into();
+        let mut out = Vec::new();
+        p.frame(
+            json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Half an answer"}}}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.acp.turn_output);
+        assert!(p
+            .acp_failure(
+                &json!({"message":"Your connection was interrupted. Please try again in a moment."}),
+                false,
+                &mut out
+            )
+            .is_ok());
+        assert!(!p.done, "a mid-turn drop must not end the turn");
+        assert_eq!(p.acp.retries, 1);
+        assert!(p.acp.continue_turn);
+        p.acp.retry_at = Some(Instant::now());
+        let events = p.acp_tick(&mut out).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::Status(text) if text.contains("continuing in 2s (1/3)"))));
+        let sent = last(&mut out);
+        assert_eq!(sent["method"], "session/prompt");
+        let text = sent["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Do not repeat"), "{text}");
+        assert!(!p.acp.continue_turn);
+        // The budget is shared with whole-prompt retries and still ends the turn.
+        p.acp.retries = PROMPT_RETRIES;
+        assert!(p
+            .acp_failure(&json!({"message":"connection interrupted"}), false, &mut out)
+            .is_err());
+    }
+    #[test]
+    fn terminal_prompt_failures_and_an_exhausted_budget_end_the_turn() {
+        let mut p = protocol(Kind::Kiro);
+        p.acp.stage = Stage::Prompt;
+        p.acp.pending_method = "session/prompt";
+        let mut out = Vec::new();
+        // Auth and quota failures are not transport failures.
+        assert!(p
+            .acp_failure(&json!({"message":"Not logged in"}), false, &mut out)
+            .is_err());
+        assert_eq!(p.acp.retries, 0);
+        // A prompt is replayed at most three times, then the error surfaces.
+        for attempt in 1..=PROMPT_RETRIES {
+            assert!(p
+                .acp_failure(&json!({"message":"connection reset"}), false, &mut out)
+                .is_ok());
+            assert_eq!(p.acp.retries, attempt);
+        }
+        let error = p
+            .acp_failure(&json!({"message":"connection reset"}), false, &mut out)
+            .unwrap_err();
+        assert_eq!(error, "Kiro: connection reset");
+    }
 }
 
 #[cfg(test)]
 mod imported_history_tests {
     use super::*;
     #[test]
-    fn goal_resume_never_replaces_missing_or_different_acp_sessions() {
-        for kind in [
-            Kind::Cursor,
-            Kind::Grok,
-            Kind::Fx,
-            Kind::Hermes,
-            Kind::Antigravity,
-            Kind::Devin,
-        ] {
-            for different_session in [false, true] {
-                let mut p = Protocol::new(Request {
-                    kind,
-                    binary: "unused".into(),
-                    cwd: "/tmp".into(),
-                    provider_id: Some("saved".into()),
-                    prompt: "test".into(),
-                    model: None,
-                    settings: Settings {
-                        local_goal_id: Some("goal".into()),
-                        ..Default::default()
-                    },
-                });
-                p.acp.stage = Stage::Load;
-                let mut out = Vec::new();
-                let result = if different_session {
-                    p.frame(
-                        json!({"id":p.acp.sequence,"result":{"sessionId":"replacement"}}),
-                        &mut out,
-                    )
-                    .map(|_| ())
-                } else {
-                    p.acp_failure(&json!({"message":"session not found"}), false, &mut out)
-                };
-                assert!(
-                    result.is_err(),
-                    "{kind:?}: resumed goal must keep its binding"
-                );
-                assert!(
-                    out.is_empty(),
-                    "{kind:?}: no new chat or prompt may be sent"
-                );
-                assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
+    fn ordinary_and_goal_resume_never_replace_missing_or_different_acp_sessions() {
+        for kind in Kind::ALL.into_iter().filter(|kind| kind.is_acp()) {
+            for goal in [None, Some("goal".to_owned())] {
+                for different_session in [false, true] {
+                    let mut p = Protocol::new(Request {
+                        kind,
+                        binary: "unused".into(),
+                        cwd: "/tmp".into(),
+                        provider_id: Some("saved".into()),
+                        prompt: "test".into(),
+                        model: None,
+                        settings: Settings {
+                            local_goal_id: goal.clone(),
+                            ..Default::default()
+                        },
+                    });
+                    p.acp.stage = Stage::Load;
+                    let mut out = Vec::new();
+                    let result = if different_session {
+                        p.frame(
+                            json!({"id":p.acp.sequence,"result":{"sessionId":"replacement"}}),
+                            &mut out,
+                        )
+                        .map(|_| ())
+                    } else {
+                        p.acp_failure(&json!({"message":"session not found"}), false, &mut out)
+                    };
+                    assert!(result.is_err(), "{kind:?}: resume must keep its binding");
+                    assert!(
+                        out.is_empty(),
+                        "{kind:?}: no new chat or prompt may be sent"
+                    );
+                    assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
+                }
             }
         }
     }

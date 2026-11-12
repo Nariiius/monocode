@@ -5,10 +5,15 @@ edition = "2024"
 license.workspace = true
 publish = false
 
+# Developer-only capture of this app's own Metal scene, never other windows.
+[features]
+ui-audit = ["gpui/test-support", "gpui_apple/test-support", "dep:gpui_macos", "gpui_macos/test-support"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 monocode-core = { path = "../monocode-core" }
+log = "0.4"
 pulldown-cmark = "0.13.5"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
@@ -59,13 +64,14 @@ gpui = { package = "gpui-pre", version = "=0.3.9", default-features = false, fea
 # The vendored renderer's backdrop-blur marker for frosted popovers.
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_apple = { package = "gpui-pre-apple", version = "=0.3.9" }
+gpui_macos = { package = "gpui-pre-macos", version = "=0.3.9", optional = true, default-features = false }
 # Pins the native traffic lights to the Tauri app's spacing.
 objc2 = "0.6"
 block2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent", "NSApplication", "NSDockTile", "NSButton", "NSControl", "NSLayoutAnchor", "NSLayoutConstraint", "NSResponder", "NSView", "NSWindow", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSImage"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent", "NSApplication", "NSDockTile", "NSButton", "NSControl", "NSLayoutAnchor", "NSLayoutConstraint", "NSResponder", "NSView", "NSWindow", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSImage", "NSImageRep", "NSBitmapImageRep"] }
 raw-window-handle = "0.6"
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebsiteDataStore", "WKNavigation", "WKNavigationDelegate", "WKNavigationAction", "block2"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSData", "NSRange", "NSArray", "NSSet", "NSError", "NSBundle"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebsiteDataStore", "WKNavigation", "WKNavigationDelegate", "WKNavigationAction", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures", "WKNavigationResponse", "WKDownload", "WKDownloadDelegate", "WKHTTPCookieStore", "WKUserScript", "WKSnapshotConfiguration", "WKPDFConfiguration", "WKScriptMessage", "WKScriptMessageHandler", "WKUserContentController", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSData", "NSRange", "NSArray", "NSSet", "NSError", "NSBundle", "NSUUID", "NSURL", "NSURLRequest", "NSURLResponse", "NSHTTPCookie", "NSDictionary", "NSDate"] }
 objc2-user-notifications = "0.3"
 # libmalloc keeps freed large spans dirty, so startup and image churn stayed
 # resident. mimalloc 3 retains churn the same way; the v2 feature pins 2.x.

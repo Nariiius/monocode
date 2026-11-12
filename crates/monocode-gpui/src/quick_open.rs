@@ -30,12 +30,8 @@ pub(crate) enum Command {
 }
 const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::New, "New conversation", "⌘N"),
-    (Command::Duplicate, "Duplicate session", ""),
-    (
-        Command::DuplicateContext,
-        "Duplicate session with copied context",
-        "",
-    ),
+    (Command::Duplicate, "Fork session", ""),
+    (Command::DuplicateContext, "Fork with copied context", ""),
     (Command::Project, "Open project", "⌘O"),
     (Command::Model, "Switch model", "⌘."),
     (Command::Settings, "Open settings", "⌘,"),

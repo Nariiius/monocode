@@ -14,6 +14,7 @@ impl Shell {
     /// Search is open as a page that replaces the workspace.
     pub(super) fn search_page(&self) -> bool {
         self.app_search.as_ref().is_some_and(|s| !s.panel)
+            && self.workspace.view_pane(&TitleTab::Search).is_none()
     }
     /// The panel floats over whatever is open, like Quick Open, so nothing
     /// underneath is left or rearranged while searching.
@@ -50,6 +51,9 @@ impl Shell {
         )
     }
     pub(super) fn leave_app_search(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.view_pane(&TitleTab::Search).is_some() {
+            return;
+        }
         if let Some(search) = self.app_search.take() {
             self.saved_search = Some(search.view.read(cx).draft(cx));
         }
@@ -161,6 +165,9 @@ impl Shell {
             }))
     }
     pub(super) fn close_app_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.workspace.view_pane(&TitleTab::Search) {
+            self.close_pane(pane, window, cx);
+        }
         if let Some(search) = self.app_search.take() {
             self.saved_search = Some(search.view.read(cx).draft(cx));
             self.update_chat_visibility(cx);
@@ -178,11 +185,18 @@ impl Shell {
         }
     }
     pub(super) fn open_app_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.workspace.view_pane(&TitleTab::Search)
+            && self.app_search.is_some()
+        {
+            self.open_view_pane(pane, window, cx);
+            return;
+        }
         if let Some(search) = &self.app_search {
             window.focus(&search.view.focus_handle(cx), cx);
             return;
         }
-        let panel = self.workspace.preferences.search_panel;
+        let panel = self.workspace.preferences.search_panel
+            && self.workspace.view_pane(&TitleTab::Search).is_none();
         self.close_menu(cx);
         if panel {
             if self.quick_open.is_some() {
@@ -319,6 +333,10 @@ impl Shell {
         });
         if panel {
             cx.notify();
+            return;
+        }
+        if let Some(pane) = self.workspace.view_pane(&TitleTab::Search) {
+            self.open_view_pane(pane, window, cx);
             return;
         }
         self.remember_title_tab(TitleTab::Search);

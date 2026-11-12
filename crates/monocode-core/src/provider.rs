@@ -22,15 +22,23 @@ pub use commands::{
     NativeCommand, NativeSubcommand,
 };
 mod attachments;
+pub mod claude_web;
+pub mod claude_web_usage;
 mod compaction;
 pub(crate) mod devin;
 mod discovery;
 mod follow_up;
+pub(crate) mod freebuff;
 mod kind;
 mod lifecycle;
+mod native_goal;
+mod notices;
+pub mod qwen_web;
+pub use native_goal::{supports_native_goal, NativeGoalAction, NativeGoalUpdate};
 mod limits;
 mod opencode;
 mod parked;
+pub use parked::set_cache_warming;
 mod pi;
 pub fn configure_idle_agents(limit: usize) {
     parked::configure(limit);
@@ -74,15 +82,28 @@ pub struct Request {
 }
 
 impl Request {
-    /// Imported histories and resumed goals must retain their exact context.
+    /// A bound structured session, imported history and resumed goal must retain
+    /// their exact context. A resume must never quietly become a fresh turn.
     fn required_session_id(&self) -> Option<&str> {
         self.settings
             .external_session
             .as_ref()
             .map(|binding| binding.session_id.as_str())
             .or_else(|| {
+                ((self.kind.is_pi() || self.kind == Kind::Codex || self.kind.is_acp())
+                    && !self.settings.text_only)
+                    .then_some(self.provider_id.as_deref())
+                    .flatten()
+            })
+            .or_else(|| {
                 self.settings
                     .local_goal_id
+                    .as_ref()
+                    .and(self.provider_id.as_deref())
+            })
+            .or_else(|| {
+                self.settings
+                    .native_goal
                     .as_ref()
                     .and(self.provider_id.as_deref())
             })
@@ -91,6 +112,7 @@ impl Request {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    Goal(NativeGoalUpdate),
     Ready,
     Commands(Vec<NativeCommand>),
     FollowUp(crate::follow_up::Message),
@@ -155,12 +177,21 @@ fn codex_error(error: &Value, fallback: &str) -> String {
 /// system install locations as harness.rs, plus Claude's versioned native install.
 /// An explicit override wins and errors at launch rather than silently falling back.
 pub fn resolve(kind: Kind) -> Option<PathBuf> {
+    if kind.is_web() {
+        return resolve_auto(kind);
+    }
     if let Some(path) = crate::cli::configured(kind) {
         return Some(path);
     }
     resolve_auto(kind)
 }
 pub fn resolve_auto(kind: Kind) -> Option<PathBuf> {
+    if kind.is_web() {
+        // The native browser host owns this connection; no provider CLI runs.
+        return cfg!(target_os = "macos")
+            .then(std::env::current_exe)
+            .and_then(Result::ok);
+    }
     let key = format!("MONOCODE_{}_BINARY", kind.id().to_uppercase());
     if let Some(path) = std::env::var_os(key).filter(|s| !s.is_empty()) {
         return Some(path.into());
@@ -255,6 +286,13 @@ fn executable(path: &Path) -> bool {
     }
 }
 
+/// On resume, Claude Code replays a background-task notification from the
+/// earlier session and answers it with an empty result before the real turn.
+fn claude_turn_result(value: &Value) -> bool {
+    value["type"] == "result"
+        && !(value["origin"]["kind"] == "task-notification" && value["num_turns"] == 0)
+}
+
 fn write_json(out: &mut impl Write, value: Value) -> Result<(), String> {
     let mut frame = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
     frame.push(b'\n');
@@ -265,6 +303,7 @@ fn write_json(out: &mut impl Write, value: Value) -> Result<(), String> {
 
 /// State machine is deliberately testable without spawning a provider.
 struct Protocol {
+    goal: native_goal::State,
     initialized: bool,
     compact: bool,
     command_probe: bool,
@@ -272,6 +311,7 @@ struct Protocol {
     active_turn: Option<String>,
     previous_turn: Option<String>,
     interrupt_id: Option<String>,
+    codex_reconnect: Option<lifecycle::CodexReconnect>,
     claude_prompt_sent: bool,
     claude_result_seen: bool,
     claude_usage_limit: Option<crate::usage::Limit>,
@@ -280,6 +320,7 @@ struct Protocol {
     steering: HashMap<String, (crate::follow_up::Message, Instant)>,
     request: Request,
     emitted: HashMap<String, String>,
+    notice_keys: std::collections::HashSet<u64>,
     claude_message: usize,
     begun: bool,
     done: bool,
@@ -305,6 +346,7 @@ struct Protocol {
 impl Protocol {
     fn new(request: Request) -> Self {
         Self {
+            goal: Default::default(),
             request,
             initialized: false,
             compact: false,
@@ -313,6 +355,7 @@ impl Protocol {
             active_turn: None,
             previous_turn: None,
             interrupt_id: None,
+            codex_reconnect: None,
             claude_prompt_sent: false,
             claude_result_seen: false,
             claude_usage_limit: None,
@@ -320,6 +363,7 @@ impl Protocol {
             follow_up_ready: false,
             steering: HashMap::new(),
             emitted: HashMap::new(),
+            notice_keys: Default::default(),
             claude_message: 0,
             begun: false,
             done: false,
@@ -362,6 +406,9 @@ impl Protocol {
         events.push(Event::Text(text));
     }
     fn frame(&mut self, v: Value, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
+        if let Some(events) = self.native_goal_frame(&v, stdin)? {
+            return Ok(events);
+        }
         if self.request.kind == Kind::Codex {
             // Codex requests its clock before thread/start may have replied.
             if v["method"] == "currentTime/read" && v.get("id").is_some() {
@@ -375,6 +422,21 @@ impl Protocol {
                 .as_str()
                 .or_else(|| v["params"]["turn"]["id"].as_str());
             if turn.is_some() && turn == self.previous_turn.as_deref() {
+                return Ok(Vec::new());
+            }
+            // Delayed frames from an older turn must not settle this turn or
+            // overwrite its text/tasks. Child traffic still goes through
+            // activity(), where it is attached to the owning delegated task.
+            let thread = v["params"]["threadId"]
+                .as_str()
+                .or_else(|| v["params"]["thread_id"].as_str());
+            if v.get("id").is_none()
+                && v["method"] != "turn/started"
+                && thread.is_none_or(|id| Some(id) == self.request.provider_id.as_deref())
+                && turn
+                    .zip(self.active_turn.as_deref())
+                    .is_some_and(|(turn, active)| turn != active)
+            {
                 return Ok(Vec::new());
             }
             if let Some(id) = v["id"].as_str() {
@@ -460,6 +522,7 @@ impl Protocol {
             self.follow_up_ready = true;
         }
         let mut events = activity_events;
+        self.provider_notices(&v, &mut events);
         if let Some(id) = started_turn {
             events.push(Event::TurnId(id));
         }
@@ -510,6 +573,19 @@ impl Protocol {
                         if !self.initialized {
                             write_json(stdin, json!({"method":"initialized"}))?;
                             self.initialized = true;
+                        }
+                        if self
+                            .request
+                            .settings
+                            .native_goal
+                            .as_ref()
+                            .is_some_and(|action| !action.runs())
+                        {
+                            if self.request.provider_id.is_none() {
+                                return Err("Native goal controls need an existing thread".into());
+                            }
+                            self.codex_goal_start(stdin)?;
+                            return Ok(events);
                         }
                         let (policy, sandbox, sandbox_policy, reviewer) = self.codex_access();
                         let mut params = json!({"cwd":self.request.cwd,"approvalPolicy":policy,"sandbox":sandbox,"sandboxPolicy":sandbox_policy,"approvalsReviewer":reviewer,
@@ -583,6 +659,9 @@ impl Protocol {
                         if let Some(model) = v["result"]["model"].as_str() {
                             events.push(Event::Model(model.into()));
                         }
+                        if self.codex_goal_start(stdin)? {
+                            return Ok(events);
+                        }
                         if self.compact {
                             write_json(
                                 stdin,
@@ -634,6 +713,36 @@ impl Protocol {
                     _ => {}
                 }
                 let p = &v["params"];
+                // Only actual turn activity proves the response stream recovered.
+                // Usage updates cannot prove response recovery. Advancing retry
+                // attempts have their own bounded recovery window.
+                let method = v["method"].as_str().unwrap_or("");
+                let progress = matches!(
+                    method,
+                    "item/agentMessage/delta"
+                        | "item/reasoning/summaryTextDelta"
+                        | "item/reasoning/textDelta"
+                        | "item/started"
+                        | "turn/started"
+                        | "turn/completed"
+                        | "turn/aborted"
+                ) || method == "item/completed"
+                    && matches!(
+                        p["item"]["type"].as_str(),
+                        Some("agentMessage" | "reasoning")
+                    );
+                let waiting_for_user = v.get("id").is_some()
+                    && (method.ends_with("/requestApproval")
+                        || matches!(
+                            method,
+                            "item/tool/requestUserInput"
+                                | "mcpServer/elicitation/request"
+                                | "execCommandApproval"
+                                | "applyPatchApproval"
+                        ));
+                if (progress || waiting_for_user) && self.codex_reconnect.take().is_some() {
+                    events.push(Event::Status("Working…".into()));
+                }
                 match v["method"].as_str().unwrap_or("") {
                     "thread/tokenUsage/updated" => {
                         let usage = &p["tokenUsage"];
@@ -740,17 +849,27 @@ impl Protocol {
                                 events.push(Event::Tool(tool.clone()));
                             }
                         }
-                        events.push(Event::Done);
-                        self.done = true;
+                        if self.request.settings.native_goal.is_some() && !interrupted {
+                            self.active_turn = None;
+                            self.codex_goal_read("native-goal-settled", stdin)?;
+                        } else {
+                            events.push(Event::Done);
+                            self.done = true;
+                        }
                     }
-                    "error" if p["willRetry"] != true => {
+                    "error"
+                        if p["willRetry"] != true
+                            || p["error"]["codexErrorInfo"] == "usageLimitExceeded" =>
+                    {
                         return Err(codex_error(&p["error"], "Codex stream error"));
                     }
                     "error" => {
-                        events.push(Event::Status(codex_error(
-                            &p["error"],
-                            "Codex is reconnecting…",
-                        )));
+                        let message = codex_error(&p["error"], "Codex is reconnecting…");
+                        let recovery = self
+                            .codex_reconnect
+                            .get_or_insert_with(|| lifecycle::CodexReconnect::new(&message));
+                        recovery.update(&message);
+                        events.push(Event::Status(message));
                     }
                     "mcpServer/elicitation/request" => {
                         self.codex_elicitation(v["id"].clone(), p.clone(), &mut events, stdin)?
@@ -935,7 +1054,7 @@ impl Protocol {
                             }
                         }
                     }
-                    "result" => {
+                    "result" if claude_turn_result(&v) => {
                         if self.compact && !self.compact_confirmed && v["is_error"] != true {
                             return Err("Claude Code did not confirm context compaction".into());
                         }
@@ -945,6 +1064,7 @@ impl Protocol {
                         let read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
                         let write = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
                         let metrics = TurnMetrics {
+                            other_tokens: 0,
                             input_tokens: input,
                             output_tokens: output,
                             cache_read_tokens: read,
@@ -999,6 +1119,8 @@ impl Protocol {
                             events.push(Event::Status("Waiting for background tasks…".into()));
                         }
                     }
+                    // A limit reported for the replay must not carry over to the real turn.
+                    "result" => self.claude_usage_limit = None,
                     "control_request" => {
                         let request = &v["request"];
                         if request["subtype"] == "can_use_tool" {
@@ -1321,9 +1443,20 @@ pub fn run_with_controls(
     request: Request,
     cancel: Arc<AtomicBool>,
     controls: Option<mpsc::Receiver<Control>>,
-    emit: impl FnMut(Vec<Event>) -> Result<(), String>,
+    mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<(), String> {
-    run_process(request, cancel, controls, false, emit).map(|_| ())
+    let mut trace = crate::diagnostics::RequestTrace::start(&request);
+    let result = run_process(request, cancel, controls, false, |events| {
+        if let Some(trace) = &mut trace {
+            trace.observe(&events);
+        }
+        emit(events)
+    })
+    .map(|_| ());
+    if let Some(trace) = trace {
+        trace.finish(&result);
+    }
+    result
 }
 
 /// A bounded, separate conversation for titles and other background text work.
@@ -1332,6 +1465,7 @@ pub fn run_text(mut request: Request, cancel: Arc<AtomicBool>) -> Result<String,
     request.provider_id = None;
     request.settings = Settings {
         account: request.settings.account.clone(),
+        diagnostics: request.settings.diagnostics.clone(),
         text_only: true,
         access: AccessMode::ReadOnly,
         effort: (request.kind == Kind::Codex).then(|| "low".into()),
@@ -1420,6 +1554,23 @@ fn run_operation(
         }
     }
     let mut request = request;
+    if probe || command_probe || request.settings.text_only {
+        request.settings.native_goal = None;
+        request.settings.local_goal_id = None;
+    }
+    if request.settings.native_goal.is_some() {
+        if !supports_native_goal(request.kind) || request.settings.local_goal_id.is_some() {
+            return Err(
+                "Native goal action has an unsupported provider or competing local driver".into(),
+            );
+        }
+        if request
+            .required_session_id()
+            .is_some_and(|expected| request.provider_id.as_deref() != Some(expected))
+        {
+            return Err("Native goal action does not match the bound provider thread".into());
+        }
+    }
     if let Some(binding) = &request.settings.external_session {
         request.settings.account = binding.profile();
         if let Some((key, value)) = binding.environment() {
@@ -1451,6 +1602,15 @@ fn run_operation(
     if request.kind == Kind::OpenCode {
         return opencode::run(request, cancel, controls, probe, compact, emit);
     }
+    if request.kind == Kind::Freebuff {
+        return freebuff::run(request, cancel, controls, probe, emit);
+    }
+    if request.kind == Kind::QwenWeb {
+        return qwen_web::run(request, cancel, controls, probe, emit);
+    }
+    if request.kind == Kind::ClaudeWeb {
+        return claude_web::run(request, cancel, controls, probe, emit);
+    }
     let claude_new_session = (request.kind == Kind::Claude
         && request.provider_id.is_none()
         && !request.settings.text_only)
@@ -1467,6 +1627,7 @@ fn run_operation(
         }
     }
     let mut command = Command::new(&request.binary);
+    let _goal_overlay = native_goal::omp_overlay(&mut command, &request)?;
     crate::scm::shell::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
@@ -1483,6 +1644,7 @@ fn run_operation(
         Kind::Codex => {
             command.arg("app-server");
             crate::visual_bridge::configure_codex(&mut command, &request.settings.environment);
+            crate::room::bridge::configure_codex(&mut command, &request.settings.environment);
             crate::mono::bridge::configure_codex(
                 &mut command,
                 request.settings.mono.as_ref(),
@@ -1501,6 +1663,9 @@ fn run_operation(
             }
         }
         Kind::Claude => {
+            if request.settings.native_goal.is_some() {
+                command.arg("-p");
+            }
             command.args([
                 "--verbose",
                 "--input-format",
@@ -1544,6 +1709,13 @@ fn run_operation(
                 })
                 .flatten();
             let mut servers = serde_json::Map::new();
+            if let Some(server) = (!settings.text_only)
+                .then(|| crate::room::bridge::mcp_server(&settings.environment))
+                .flatten()
+            {
+                servers.insert("monocode_room".into(), server);
+                allowed.push("mcp__monocode_room");
+            }
             if let Some(server) = app_server {
                 servers.insert(crate::mono::bridge::MCP_SERVER.into(), server);
                 allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
@@ -1580,31 +1752,13 @@ fn run_operation(
             if settings.fast {
                 config["fastMode"] = true.into();
             }
-            if settings.thinking == Some(true) {
-                config["alwaysThinkingEnabled"] = true.into();
+            if let Some(thinking) = settings.thinking {
+                config["alwaysThinkingEnabled"] = thinking.into();
             }
             if let Some(effort) = settings.effort.as_deref().filter(|e| *e != "ultrathink") {
                 let effort = if effort == "ultracode" {
                     config["ultracode"] = true.into();
                     "xhigh"
-                } else if effort == "xhigh"
-                    && request.model.as_deref().is_some_and(|m| {
-                        matches!(
-                            m,
-                            "claude-opus-4-6"
-                                | "claude-sonnet-4-6"
-                                | "claude-opus-4-5"
-                                | "claude-haiku-4-5"
-                                | "claude-opus-4-1"
-                                | "claude-opus-4-0"
-                                | "claude-sonnet-4-0"
-                                | "claude-sonnet-4-5"
-                        )
-                    })
-                {
-                    "max"
-                } else if effort == "max" && request.model.as_deref() == Some("claude-sonnet-4-6") {
-                    "high"
                 } else {
                     effort
                 };
@@ -1649,7 +1803,13 @@ fn run_operation(
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
     }
-    let eligible = !probe && !command_probe && !request.settings.text_only;
+    let eligible = !probe
+        && !command_probe
+        && !request.settings.text_only
+        && request.settings.native_goal.is_none();
+    if request.settings.native_goal.is_some() {
+        parked::discard_session(&request);
+    }
     let cached = eligible
         .then(|| parked::take(&parked::key(&request)))
         .flatten();
@@ -1672,6 +1832,7 @@ fn run_operation(
         )
     };
     let rx = &wire.rx;
+    let buffered = &mut wire.buffered;
     let tail = &wire.tail;
     let mut stdin = &mut wire.stdin;
     let mut pending = Vec::new();
@@ -1719,6 +1880,7 @@ fn run_operation(
         let started = Instant::now();
         let mut ready_emitted = false;
         let mut interrupted = false;
+        let mut steer_drain_started = None::<Instant>;
         loop {
             if cancel.load(Ordering::Relaxed) && !interrupted {
                 interrupted = true;
@@ -1760,17 +1922,21 @@ fn run_operation(
             if protocol.request.settings.text_only && started.elapsed() >= Duration::from_secs(45) {
                 return Err("Background text request timed out".into());
             }
-            match rx.recv_timeout(TICK) {
+            match buffered
+                .pop_front()
+                .map(Ok)
+                .unwrap_or_else(|| rx.recv_timeout(TICK))
+            {
                 Ok(Ok(line)) => {
                     let value: Value = match serde_json::from_slice(&line) {
                         Ok(value) => value,
                         // Some CLIs print startup banners before their NDJSON stream.
                         Err(_)
-                            if !line
+                            if line
                                 .iter()
                                 .copied()
                                 .find(|b| !b.is_ascii_whitespace())
-                                .is_some_and(|b| b == b'{') =>
+                                .is_none_or(|b| b != b'{') =>
                         {
                             continue;
                         }
@@ -1811,7 +1977,7 @@ fn run_operation(
                             && (reply_id.is_some() && reply_id == protocol.interrupt_id.as_deref()
                                 || terminal);
                         let claude_end =
-                            protocol.request.kind == Kind::Claude && value["type"] == "result";
+                            protocol.request.kind == Kind::Claude && claude_turn_result(&value);
                         if codex_ack || claude_end {
                             stop_confirmed = value.get("error").is_none_or(Value::is_null);
                             if terminal || claude_end {
@@ -1871,6 +2037,13 @@ fn run_operation(
                     if interrupted {
                         return Err("Stopped".into());
                     }
+                    if protocol.done && protocol.request.kind == Kind::Codex {
+                        pending.extend(protocol.finish_unconfirmed_steers());
+                        if !pending.is_empty() {
+                            emit(std::mem::take(&mut pending))?;
+                        }
+                        return Ok(protocol.catalog_result.take());
+                    }
                     return Err(format!(
                         "Provider exited before completing the turn. {}",
                         String::from_utf8_lossy(&tail.lock().unwrap())
@@ -1894,6 +2067,19 @@ fn run_operation(
                 if interrupted {
                     stop_confirmed = true;
                     return Err("Stopped".into());
+                }
+                // JSON-RPC responses can follow the turn-completed notification.
+                // Settle outstanding steer receipts before closing/parking the
+                // wire, otherwise the UI mistakes an accepted message for a failure.
+                if protocol.request.kind == Kind::Codex && !protocol.steering.is_empty() {
+                    if steer_drain_started
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        < Duration::from_secs(5)
+                    {
+                        continue;
+                    }
+                    emit(protocol.finish_unconfirmed_steers())?;
                 }
                 return Ok(protocol.catalog_result.take());
             }
@@ -1961,6 +2147,115 @@ mod tests {
             settings: Default::default(),
         })
     }
+    #[test]
+    fn codex_duplicate_retries_usage_and_local_output_cannot_extend_a_stall() {
+        let mut p = protocol(Kind::Codex);
+        let mut out = Vec::new();
+        let retry = json!({"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting... 2/5"}}});
+        assert_eq!(
+            p.frame(retry.clone(), &mut out).unwrap(),
+            vec![Event::Status("Reconnecting... 2/5".into())]
+        );
+        let since = Instant::now() - Duration::from_secs(301);
+        p.codex_reconnect.as_mut().unwrap().advanced = since;
+        p.frame(retry, &mut out).unwrap();
+        p.frame(
+            json!({"method":"thread/tokenUsage/updated","params":{}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(json!({"method":"item/commandExecution/outputDelta","params":{"itemId":"running-command","delta":"still running locally"}}), &mut out).unwrap();
+        assert_eq!(p.codex_reconnect.as_ref().unwrap().advanced, since);
+        let error = p.lifecycle_tick(Instant::now(), &mut out).unwrap_err();
+        assert!(error.contains("made no progress for 5 minutes"));
+        assert!(error.contains("Reconnecting... 2/5"));
+        assert!(
+            out.is_empty(),
+            "recovery must not resend prompts or pause goals"
+        );
+    }
+
+    #[test]
+    fn codex_advancing_retries_get_time_to_finish_but_have_an_overall_limit() {
+        let mut p = protocol(Kind::Codex);
+        p.request.provider_id = Some("original-thread".into());
+        let mut out = Vec::new();
+        let retry = |n| json!({"method":"error","params":{"willRetry":true,"error":{"message":format!("Reconnecting... {n}/5")}}});
+        p.frame(retry(2), &mut out).unwrap();
+        let since = Instant::now() - Duration::from_secs(301);
+        p.codex_reconnect.as_mut().unwrap().advanced = since;
+        // Unlike the old fixed 120-second cutoff, a new attempt gets a window.
+        p.frame(retry(3), &mut out).unwrap();
+        assert!(p.codex_reconnect.as_ref().unwrap().advanced > since);
+        p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        let advanced = p.codex_reconnect.as_ref().unwrap().advanced;
+        p.frame(retry(2), &mut out).unwrap();
+        assert_eq!(p.codex_reconnect.as_ref().unwrap().advanced, advanced);
+        p.codex_reconnect.as_mut().unwrap().started = Instant::now() - Duration::from_secs(901);
+        p.frame(retry(4), &mut out).unwrap();
+        let error = p.lifecycle_tick(Instant::now(), &mut out).unwrap_err();
+        assert!(error.contains("exceeded 15 minutes"));
+        assert_eq!(p.request.provider_id.as_deref(), Some("original-thread"));
+        assert!(out.is_empty(), "never replay prompts during recovery");
+    }
+
+    #[test]
+    fn codex_retry_without_an_attempt_cannot_renew_a_stall() {
+        let mut p = protocol(Kind::Codex);
+        let mut out = Vec::new();
+        let retry = json!({"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting... waiting for network"}}});
+        p.frame(retry.clone(), &mut out).unwrap();
+        p.codex_reconnect.as_mut().unwrap().advanced = Instant::now() - Duration::from_secs(121);
+        p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        p.codex_reconnect.as_mut().unwrap().advanced = Instant::now() - Duration::from_secs(301);
+        p.frame(retry, &mut out).unwrap();
+        assert!(p.lifecycle_tick(Instant::now(), &mut out).is_err());
+    }
+
+    #[test]
+    fn codex_response_progress_clears_reconnect_and_its_status() {
+        let mut p = protocol(Kind::Codex);
+        let mut out = Vec::new();
+        p.frame(json!({"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting... 1/5"}}}), &mut out).unwrap();
+        p.codex_reconnect.as_mut().unwrap().advanced = Instant::now() - Duration::from_secs(301);
+        let events = p.frame(json!({"method":"item/agentMessage/delta","params":{"itemId":"answer","delta":"Recovered"}}), &mut out).unwrap();
+        assert!(p.codex_reconnect.is_none());
+        assert!(events.contains(&Event::Status("Working…".into())));
+        assert!(events.contains(&Event::Text("Recovered".into())));
+        p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+    }
+
+    #[test]
+    fn codex_usage_limit_is_terminal_even_when_marked_retryable() {
+        let mut p = protocol(Kind::Codex);
+        let error = p.frame(json!({"method":"error","params":{"willRetry":true,"error":{"message":"Try again later","codexErrorInfo":"usageLimitExceeded"}}}), &mut Vec::new()).unwrap_err();
+        assert_eq!(error, "Usage limit reached: Try again later");
+        assert!(p.codex_reconnect.is_none());
+    }
+
+    #[test]
+    fn codex_normal_idle_has_no_reconnect_deadline() {
+        let mut p = protocol(Kind::Codex);
+        p.lifecycle_tick(Instant::now() - Duration::from_secs(3600), &mut Vec::new())
+            .unwrap();
+        assert!(p.codex_reconnect.is_none());
+        assert!(!p.done);
+    }
+
+    #[test]
+    fn codex_approval_wait_clears_reconnect_deadline() {
+        let mut p = protocol(Kind::Codex);
+        let mut out = Vec::new();
+        p.frame(json!({"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting..."}}}), &mut out).unwrap();
+        p.codex_reconnect.as_mut().unwrap().advanced = Instant::now() - Duration::from_secs(301);
+        let events = p.frame(json!({"id":"permission","method":"item/commandExecution/requestApproval","params":{"command":"cargo test","itemId":"command"}}), &mut out).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::Approval(_))));
+        assert!(p.codex_reconnect.is_none());
+        p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+    }
+
     #[test]
     fn codex_file_changes_retain_every_edited_path() {
         let mut protocol = protocol(Kind::Codex);
@@ -2093,6 +2388,31 @@ mod tests {
         }
     }
     #[test]
+    fn claude_replayed_task_notification_result_does_not_end_the_turn() {
+        let mut claude = protocol(Kind::Claude);
+        let replayed = json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","origin":{"kind":"task-notification"}});
+        assert!(!claude_turn_result(&replayed));
+        let events = claude.frame(replayed, &mut Vec::new()).unwrap();
+        assert!(!events.contains(&Event::Done));
+        assert!(!claude.done);
+        // A task that finishes during the session wakes a real turn, which ends.
+        let woken = json!({"type":"result","num_turns":1,"result":"Done.","origin":{"kind":"task-notification"}});
+        assert!(claude
+            .frame(woken, &mut Vec::new())
+            .unwrap()
+            .contains(&Event::Done));
+    }
+    #[test]
+    fn claude_replayed_task_notification_result_drops_its_usage_limit() {
+        let mut claude = protocol(Kind::Claude);
+        claude.frame(json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1}}), &mut Vec::new()).unwrap();
+        assert!(claude.claude_usage_limit.is_some());
+        claude.frame(json!({"type":"result","num_turns":0,"result":"","origin":{"kind":"task-notification"}}), &mut Vec::new()).unwrap();
+        assert!(claude.claude_usage_limit.is_none());
+        let error = claude.frame(json!({"type":"result","is_error":true,"num_turns":1,"result":"Something else went wrong"}), &mut Vec::new()).unwrap_err();
+        assert_eq!(error, "Something else went wrong");
+    }
+    #[test]
     fn codex_handshake_stream_snapshot_and_resume() {
         let mut p = protocol(Kind::Codex);
         p.request.provider_id = Some("saved".into());
@@ -2124,6 +2444,54 @@ mod tests {
             .unwrap(),
             vec![Event::Done]
         );
+    }
+    #[test]
+    fn codex_resume_never_replaces_a_missing_or_different_conversation() {
+        for response in [
+            json!({"id":2,"error":{"message":"thread not found"}}),
+            json!({"id":2,"result":{"thread":{"id":"replacement"}}}),
+        ] {
+            let mut p = protocol(Kind::Codex);
+            p.request.provider_id = Some("saved".into());
+            let mut out = Vec::new();
+            p.frame(json!({"id":1,"result":{}}), &mut out).unwrap();
+            out.clear();
+            assert!(p.frame(response, &mut out).is_err());
+            assert!(
+                out.is_empty(),
+                "a resume failure must not start a new thread or send a prompt"
+            );
+            assert_eq!(p.request.provider_id.as_deref(), Some("saved"));
+        }
+    }
+    #[test]
+    fn codex_stale_turn_events_cannot_finish_or_change_the_current_turn() {
+        let mut p = protocol(Kind::Codex);
+        let mut out = Vec::new();
+        p.request.provider_id = Some("thread".into());
+        p.frame(
+            json!({"id":2,"result":{"thread":{"id":"thread"}}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"current"}}}),
+            &mut out,
+        )
+        .unwrap();
+        out.clear();
+        for frame in [
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"stale","status":"completed"}}}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"stale","status":"failed","error":{"message":"old failure"}}}}),
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"stale","itemId":"old-answer","delta":"old text"}}),
+            json!({"method":"turn/plan/updated","params":{"threadId":"thread","turnId":"stale","plan":[{"step":"old task","status":"completed"}]}}),
+        ] {
+            assert!(p.frame(frame, &mut out).unwrap().is_empty());
+            assert!(!p.done);
+            assert_eq!(p.active_turn.as_deref(), Some("current"));
+            assert!(out.is_empty());
+        }
+        assert_eq!(p.frame(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"current","status":"completed"}}}), &mut out).unwrap(), vec![Event::Done]);
     }
     #[test]
     fn claude_stream_and_completed_snapshot_do_not_duplicate() {
@@ -2331,7 +2699,9 @@ mod process_tests {
     }
     #[test]
     fn cancellation_reaps_child_and_descendant_promptly() {
-        for kind in Kind::ALL {
+        // Web transports own a page, not a child process. Their cancellation and
+        // host ownership are exercised by the web transport regressions.
+        for kind in Kind::ALL.into_iter().filter(|kind| !kind.is_web()) {
             let (_tmp, mut request) =
                 fixture("#!/bin/sh\nsleep 30 &\nprintf ready > ready\nwait\n");
             request.kind = kind;
@@ -2360,6 +2730,53 @@ mod process_tests {
                 kind.label()
             );
         }
+    }
+    #[test]
+    fn perf_replay_streams_a_whole_claude_turn() {
+        // scripts/perf/fake-claude-stream.py stands in for `claude` when
+        // profiling; it has to keep speaking the protocol this parser reads.
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/perf/fake-claude-stream.py");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut request = Request {
+            kind: Kind::Claude,
+            binary: script,
+            cwd: tmp.path().into(),
+            prompt: "stream".into(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+        };
+        request
+            .settings
+            .environment
+            .insert("REPLAY_SECONDS".into(), "0.4".into());
+        request
+            .settings
+            .environment
+            .insert("REPLAY_INTERVAL_MS".into(), "10".into());
+        let (mut text, mut done) = (String::new(), false);
+        run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                match event {
+                    Event::Text(t) => text.push_str(&t),
+                    Event::Done => done = true,
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(done, "the replay's result must end the turn");
+        assert_eq!(text.chars().count(), 40 * 16);
+        assert!(text.starts_with("## Step 1: tighten the frame loop"));
     }
     #[test]
     fn crash_preserves_coalesced_partial_text() {

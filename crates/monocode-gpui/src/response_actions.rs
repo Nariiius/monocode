@@ -15,6 +15,7 @@ pub(crate) enum Request {
     QuoteSelection {
         text: String,
     },
+    /// Edit the selected original user message, including earlier turns.
     EditLastTurn {
         turn: usize,
     },
@@ -30,6 +31,9 @@ pub(crate) enum Request {
         turn: usize,
         kind: TransferKind,
         anchor: AnchorSlot,
+    },
+    ForkAt {
+        turn: usize,
     },
 }
 #[derive(Clone)]

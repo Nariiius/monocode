@@ -322,7 +322,7 @@ fn notice(rows: &[Row], at: usize, end: usize) -> Option<Value> {
         "interjection" => serde_json::from_str::<Interjection>(&text)
             .ok()
             .filter(|note| !note.text.trim().is_empty())
-            .map(|note| json!({"type": "notice", "id": id, "text": note.text})),
+            .map(|note| json!({"type": "notice", "id": id, "text": note.display_text()})),
         "visual" => {
             let document = serde_json::from_str::<monocode_core::visual::VisualDocument>(&text)
                 .ok()

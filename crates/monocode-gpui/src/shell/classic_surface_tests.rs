@@ -51,6 +51,14 @@ impl Surface {
         }
     }
 
+    fn app_selector(self) -> Option<&'static str> {
+        match self {
+            Self::Inbox => Some("app-title-tab-Inbox"),
+            Self::Notes => Some("app-title-tab-Notes"),
+            Self::Automations => Some("app-title-tab-Automations"),
+            _ => None,
+        }
+    }
     fn header(self) -> &'static str {
         match self {
             Self::Search => "app-search-header",
@@ -246,17 +254,26 @@ fn assert_original_surface(surface: Surface, cx: &mut TestAppContext) {
         visual.debug_bounds("sidebar-content").is_none(),
         "{surface:?} covers the original sessions sidebar"
     );
-    assert!(
-        visual.debug_bounds("title-tab-strip").is_none(),
-        "{surface:?} replaces conversation tabs with its own header"
+    assert_eq!(
+        visual.debug_bounds("title-tab-strip").is_some(),
+        surface.app_selector().is_some(),
+        "app views remain draggable title tabs; Search and Mono keep their existing headers"
     );
     let rail = visual.debug_bounds("project-rail-frame").unwrap();
     assert_eq!(rail.size.width, px(220.));
-    let header = visual.debug_bounds(surface.header()).unwrap();
+    let header = visual
+        .debug_bounds(surface.app_selector().unwrap_or(surface.header()))
+        .unwrap();
     assert_eq!(header.top(), px(0.));
     assert_eq!(header.size.height, px(40.));
     assert!(header.left() >= rail.right());
-    assert_eq!(surface.icon_left(visual), rail.right() + px(12.));
+    if surface.app_selector().is_none() {
+        assert_eq!(surface.icon_left(visual), rail.right() + px(12.));
+    } else {
+        let strip = visual.debug_bounds("title-tab-strip").unwrap();
+        assert!(header.left() >= strip.left() && header.right() <= strip.right());
+        assert!(header.size.width > px(0.));
+    }
     if matches!(surface, Surface::Search) {
         assert!(visual.debug_bounds("classic-app-surface-header").is_none());
     }
@@ -753,12 +770,24 @@ fn original_app_surfaces_keep_icon_rail_and_remember_closed_sessions(cx: &mut Te
         let forward = visual.debug_bounds("visit-forward").unwrap();
         assert_eq!(visual.debug_bounds("visit-back").unwrap(), sessions_back);
         assert_eq!(forward, sessions_forward);
-        assert_eq!(surface.icon_left(visual), forward.right() + px(6.));
+        if let Some(selector) = surface.app_selector() {
+            let tab = visual.debug_bounds(selector).unwrap();
+            let strip = visual.debug_bounds("title-tab-strip").unwrap();
+            assert!(tab.left() >= strip.left() && tab.right() <= strip.right());
+            assert!(tab.size.width > px(0.));
+        } else {
+            assert_eq!(surface.icon_left(visual), forward.right() + px(6.));
+        }
         let main = visual.debug_bounds("main-pane-frame").unwrap();
         assert_eq!(main.left(), rail.right());
         assert!(visual.debug_bounds("sidebar-content").is_none());
-        assert!(visual.debug_bounds("title-tab-strip").is_none());
-        let header = visual.debug_bounds(surface.header()).unwrap();
+        assert_eq!(
+            visual.debug_bounds("title-tab-strip").is_some(),
+            surface.app_selector().is_some()
+        );
+        let header = visual
+            .debug_bounds(surface.app_selector().unwrap_or(surface.header()))
+            .unwrap();
         assert_eq!(header.top(), px(0.));
         assert_eq!(header.size.height, px(40.));
         window

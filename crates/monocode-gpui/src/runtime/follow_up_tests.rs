@@ -144,3 +144,105 @@ for line in sys.stdin:
     assert_eq!(after.role, "assistant");
     assert_eq!(saved.rows.last(), Some(after));
 }
+
+#[test]
+fn codex_steer_receipt_after_completion_is_not_lost() {
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "monocode-late-codex-{}",
+        monocode_core::mono::new_id()
+    )));
+    std::fs::create_dir_all(&fixture.0).unwrap();
+    let binary = fixture.0.join("mock-provider");
+    std::fs::write(
+        &binary,
+        r#"#!/usr/bin/env python3
+import json,sys,time
+def send(value): print(json.dumps(value),flush=True)
+for line in sys.stdin:
+    request=json.loads(line); method=request.get('method')
+    if method=='initialize': send({'id':request['id'],'result':{}})
+    elif method=='thread/start': send({'id':request['id'],'result':{'thread':{'id':'late-ack'}}})
+    elif method=='turn/start':
+        send({'id':request['id'],'result':{'turn':{'id':'turn'}}})
+        send({'method':'item/agentMessage/delta','params':{'itemId':'answer','delta':'Done'}})
+    elif method=='turn/steer':
+        send({'method':'turn/completed','params':{'turn':{'id':'turn','status':'completed'}}})
+        time.sleep(0.05)
+        send({'id':request['id'],'result':{}})
+        break
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open_monocode(&fixture.0.join("sessions.db")).unwrap();
+    let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
+    let message = Message {
+        id: "late-message".into(),
+        text: "queued follow-up".into(),
+        ..Default::default()
+    };
+    store
+        .save_follow_ups(
+            summary.id,
+            &monocode_core::follow_up::State {
+                messages: vec![message.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let session = summary.id;
+    let store = Arc::new(Mutex::new(store));
+    let worker_store = store.clone();
+    let (send, receive) = async_channel::bounded(64);
+    let (controls, control_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        run_turn_using(
+            TurnInput {
+                summary,
+                prompt: "start".into(),
+                settings: Settings {
+                    text_only: true,
+                    ..Default::default()
+                },
+            },
+            control_rx,
+            worker_store,
+            Arc::new(AtomicBool::new(false)),
+            send,
+            |_| Some(binary),
+        )
+    });
+    let mut sent = false;
+    let mut delivered = false;
+    loop {
+        let update = receive.recv_blocking().unwrap();
+        if update.turn_ready && !sent {
+            sent = true;
+            controls
+                .send(Control {
+                    id: message.id.clone(),
+                    decision: Decision::Steer(message.clone()),
+                })
+                .unwrap();
+        }
+        assert!(update.follow_up_errors.is_empty());
+        delivered |= update.follow_up_delivered.contains(&message.id);
+        if update.finished {
+            assert_eq!(update.status, "Ready");
+            break;
+        }
+    }
+    worker.join().unwrap();
+    assert!(
+        delivered,
+        "completion must not swallow the later JSON-RPC acknowledgement"
+    );
+    assert!(
+        locked(&store)
+            .unwrap()
+            .follow_ups(session)
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+}

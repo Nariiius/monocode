@@ -52,7 +52,18 @@ for line in sys.stdin:
     elif value.get('id') == 3:
         assert value['method'] == 'turn/start'
         with open('expected-prompt.txt') as expected:
-            assert value['params']['input'] == [{'type': 'text', 'text': expected.read()}], 'The provider must receive the prepared prompt'
+            parts=value['params']['input']
+            assert len(parts)==1 and parts[0]['type']=='text'
+            actual=parts[0]['text']
+            # Ordinary turns now include the app's terse automation discovery.
+            # Preserve the complete prepared visual workflow after that header.
+            if actual.startswith('<monocode_tasks>\n'):
+                task_header, actual = actual.split('\n</monocode_tasks>\n\n', 1)
+                assert 'tasks update' in task_header
+            if actual.startswith('<monocode_automation>\n'):
+                header, actual = actual.split('\n</monocode_automation>\n\n', 1)
+                assert 'browser help' in header and 'computer-use help' in header
+            assert actual == expected.read(), 'The provider must receive the prepared prompt'
         send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'before', 'delta': 'Before the visual.'}})
         time.sleep(0.05)
         address, port = os.environ['MONOCODE_VISUAL_ENDPOINT'].rsplit(':', 1)

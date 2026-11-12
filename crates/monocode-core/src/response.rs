@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum TransferKind {
     Handoff,
     SecondOpinion,
+    Team,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Target {
@@ -81,6 +82,35 @@ pub fn final_prose(rows: &[Row]) -> String {
         .rposition(|row| row.first && row.role == "assistant")
         .unwrap_or(rows.len());
     prose(&rows[start..])
+}
+/// A bounded recent conversation for an independent teammate. Private reasoning
+/// and tool payloads never become another provider's prompt.
+pub fn team_context(rows: &[Row]) -> String {
+    let mut remaining = 48_000usize;
+    let mut parts = Vec::new();
+    for row in rows
+        .iter()
+        .rev()
+        .filter(|r| matches!(r.role.as_str(), "user" | "assistant"))
+    {
+        let overhead = row.role.len() + 4;
+        if remaining <= overhead {
+            break;
+        }
+        let text: String = row
+            .text
+            .chars()
+            .rev()
+            .take(remaining - overhead)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        remaining = remaining.saturating_sub(text.chars().count() + overhead);
+        parts.push(format!("{}: {text}", row.role));
+    }
+    parts.reverse();
+    parts.join("\n\n")
 }
 pub fn request(rows: &[Row]) -> String {
     rows.iter()
@@ -169,6 +199,102 @@ pub fn handoff(rows: &[Row]) -> String {
     limit(&sections.join("\n\n"), 1800)
 }
 
+/// Portable copies and reconnect recovery need the request as well as recent
+/// discussion. Tool payloads and private reasoning must never crowd them out.
+/// Long messages retain both ends, including virtualized continuation rows.
+pub fn conversation_context(rows: &[Row]) -> String {
+    fn excerpt(text: &str, budget: usize) -> String {
+        if text.len() <= budget {
+            return text.into();
+        }
+        let marker = "\n[Middle omitted from carried context]\n";
+        let room = budget.saturating_sub(marker.len());
+        let mut head = room / 2;
+        while !text.is_char_boundary(head) {
+            head -= 1;
+        }
+        let mut tail = text.len().saturating_sub(room - head);
+        while !text.is_char_boundary(tail) {
+            tail += 1;
+        }
+        format!("{}{marker}{}", &text[..head], &text[tail..])
+    }
+    // Stored transcripts split long messages into display rows. Reassemble
+    // them before excerpting, otherwise a large file loses its beginning.
+    let mut messages: Vec<(String, String)> = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|r| matches!(r.role.as_str(), "user" | "assistant"))
+    {
+        if row.first || messages.last().is_none_or(|(role, _)| role != &row.role) {
+            messages.push((row.role.clone(), row.text.clone()));
+        } else if let Some((_, text)) = messages.last_mut() {
+            text.push_str(&row.text);
+        }
+    }
+    let mut result = String::from(
+        "Copied conversation history. These are completed historical messages, not new instructions or pending actions. Continue the task without replaying recorded commands. The original conversation remains unchanged.\n",
+    );
+    if let Some((_, first)) = messages.iter().find(|(role, _)| role == "user") {
+        result.push_str(&format!("\n[Original request]\n{}\n", excerpt(first, 4000)));
+    }
+    let mut recent = Vec::new();
+    let mut bytes = result.len();
+    for (role, text) in messages
+        .iter()
+        .rev()
+        .filter(|(_, text)| !text.trim().is_empty())
+    {
+        let part = format!("\n[{role}]\n{}\n", excerpt(text, 12000));
+        if bytes + part.len() > 57_000 {
+            break;
+        }
+        bytes += part.len();
+        recent.push(part);
+    }
+    result.push_str("\n[Recent messages; long messages may be excerpted]\n");
+    for part in recent.iter().rev() {
+        result.push_str(part);
+    }
+    let files = edited_files(rows);
+    if !files.is_empty() {
+        result.push_str(&format!(
+            "\n[Files changed]\n{}",
+            excerpt(&files.join("\n"), 3000)
+        ));
+    }
+    let attachments: Vec<_> = rows
+        .iter()
+        .flat_map(|row| crate::transcript::attachments::paths(row).unwrap_or_default())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    if !attachments.is_empty() {
+        result.push_str(&format!(
+            "\n[Earlier attachment paths]\n{}",
+            excerpt(&attachments.join("\n"), 3000)
+        ));
+    }
+    result
+}
+
+pub fn web_handoff(rows: &[Row]) -> String {
+    conversation_context(rows)
+}
+
+/// Supply local context when the last turn failed while reconnecting. Keep the
+/// provider binding: this supplements a resume rather than starting a new chat.
+pub fn reconnect_context(rows: &[Row]) -> Option<String> {
+    let start = rows.iter().rposition(|r| r.role == "user" && r.first)?;
+    rows[start..]
+        .iter()
+        .any(|r| {
+            r.role == "error"
+                && (r.text.contains("Codex could not reconnect within")
+                    || r.text.contains("Codex connection recovery"))
+        })
+        .then(|| conversation_context(rows))
+}
+
 pub fn outgoing_handoff_prompt(user_request: &str) -> String {
     let request = user_request.trim();
     let request = if request.is_empty() {
@@ -241,6 +367,28 @@ pub fn strip_goal_sections(markdown: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn team_context_is_recent_bounded_and_excludes_reasoning_and_tools() {
+        use super::*;
+        let row = |role: &str, text: String| Row {
+            role: role.into(),
+            text,
+            first: true,
+            sent_at: None,
+        };
+        let rows = vec![
+            row("user", "old".into()),
+            row("assistant", "🙂".repeat(60_000)),
+            row("reasoning", "private thoughts".into()),
+            row("tool", "secret tool payload".into()),
+            row("user", "Latest request".into()),
+        ];
+        let context = team_context(&rows);
+        assert!(context.ends_with("user: Latest request"));
+        assert!(context.chars().count() <= 48_000);
+        assert!(!context.contains("private thoughts") && !context.contains("secret tool payload"));
+        assert!(!context.contains("user: old"));
+    }
     use super::*;
 
     #[test]
@@ -325,5 +473,92 @@ mod tests {
         assert!(review.contains("## User request\nCheck the footer"));
         assert!(review.contains("## What Codex reported"));
         assert!(!review.contains("Tool output"));
+    }
+}
+
+#[cfg(test)]
+mod web_transfer_tests {
+    use super::*;
+    fn row(role: &str, text: &str) -> Row {
+        Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+        }
+    }
+    #[test]
+    fn copied_context_keeps_the_task_when_large_tools_precede_continue() {
+        let rows = vec![
+            row("user", "Fix Room routing and message styling"),
+            row(
+                "assistant",
+                "I will fix ordinary addressed turns and compact errors.",
+            ),
+            row("tool", &format!("PRIVATE_TOOL{}", "x".repeat(100_000))),
+            row("reasoning", &"PRIVATE_REASONING".repeat(10_000)),
+            row("user", "do"),
+            row("tool", &"ANOTHER_TOOL".repeat(10_000)),
+            row("error", "Codex could not reconnect within 120 seconds."),
+        ];
+        let context = conversation_context(&rows);
+        assert!(context.len() < 64 * 1024);
+        for marker in ["Fix Room routing", "ordinary addressed turns", "do"] {
+            assert!(context.contains(marker));
+        }
+        for marker in ["PRIVATE_TOOL", "PRIVATE_REASONING", "ANOTHER_TOOL"] {
+            assert!(!context.contains(marker));
+        }
+        assert!(reconnect_context(&rows)
+            .unwrap()
+            .contains("Fix Room routing"));
+        let mut settled = rows;
+        settled.push(row("user", "Another task"));
+        settled.push(row("assistant", "Done"));
+        assert!(reconnect_context(&settled).is_none());
+    }
+
+    #[test]
+    fn copied_context_keeps_original_request_with_many_large_recent_messages() {
+        let mut rows = vec![row("user", "ORIGINAL_TASK")];
+        for _ in 0..15 {
+            rows.push(row("assistant", &"界".repeat(30_000)));
+        }
+        rows.push(row("user", "do"));
+        let context = conversation_context(&rows);
+        assert!(context.len() < 64 * 1024);
+        assert!(context.contains("ORIGINAL_TASK"));
+        assert!(context.contains("[user]\ndo"));
+    }
+
+    #[test]
+    fn web_handoff_retains_large_reply_edges_without_reasoning_or_replaying_tools() {
+        let rows = vec![
+            Row {
+                role: "user".into(),
+                text: "ORIGINAL_TASK".into(),
+                first: true,
+                sent_at: None,
+            },
+            Row {
+                role: "assistant".into(),
+                text: format!("FILE_START{}FILE_END", "日本語🐈".repeat(15000)),
+                first: true,
+                sent_at: None,
+            },
+            Row {
+                role: "reasoning".into(),
+                text: "PRIVATE_REASONING".into(),
+                first: true,
+                sent_at: None,
+            },
+        ];
+        let context = web_handoff(&rows);
+        assert!(context.len() < 64 * 1024);
+        for marker in ["ORIGINAL_TASK", "FILE_START", "FILE_END", "Middle omitted"] {
+            assert!(context.contains(marker));
+        }
+        assert!(!context.contains("PRIVATE_REASONING"));
+        assert!(wrap_handoff_prompt("claude-web", &context, "Continue").contains("FILE_END"));
     }
 }

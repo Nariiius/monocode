@@ -159,6 +159,7 @@ impl Completion {
                 "/operator",
                 "/orchestrator",
                 "/compact",
+                "/retry",
                 "/mcp",
                 "/btw",
                 "/stage",
@@ -228,6 +229,7 @@ impl Completion {
             "/operator",
             "/orchestrator",
             "/compact",
+            "/retry",
             "/mcp",
             "/btw",
             "/stage",
@@ -538,6 +540,7 @@ impl Completion {
                     "/operator",
                     "/orchestrator",
                     "/compact",
+                    "/retry",
                     "/mcp",
                     "/btw",
                     "/stage",
@@ -689,6 +692,11 @@ impl Completion {
                     "Summarize older conversation context to free space",
                 ),
                 (
+                    "retry",
+                    "Retry last turn",
+                    "Resume the last request after an error",
+                ),
+                (
                     "add-to-folder",
                     "Add to folder",
                     "Place this session in an existing or new sidebar folder",
@@ -738,7 +746,7 @@ impl Completion {
                             builtin: Some(id),
                             mode: (!matches!(
                                 id,
-                                "compact" | "btw" | "stage" | "commit" | "visualize"
+                                "compact" | "retry" | "btw" | "stage" | "commit" | "visualize"
                             ))
                             .then_some(id),
                             file: false,
@@ -792,6 +800,7 @@ impl Completion {
                     skill.name.as_str(),
                     "plan"
                         | "compact"
+                        | "retry"
                         | "mcp"
                         | "operator"
                         | "orchestrator"
@@ -1200,6 +1209,7 @@ mod tests {
                         "/plan",
                         "/btw",
                         "/compact",
+                        "/retry",
                         "/add-to-folder",
                         "/mcp",
                         "/stage",

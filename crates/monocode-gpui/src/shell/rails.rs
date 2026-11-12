@@ -80,6 +80,7 @@ impl Shell {
         let caller = |id: i64| {
             self.started_by
                 .get(&id)
+                .or_else(|| self.fork_of.get(&id))
                 .copied()
                 .filter(|p| listed.contains(p))
         };

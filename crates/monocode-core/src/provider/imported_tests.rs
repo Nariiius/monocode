@@ -36,6 +36,24 @@ fn imported_pi_and_omp_reject_wrong_session_before_prompt() {
         assert!(out.is_empty());
     }
 }
+
+#[test]
+fn ordinary_pi_and_omp_resume_also_require_the_exact_rewound_session() {
+    for kind in [Kind::Pi, Kind::Omp] {
+        let mut p = imported(kind);
+        p.request.settings.external_session = None;
+        p.request.provider_id = Some("rewound".into());
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        out.clear();
+        let result = p.frame(
+            json!({"type":"response","id":"native-state","success":true,"data":{"sessionId":"source"}}),
+            &mut out,
+        );
+        assert!(result.unwrap_err().contains("different session"));
+        assert!(out.is_empty(), "no prompt may reach the discarded branch");
+    }
+}
 #[test]
 fn imported_codex_rejects_missing_or_wrong_thread_without_fresh_start() {
     let mut p = imported(Kind::Codex);

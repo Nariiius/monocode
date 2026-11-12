@@ -20,6 +20,12 @@ impl Kind {
 }
 
 impl Protocol {
+    pub(super) fn finish_unconfirmed_steers(&mut self) -> Vec<Event> {
+        self.steering.drain().map(|(_, (message, _))| Event::FollowUpFailed {
+            id: message.id,
+            error: "Codex completed without confirming whether this message was accepted; retained for review".into(),
+        }).collect()
+    }
     pub(super) fn ready(&self) -> bool {
         match self.request.kind {
             Kind::Codex => self.active_turn.is_some(),
@@ -197,6 +203,27 @@ mod tests {
         p.follow_up_ready = true;
         p
     }
+    #[test]
+    fn providers_without_steering_return_the_message_without_writing_to_the_process() {
+        for kind in Kind::ALL.into_iter().filter(|kind| !kind.can_steer()) {
+            let mut p = protocol(kind);
+            let mut out = Vec::new();
+            let events = p
+                .steer(
+                    Message {
+                        id: "keep".into(),
+                        text: "next turn".into(),
+                        ..Default::default()
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            assert!(out.is_empty(), "{kind:?}");
+            assert!(matches!(&events[..], [Event::FollowUpFailed { id, .. }] if id == "keep"));
+            assert!(!p.done);
+        }
+    }
+
     #[test]
     fn codex_keeps_messages_until_ack_and_rejection_does_not_end_the_turn() {
         let mut p = protocol(Kind::Codex);

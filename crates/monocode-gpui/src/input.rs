@@ -221,6 +221,7 @@ pub struct Input {
     secondary_submit: bool,
     /// Emit [`AlternateSubmitted`] on Cmd/Ctrl+Enter instead of ignoring it.
     alternate_submit: bool,
+    pub(crate) empty_chat_browse: bool,
     pub content: SharedString,
     selection: Range<usize>,
     reversed: bool,
@@ -274,6 +275,7 @@ impl Input {
             max_height: MAX_HEIGHT,
             secondary_submit: false,
             alternate_submit: false,
+            empty_chat_browse: false,
             content: "".into(),
             selection: 0..0,
             reversed: false,
@@ -403,15 +405,23 @@ impl Input {
         input.height = 25.;
         input
     }
+    /// The session composer: one line tall until the text grows.
+    pub fn session_composer(cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(cx);
+        input.min_height = LINE_HEIGHT;
+        input.height = LINE_HEIGHT;
+        input
+    }
+    /// The Mono chat's composer, as tall as the session composer.
     pub(crate) fn mono_composer(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.min_height != 18. {
-            self.height = 18.;
+        if self.min_height != LINE_HEIGHT {
+            self.height = LINE_HEIGHT;
         }
         self.label = format!("Message {name}").into();
         self.placeholder = self.label.clone();
         self.font_size = 13.;
-        self.line_height = 18.;
-        self.min_height = 18.;
+        self.line_height = LINE_HEIGHT;
+        self.min_height = LINE_HEIGHT;
         self.max_height = 144.;
         self.height = self.height.clamp(self.min_height, self.max_height);
         cx.notify();
@@ -1860,6 +1870,8 @@ impl Render for Input {
             .min_w_0()
             .key_context(if self.code.is_some() {
                 "Composer CodeEditor"
+            } else if self.empty_chat_browse && self.content.is_empty() && !self.is_composing() {
+                "Composer EmptyChatComposer"
             } else {
                 "Composer"
             })

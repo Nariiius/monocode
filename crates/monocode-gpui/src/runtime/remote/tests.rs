@@ -782,6 +782,7 @@ fn host_context_and_latest_turn_metrics_use_actual_session_fields() {
     assert_eq!(
         context,
         Some(monocode_core::context::Usage {
+            estimated: false,
             used: 1200,
             window: Some(128000)
         })

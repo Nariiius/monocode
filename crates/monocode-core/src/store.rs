@@ -1,5 +1,9 @@
 //! Session storage. Desktop launches use Monocode's existing schema directly.
 mod app_access;
+mod team;
+pub use team::TeamWatch;
+mod automatic_titles;
+pub use automatic_titles::AutomaticTitle;
 mod contributions;
 mod managed_sessions;
 mod monocode_import;
@@ -16,6 +20,8 @@ pub use session_preview::SessionPreviewData;
 mod edit;
 mod fork;
 pub use fork::{ForkBoundary, ForkTarget, SessionForkSnapshot};
+mod branches;
+pub use branches::{BranchFamily, BranchNode, ForkSourceMeta, PromptBoundary};
 mod shared;
 mod side_threads;
 mod thread_files;
@@ -315,6 +321,10 @@ impl Store {
     }
     pub fn save_context_usage(&self, id: i64, usage: &crate::context::Usage) -> Result<(), String> {
         if self.shared.is_some() {
+            self.save_setting(
+                &format!("context-estimated:{id}"),
+                if usage.estimated { "true" } else { "false" },
+            )?;
             return self.shared_patch(
                 id,
                 &[
@@ -485,6 +495,17 @@ impl Store {
             .collect::<Result<_, String>>()?;
         links.extend(saved);
         Ok(links)
+    }
+    /// Each fork's source session, from the `fork-source:` sidecars.
+    pub fn fork_links(&self) -> Result<std::collections::HashMap<i64, i64>, String> {
+        Ok(self
+            .settings_with_prefix("fork-source:")?
+            .into_iter()
+            .filter_map(|(child, value)| {
+                let meta: branches::ForkSourceMeta = serde_json::from_str(&value).ok()?;
+                (meta.source_id != child).then_some((child, meta.source_id))
+            })
+            .collect())
     }
     pub fn save_started_link(&self, child: i64, caller: i64) -> Result<(), String> {
         self.save_setting(&format!("started-by:{child}"), &caller.to_string())
@@ -1155,7 +1176,17 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// An explicit rename: it opts the session out of generated titles.
     pub fn title(&self, id: i64, title: &str) -> Result<(), String> {
+        self.save_setting(&format!("automatic-title:{id}"), "null")?;
+        self.write_title(id, title)
+    }
+    /// Stores a name without opting out of generated titles, for the
+    /// placeholder an unsent session keeps while its settings change.
+    pub fn placeholder_title(&self, id: i64, title: &str) -> Result<(), String> {
+        self.write_title(id, title)
+    }
+    fn write_title(&self, id: i64, title: &str) -> Result<(), String> {
         if self.remote_session(id)?.is_some() {
             return self.patch_remote_session(id, serde_json::json!({"title": title}));
         }

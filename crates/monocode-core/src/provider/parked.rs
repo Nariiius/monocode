@@ -40,12 +40,14 @@ pub(super) struct Wire {
     pub child: std::process::Child,
     pub stdin: Input,
     pub rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    pub buffered: std::collections::VecDeque<Result<Vec<u8>, String>>,
     pub tail: Arc<Mutex<Vec<u8>>>,
     reader: Option<thread::JoinHandle<()>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
     writer: Option<thread::JoinHandle<()>>,
-    _registration: process::Registration,
-    _account: crate::accounts::Tracked,
+    // Held until the child is gone, which may be after `Wire` is dropped.
+    _registration: Option<process::Registration>,
+    _account: Option<crate::accounts::Tracked>,
 }
 #[cfg(unix)]
 fn spawn_process(command: &mut Command) -> std::io::Result<std::process::Child> {
@@ -135,16 +137,43 @@ impl Wire {
                 sender: Some(writes),
             },
             rx,
+            buffered: Default::default(),
             tail,
             reader: Some(reader),
             stderr_reader: Some(stderr_reader),
             writer: Some(writer),
-            _registration: registration,
-            _account: account,
+            _registration: Some(registration),
+            _account: Some(account),
         })
     }
 }
 impl Drop for Wire {
+    /// Close stdin and let the provider exit on its own before any signal, on
+    /// a background thread: `process::retire_pid` explains why a hard kill can
+    /// sign Claude out. Pool locks and turn completion never wait on this.
+    #[cfg(unix)]
+    fn drop(&mut self) {
+        self.stdin.sender.take();
+        // Disconnect before joining so a bounded stdout sender cannot deadlock.
+        let (_, empty) = mpsc::channel();
+        drop(std::mem::replace(&mut self.rx, empty));
+        let pid = self.child.id();
+        let threads = [
+            self.writer.take(),
+            self.reader.take(),
+            self.stderr_reader.take(),
+        ];
+        let held = (self._registration.take(), self._account.take());
+        thread::spawn(move || {
+            process::retire_pid(pid, || {
+                for t in threads.into_iter().flatten() {
+                    let _ = t.join();
+                }
+            });
+            drop(held);
+        });
+    }
+    #[cfg(not(unix))]
     fn drop(&mut self) {
         process::terminate(&mut self.child);
         self.stdin.sender.take();
@@ -264,6 +293,7 @@ pub(super) fn enforce_idle_limit() {
 }
 pub(super) fn key(request: &Request) -> String {
     let mut settings = request.settings.clone();
+    settings.cache_warming = None;
     settings.turns.clear();
     settings.attachments.clear();
     settings.revision = 0;
@@ -295,7 +325,7 @@ pub(super) fn take(key: &str) -> Option<Parked> {
     let mut pool = idle_pool().lock().unwrap();
     let ix = pool.iter().position(|p| p.key == key)?;
     let mut parked = pool.remove(ix);
-    if parked.at.elapsed() >= Duration::from_secs(180)
+    if parked.at.elapsed() >= idle_lifetime(&parked.protocol)
         || parked.wire.child.try_wait().ok().flatten().is_some()
     {
         return None;
@@ -309,6 +339,7 @@ pub(super) fn put(wire: Wire, mut protocol: Protocol) {
     }
     let key = key(&protocol.request);
     protocol.emitted.clear();
+    protocol.notice_keys.clear();
     protocol.tools.clear();
     protocol.active_compaction = None;
     protocol.claude_tools.clear();
@@ -334,8 +365,26 @@ pub(super) fn put(wire: Wire, mut protocol: Protocol) {
             let limit = LIMIT.load(Ordering::Relaxed);
             let mut ix = 0;
             while ix < pool.len() {
+                if pool[ix].protocol.request.kind == Kind::Omp {
+                    for _ in 0..64 {
+                        let Ok(frame) = pool[ix].wire.rx.try_recv() else {
+                            break;
+                        };
+                        if let Ok(bytes) = &frame {
+                            if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+                                if crate::diagnostics::record_cache_frame(
+                                    &pool[ix].protocol.request,
+                                    &value,
+                                ) {
+                                    continue;
+                                }
+                            }
+                        }
+                        pool[ix].wire.buffered.push_back(frame);
+                    }
+                }
                 if limit == 0
-                    || pool[ix].at.elapsed() >= Duration::from_secs(180)
+                    || pool[ix].at.elapsed() >= idle_lifetime(&pool[ix].protocol)
                     || pool[ix].wire.child.try_wait().ok().flatten().is_some()
                 {
                     pool.remove(ix);
@@ -397,7 +446,8 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
                             && thread.is_none_or(|id| {
                                 Some(id) == protocol.request.provider_id.as_deref()
                             });
-                        let claude_terminal = kind == Kind::Claude && value["type"] == "result";
+                        let claude_terminal =
+                            kind == Kind::Claude && super::claude_turn_result(&value);
                         if codex_terminal || claude_terminal {
                             // Discard already-buffered trailing frames too.
                             while wire.rx.try_recv().is_ok() {}
@@ -537,6 +587,35 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn warming_controls_never_start_a_provider_and_share_only_the_exact_launch_key() {
+        let mut request = Request {
+            kind: Kind::Omp,
+            binary: "must-not-be-launched".into(),
+            cwd: "/unique-cache-test".into(),
+            prompt: String::new(),
+            provider_id: Some(crate::mono::new_id()),
+            model: None,
+            settings: Settings::default(),
+        };
+        let original = key(&request);
+        assert!(!set_cache_warming(&request, "idle").unwrap());
+        assert!(set_cache_warming(&request, "invalid").is_err());
+        request.settings.cache_warming = Some("idle".into());
+        assert_eq!(
+            key(&request),
+            original,
+            "mode changes address the same parked provider"
+        );
+        let protocol = Protocol::new(request.clone());
+        assert_eq!(idle_lifetime(&protocol), Duration::from_secs(1800));
+        request.kind = Kind::Codex;
+        assert!(set_cache_warming(&request, "idle").is_err());
+        assert_eq!(
+            idle_lifetime(&Protocol::new(request)),
+            Duration::from_secs(180)
+        );
+    }
+    #[test]
     fn parked_keys_separate_mono_identity_and_private_storage_from_regular_sessions() {
         let mut request = Request {
             kind: Kind::Codex,
@@ -652,4 +731,80 @@ for line in sys.stdin:
         configure(0);
         idle_pool().lock().unwrap().clear();
     }
+}
+
+/// Change the actual warmer owned by the exact parked OMP session. No provider
+/// process or prompt is launched when a compatible live session is unavailable.
+pub fn set_cache_warming(request: &Request, mode: &str) -> Result<bool, String> {
+    if request.kind != Kind::Omp || !matches!(mode, "off" | "streaming" | "idle") {
+        return Err("Prompt-cache warming is supported by the OMP transport only".into());
+    }
+    let mut cached = match take(&key(request)) {
+        Some(cached) => cached,
+        None => return Ok(false),
+    };
+    let id = format!("monocode-cache-{}", crate::mono::new_id());
+    let result = (|| {
+        write_json(
+            &mut cached.wire.stdin,
+            json!({"id":id,"type":"set_cache_warming","mode":mode}),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if Instant::now() >= deadline {
+                return Err("OMP cache control timed out; its process was closed".into());
+            }
+            let frame = cached.wire.rx.recv_timeout(Duration::from_millis(100));
+            match frame {
+                Ok(Ok(bytes)) => {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                        if value["id"] == id && value["type"] == "response" {
+                            if value["success"] != true {
+                                return Err(value["error"]
+                                    .as_str()
+                                    .unwrap_or("This OMP version rejected cache warming")
+                                    .into());
+                            }
+                            if value["data"]["mode"] != mode {
+                                return Err("OMP acknowledged a different warming mode".into());
+                            }
+                            crate::diagnostics::record_cache_mode(request, mode);
+                            cached.protocol.request.settings.cache_warming = Some(mode.into());
+                            return Ok(true);
+                        }
+                        if crate::diagnostics::record_cache_frame(&cached.protocol.request, &value)
+                        {
+                            continue;
+                        }
+                    }
+                    cached.wire.buffered.push_back(Ok(bytes));
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("OMP cache control disconnected".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+        }
+    })();
+    // An uncertain control completion must not be reused with stale settings.
+    if result.is_ok() {
+        put(cached.wire, cached.protocol);
+    }
+    result
+}
+
+fn idle_lifetime(protocol: &Protocol) -> Duration {
+    // OMP schedules short-cache refreshes after the ordinary 3-minute child
+    // budget. Keep an explicitly opted-in idle warmer for its bounded 30-minute
+    // horizon; normal process-count/memory eviction still applies.
+    Duration::from_secs(
+        if protocol.request.kind == Kind::Omp
+            && protocol.request.settings.cache_warming.as_deref() == Some("idle")
+        {
+            30 * 60
+        } else {
+            180
+        },
+    )
 }

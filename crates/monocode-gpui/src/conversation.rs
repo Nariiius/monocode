@@ -3,6 +3,7 @@ mod approvals;
 mod attachment_drop;
 mod background_tasks;
 mod btw;
+mod changes_shelf;
 mod commands;
 pub(crate) mod composer_features;
 mod composer_shelf;
@@ -11,6 +12,8 @@ mod follow_up;
 pub(crate) mod git_actions;
 mod goal;
 mod history;
+mod image_crop;
+mod inspector;
 mod mobile;
 pub(crate) mod monitor;
 mod mono;
@@ -23,7 +26,10 @@ mod response_menu;
 pub(crate) mod session_fork;
 #[cfg(test)]
 mod submission_tests;
+pub(crate) mod team;
+mod room;
 mod title;
+pub(crate) mod tree;
 mod worktree_naming;
 use crate::{
     composer_motion::ComposerMotion,
@@ -128,12 +134,19 @@ struct OpenMenu {
 }
 use response_menu::ResponseMenu;
 pub(crate) struct SessionChanged;
+#[derive(Clone, Copy)]
+pub(crate) struct UsageUpdated;
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct Conversation {
     goal: goal::State,
     monitor: monitor::State,
+    tree: tree::State,
+    team: team::State,
+    room: room::State,
+    inspector: inspector::State,
+    image_crop: Option<image_crop::Crop>,
     pub(crate) omp_tasks: omp_tasks::State,
     editing_last_turn: edit_last_turn::State,
     pub(crate) fork_pending: bool,
@@ -160,6 +173,7 @@ pub(crate) struct Conversation {
     folder_selected: bool,
     follow_ups: follow_up::FollowUps,
     background: background_tasks::BackgroundTasks,
+    changes: changes_shelf::ChangesShelf,
     attachments: Vec<std::path::PathBuf>,
     pending_attachments: Vec<std::path::PathBuf>,
     attachment_photos: std::collections::HashMap<
@@ -176,7 +190,7 @@ pub(crate) struct Conversation {
     pub(crate) orchestration_plan: Option<monocode_core::orchestration::Plan>,
     orchestration_error: Option<String>,
     pub(crate) orchestration_progress: Option<String>,
-    status: String,
+    pub(crate) status: String,
     loaded: bool,
     history_unloaded: bool,
     history_actions: std::collections::VecDeque<history::HistoryAction>,
@@ -199,6 +213,8 @@ pub(crate) struct Conversation {
     classic_layout: bool,
     catalog: Vec<Model>,
     catalog_epoch: u64,
+    catalog_loading: bool,
+    model_controls_loader: Entity<mono::ModelControlsLoader>,
     account_switching: bool,
     _usage_clock: gpui::Task<()>,
     _account_usage: Option<Subscription>,
@@ -246,6 +262,7 @@ pub(crate) struct Conversation {
     runner: Option<Entity<crate::composer_runner::Runner>>,
     cancel: Arc<AtomicBool>,
     title_cancel: Option<Arc<AtomicBool>>,
+    title_milestone: Option<String>,
     worktree_name_cancel: Option<Arc<AtomicBool>>,
     _submission: Subscription,
     _alternate_submission: Subscription,
@@ -348,6 +365,13 @@ impl Conversation {
     }
     pub(crate) fn responding(&self) -> bool {
         self.busy && !self.stopping
+    }
+    pub(crate) fn project_is_working(&self, cx: &gpui::App) -> bool {
+        self.responding()
+            || self
+                .btw
+                .as_ref()
+                .is_some_and(|sheet| sheet.read(cx).is_running())
     }
     pub(crate) fn sidebar_details(&self) -> Option<(SharedString, Option<String>)> {
         self.loaded
@@ -482,7 +506,11 @@ impl Conversation {
     }
 
     pub(crate) fn new(summary: Session, store: Database, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(input::Input::new);
+        let input = cx.new(|cx| {
+            let mut input = input::Input::session_composer(cx);
+            input.empty_chat_browse = true;
+            input
+        });
         // A new tab shows its folder's checkout from the first frame; the
         // load below confirms it rather than popping it in.
         let git = (!summary.has_messages)
@@ -554,17 +582,22 @@ impl Conversation {
                 cx.emit(SessionChanged);
             }
         });
+        // The changes pill and its ledge card read the review's files. Files
+        // the recorded turns changed, also through shell commands, count as
+        // this session's edits for the commit pill.
         let review_observation = cx.observe(&review, |this, review, cx| {
-            let shown = review.read(cx).shown();
-            this.transcript
-                .update(cx, |view, cx| view.set_review_shown(shown, cx));
+            let paths = review.read(cx).paths();
+            let known = this.session_edits.len();
+            this.remember_session_edits(paths);
+            if this.session_edits.len() != known {
+                this.refresh_git_actions(cx);
+            }
             cx.notify();
         });
         let transcript = cx.new(|_| {
             let mut view = TranscriptView::new();
             view.identity(&summary.provider, Kind::from_id(&summary.provider).label());
             view.file_link_base = Some(summary.cwd.clone());
-            view.set_review(review.clone().into());
             view
         });
         let account = crate::accounts::get(cx)
@@ -579,7 +612,13 @@ impl Conversation {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(30))
                     .await;
-                if this.update(cx, |this, cx| this.tick_usage(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        this.tick_usage(cx);
+                        this.idle_compaction_tick(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -591,10 +630,16 @@ impl Conversation {
                 }
             })
         });
+        perf_prompt(cx);
         Self {
             goal: Default::default(),
             monitor: Default::default(),
+            tree: Default::default(),
+            inspector: Default::default(),
+            image_crop: None,
             omp_tasks: Default::default(),
+            team: Default::default(),
+            room: Default::default(),
             editing_last_turn: Default::default(),
             fork_pending: false,
             btw: None,
@@ -618,6 +663,7 @@ impl Conversation {
             folder_selected: false,
             follow_ups: Default::default(),
             background: Default::default(),
+            changes: Default::default(),
             attachments: Vec::new(),
             pending_attachments: Vec::new(),
             attachment_photos: Default::default(),
@@ -656,6 +702,8 @@ impl Conversation {
             classic_layout: false,
             catalog: Vec::new(),
             catalog_epoch: 0,
+            catalog_loading: false,
+            model_controls_loader: cx.new(|_| mono::ModelControlsLoader),
             account_switching: false,
             _usage_clock: usage_clock,
             _account_usage: account_usage,
@@ -695,6 +743,7 @@ impl Conversation {
             runner: None,
             cancel: Arc::new(AtomicBool::new(false)),
             title_cancel: None,
+            title_milestone: None,
             worktree_name_cancel: None,
             _submission: submission,
             _alternate_submission: alternate_submission,
@@ -738,8 +787,28 @@ impl Conversation {
         let store = self.store.clone();
         let id = self.summary.id;
         let mono = self.settings.mono.is_some();
+        let kind = Kind::from_id(&self.summary.provider);
+        let binding = self.summary.provider_id.clone();
+        let current_settings = self.settings.clone();
         let work = cx.background_executor().spawn(async move {
             let settings = locked(&store).and_then(|s| s.agent_settings(id));
+            let saved_context = locked(&store).and_then(|s| s.context_usage(id));
+            let saved_context = match saved_context {
+                Ok(None) => Ok(binding.as_deref().and_then(|provider_id| {
+                    let mut effective = settings
+                        .as_ref()
+                        .ok()
+                        .and_then(|s| s.as_ref())
+                        .unwrap_or(&current_settings)
+                        .clone();
+                    // Profile roots are intentionally absent from persisted settings.
+                    effective.account.root = locked(&store)
+                        .ok()
+                        .and_then(|s| s.data_dir().map(Path::to_path_buf));
+                    monocode_core::context::saved_pi_usage(kind, provider_id, &effective)
+                })),
+                other => other,
+            };
             (
                 locked(&store)
                     .and_then(|s| {
@@ -758,7 +827,7 @@ impl Conversation {
                         )
                     }),
                 settings,
-                locked(&store).and_then(|s| s.context_usage(id)),
+                saved_context,
                 locked(&store).and_then(|s| s.follow_ups(id)),
                 locked(&store).and_then(|s| s.history_before(id)),
             )
@@ -768,6 +837,7 @@ impl Conversation {
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 this.context = context.ok().flatten();
+                this.fill_context_window_from_catalog();
                 match follow_ups {
                     Ok(state) => {
                         this.follow_ups.persisted = state.revision;
@@ -831,6 +901,8 @@ impl Conversation {
                         }
                         this.sync_review(cx);
                         this.run_history_actions(cx);
+                        this.resume_submitted_edit(cx);
+                        this.load_inspector_policy(cx);
                         this.pump_follow_ups(cx);
                     }
                     Err(e) => this.status = e,
@@ -918,7 +990,14 @@ impl Conversation {
             return;
         }
         if self.input.read(cx).has_message_text() {
-            self.pause_goal("Paused for your message", cx);
+            if !self.busy && self.native_goal_needs_control() {
+                self.status = "Use /goal pause or /goal clear before sending a message to this native goal session".into();
+                cx.notify();
+                return;
+            }
+            if !(self.busy && self.goal.native()) {
+                self.pause_goal("Paused for your message", cx);
+            }
         }
         if self.settings.mono.is_some() {
             if self.attaching || self.input.read(cx).is_composing() {
@@ -965,6 +1044,7 @@ impl Conversation {
         if self.input.read(cx).is_composing() {
             return;
         }
+        if self.room_send(invert, cx) { return; }
         let raw = self
             .input
             .update(cx, |i, cx| i.take(cx))
@@ -1026,7 +1106,8 @@ impl Conversation {
     }
     /// A message sent now joins the follow-ups instead of starting a turn.
     fn sends_as_follow_up(&self) -> bool {
-        self.stopping
+        self.in_room()
+            || self.stopping
             || self.busy
             || self.settings.pending_provider_switch.is_some()
             || (!self.follow_ups.state.messages.is_empty() && !self.follow_ups.state.paused)
@@ -1042,6 +1123,7 @@ impl Conversation {
             || self.is_remote()
             || self.stopping
             || self.settings.pending_provider_switch.is_some()
+            || (self.in_room() && !self.busy && self.follow_ups.state.messages.is_empty())
             || !self.sends_as_follow_up()
         {
             return None;
@@ -1146,6 +1228,7 @@ impl Conversation {
             || self.settings.orchestrator
             || self.settings.access == AccessMode::ReadOnly;
         let mut settings = self.settings.clone();
+        self.room_turn_environment(&mut settings);
         if let Some(model) = self.model_info() {
             for control in &model.controls {
                 settings
@@ -1153,6 +1236,13 @@ impl Conversation {
                     .entry(control.id.clone())
                     .or_insert_with(|| control.current.clone());
             }
+            model.constrain_settings(&mut settings);
+        } else if !self.in_room() {
+            settings.effort = None;
+            settings.fast = false;
+            settings.thinking = None;
+            settings.service_tier = None;
+            settings.model_settings.clear();
         }
         settings.turn_model = Some(monocode_core::agent::TurnInfo {
             provider: self.summary.provider.clone(),
@@ -1211,14 +1301,15 @@ impl Conversation {
             settings.operator = false;
             self.settings.orchestrator = false;
         }
-        if self.settings.handoff.take().is_some() {
-            self.save_settings(cx);
-        }
+        // A failed website draft must retain its handoff for an explicit retry.
+        // The accepted-turn update clears it after the provider sends Ready.
         let (controls, control_rx) = std::sync::mpsc::channel();
         self.controls = Some(controls);
         self.approvals.clear();
         self.questions.clear();
-        let (tx, rx) = async_channel::bounded(8);
+        // The deterministic test executor finishes a blocking provider task
+        // before pumping foreground updates. Leave room for its live snapshots.
+        let (tx, rx) = async_channel::bounded(if cfg!(test) { 512 } else { 8 });
         let mut turn_model_id = settings
             .turn_model
             .as_ref()
@@ -1241,6 +1332,11 @@ impl Conversation {
             .detach();
         cx.spawn(async move |this, cx| {
             while let Ok(update) = rx.recv().await {
+                // Land each update on the spinners' 30Hz beat: the reply then
+                // redraws in their frames instead of adding frames of its own.
+                if !update.finished {
+                    crate::pulse::beat(cx).await;
+                }
                 let finished = update.finished;
                 if this
                     .update(cx, |this, cx| {
@@ -1286,12 +1382,19 @@ impl Conversation {
                                 || update.delivered.is_some()
                                 || !update.follow_up_delivered.is_empty()
                                 || !update.follow_up_errors.is_empty());
+                        let task_updates = update.rows.iter().any(|row| row.role == "tool");
                         this.transcript.update(cx, |v, cx| {
                             v.patch(update.start, update.rows, cx);
                             if stopping {
                                 v.stop_streaming(cx);
                             }
                         });
+                        if task_updates {
+                            this.sync_tasks_from_history(cx);
+                            if !stopping {
+                                this.refresh_milestone_title(false, cx);
+                            }
+                        }
                         if let Some(id) = update.provider_turn_id {
                             this.transcript
                                 .update(cx, |view, _| view.record_provider_turn(id));
@@ -1312,6 +1415,10 @@ impl Conversation {
                                 this.summary.provider_id = Some(id);
                             }
                         }
+                        if source_selected && let Some(goal) = update.native_goal {
+                            this.receive_native_goal(goal, cx);
+                        }
+                        if source_selected && update.turn_ready { this.room_accepted(cx); }
                         if let Some(handoff) = update.handoff {
                             this.settings.pending_provider_switch = None;
                             this.settings.handoff = handoff;
@@ -1365,11 +1472,15 @@ impl Conversation {
                             this.transcript
                                 .update(cx, |v, _| v.identity(&source_provider, &name));
                         }
+                        let usage_changed = update.context.is_some() || update.metrics.is_some();
                         if let Some(context) = update.context.filter(|_| source_selected) {
                             this.context = Some(context);
                         }
                         if let Some(metrics) = update.metrics {
                             this.transcript.update(cx, |v, _| v.metrics(metrics));
+                        }
+                        if usage_changed {
+                            cx.emit(UsageUpdated);
                         }
                         if update.turn_ready && !stopping {
                             this.follow_ups.ready = true;
@@ -1542,6 +1653,9 @@ impl Conversation {
                             } else {
                                 this.finish_orchestration_plan(cx);
                             }
+                            if !stopping && this.status == "Ready" && this.settings.usage_limit.is_none() {
+                                this.refresh_milestone_title(true, cx);
+                            }
                             this.settings.turns = this.transcript.read(cx).window_turns();
                             this.save_settings(cx);
                             this.refresh_git(cx);
@@ -1553,6 +1667,7 @@ impl Conversation {
                             );
                             this.run_history_actions(cx);
                             this.mono_flush_external(cx);
+                            this.room_finished(!stopping && this.status == "Ready", cx);
                             cx.emit(SessionChanged);
                         } else if incoming_notification_input
                             || mono_queue_changed
@@ -1595,6 +1710,7 @@ impl Conversation {
 }
 
 impl EventEmitter<SessionChanged> for Conversation {}
+impl EventEmitter<UsageUpdated> for Conversation {}
 impl EventEmitter<ChooseFolder> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}
 impl EventEmitter<Transfer> for Conversation {}
@@ -1659,6 +1775,41 @@ impl Conversation {
         });
         cx.notify();
     }
+    fn context_details(&self, cx: &gpui::App) -> AnyElement {
+        let (metrics, context) = self.usage_status(cx);
+        crate::usage_footer::session_card(Some(self.summary.id), metrics, context)
+            .unwrap_or_else(|| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(12.))
+                    .text_color(content(0.65))
+                    .child("No context usage reported yet")
+            })
+            .min_w(px(280.))
+            .into_any_element()
+    }
+    pub(crate) fn usage_status(
+        &self,
+        cx: &gpui::App,
+    ) -> (
+        Option<monocode_core::agent::TurnMetrics>,
+        Option<monocode_core::context::Usage>,
+    ) {
+        let transcript = self.transcript.read(cx);
+        let turn = transcript
+            .active_turn()
+            .and_then(|id| transcript.turns.get(&id))
+            .or_else(|| {
+                transcript
+                    .turns
+                    .iter()
+                    .max_by_key(|(id, _)| *id)
+                    .map(|(_, turn)| turn)
+            });
+        (turn.and_then(|turn| turn.metrics), self.context)
+    }
+
     fn response_request(
         &mut self,
         request: &ResponseRequest,
@@ -1670,7 +1821,8 @@ impl Conversation {
                 self.remote_plan_request(id, text, *build, cx)
             }
             ResponseRequest::QuoteSelection { text } => self.mono_quote(text, window, cx),
-            ResponseRequest::EditLastTurn { turn } => self.begin_edit_last_turn(*turn, window, cx),
+            ResponseRequest::EditLastTurn { turn } => self.edit_message(*turn, window, cx),
+            ResponseRequest::ForkAt { turn } => self.fork_after_response(*turn, cx),
             ResponseRequest::Draft { send } => self.draft_action(*send, cx),
             ResponseRequest::SaveNote {
                 turn,
@@ -1752,7 +1904,11 @@ impl Conversation {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.summary.provider)
             .to_owned();
-        let (rows, through) = self.transcript.read(cx).response_rows(turn);
+        let (rows, through) = if kind == monocode_core::response::TransferKind::Team {
+            (Vec::new(), self.transcript.read(cx).source_rows().to_vec())
+        } else {
+            self.transcript.read(cx).response_rows(turn)
+        };
         let transfer = Transfer {
             kind,
             target,
@@ -1780,7 +1936,7 @@ impl Conversation {
         cx.emit(SessionChanged);
         cx.notify();
     }
-    fn execution_cwd(&self) -> &str {
+    pub(crate) fn execution_cwd(&self) -> &str {
         if self.settings.worktree_removed {
             return &self.summary.cwd;
         }
@@ -1788,6 +1944,58 @@ impl Conversation {
             .worktree_cwd
             .as_deref()
             .unwrap_or(&self.summary.cwd)
+    }
+    pub(crate) fn external_context_attachments(
+        &self,
+        cx: &gpui::App,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        if !self.loaded {
+            return Err(
+                "Wait for the conversation to finish loading before adding browser context".into(),
+            );
+        }
+        if self.attaching
+            || !self.pending_attachments.is_empty()
+            || self.input.read(cx).is_composing()
+        {
+            return Err(
+                "Finish the current attachment or text input before adding browser context".into(),
+            );
+        }
+        Ok(self.attachments.clone())
+    }
+    pub(crate) fn accept_external_context(
+        &mut self,
+        cwd: &str,
+        expected: &[std::path::PathBuf],
+        payload: &str,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.execution_cwd() != cwd
+            || self.external_context_attachments(cx)?.as_slice() != expected
+        {
+            return Err(
+                "The conversation or its attachments changed. Send the browser context again."
+                    .into(),
+            );
+        }
+        let draft = self.input.read(cx).content.to_string();
+        let combined = if draft.trim().is_empty() {
+            payload.to_owned()
+        } else {
+            format!("{draft}\n\n{payload}")
+        };
+        self.input
+            .update(cx, |input, cx| input.set_text(combined, cx));
+        for path in paths {
+            if !self.attachments.contains(&path) {
+                self.attachments.push(path);
+            }
+        }
+        self.attachment_error = None;
+        cx.notify();
+        Ok(())
     }
     fn sync_tool_paths(&mut self, cx: &mut Context<Self>) {
         let cwd = self.execution_cwd().to_owned();
@@ -1801,6 +2009,7 @@ impl Conversation {
     /// The review card follows the checkout and rereads its recorded turn.
     pub(crate) fn sync_review(&mut self, cx: &mut Context<Self>) {
         self.sync_tool_paths(cx);
+        self.sync_tasks_from_history(cx);
         if self.settings.mono.is_some() || self.is_remote() {
             return;
         }
@@ -1951,6 +2160,14 @@ impl Conversation {
         let kind = Kind::from_id(&self.summary.provider);
         self.attach_account(cx);
         self.catalog_epoch += 1;
+        self.catalog_loading = true;
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|open| matches!(open.kind, ComposerMenu::Setting(_)))
+        {
+            self.menu = None;
+        }
         let epoch = self.catalog_epoch;
         let account = self.settings.account.clone();
         let work = cx.background_executor().spawn({
@@ -1964,37 +2181,125 @@ impl Conversation {
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(models) = work.await {
-                let _ = this.update(cx, |this, cx| {
-                    if Kind::from_id(&this.summary.provider) == kind && this.catalog_epoch == epoch
-                    {
-                        this.catalog = models;
-                        if this.is_remote() && this.model.is_none() {
-                            this.model = this
-                                .catalog
-                                .iter()
-                                .find(|m| m.default)
-                                .or_else(|| this.catalog.first())
-                                .map(|m| m.id.clone());
-                            this.settings.model = this.model.clone();
-                            this.save_settings(cx);
-                        }
-                        cx.emit(SessionChanged);
-                        cx.notify();
-                    }
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.finish_catalog(kind, epoch, result, cx));
+        })
+        .detach();
+        if kind.is_web() && !self.is_remote() {
+            self.warm_web_model(kind, cx);
+        }
+        cx.notify();
+    }
+    /// Name the account's website model as soon as the conversation opens, before
+    /// any message is sent. The last model seen on this account shows at once; the
+    /// hidden website host then confirms it, so a model change on the site is picked up.
+    fn warm_web_model(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let account = self.settings.account.id.clone();
+        if self.resolved_model.is_none()
+            && let Some(label) = crate::web_chat::last_model(kind, &account, cx)
+        {
+            self.resolved_model = Some(label);
+        }
+        let epoch = self.catalog_epoch;
+        cx.spawn(async move |this, cx| {
+            // The host may still be loading or waiting for sign-in; keep asking briefly.
+            for _ in 0..40 {
+                let reply = cx.update(|cx| {
+                    crate::web_chat::composer_control(
+                        kind,
+                        &account,
+                        "status",
+                        serde_json::json!({}),
+                        cx,
+                    )
                 });
+                let value = match reply {
+                    Ok(reply) => reply.recv().await.ok().and_then(Result::ok),
+                    Err(_) => None,
+                };
+                let label = value.as_ref().and_then(|value| {
+                    let label = value["controls"]["modelLabel"]
+                        .as_str()?
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (!label.is_empty()).then_some(label)
+                });
+                if let (Some(value), Some(label)) = (value, label) {
+                    let _ = this.update(cx, |this, cx| {
+                        if Kind::from_id(&this.summary.provider) != kind
+                            || this.settings.account.id != account
+                            || this.catalog_epoch != epoch
+                        {
+                            return;
+                        }
+                        this.mono_ui.web_controls = value["controls"].clone();
+                        this.resolved_model = Some(label);
+                        cx.notify();
+                    });
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                if this
+                    .update(cx, |this, _| this.catalog_epoch != epoch)
+                    .unwrap_or(true)
+                {
+                    return;
+                }
             }
         })
         .detach();
     }
-    fn model_info(&self) -> Option<&Model> {
-        match self.model.as_deref().or(self.resolved_model.as_deref()) {
-            Some(id) => self.catalog.iter().find(|m| m.id == id),
-            None => self
+    fn finish_catalog(
+        &mut self,
+        kind: Kind,
+        epoch: u64,
+        result: Result<Vec<Model>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if Kind::from_id(&self.summary.provider) != kind || self.catalog_epoch != epoch {
+            return;
+        }
+        self.catalog_loading = false;
+        // A failed refresh must neither spin forever nor restore stale controls.
+        self.catalog = result.unwrap_or_default();
+        if let Some(model) = self.model_info().cloned() {
+            model.constrain_settings(&mut self.settings);
+        }
+        self.fill_context_window_from_catalog();
+        if self.is_remote() && self.model.is_none() {
+            self.model = self
                 .catalog
                 .iter()
                 .find(|m| m.default)
-                .or_else(|| self.catalog.first()),
+                .or_else(|| self.catalog.first())
+                .map(|m| m.id.clone());
+            self.settings.model = self.model.clone();
+            self.save_settings(cx);
+        }
+        cx.emit(SessionChanged);
+        cx.notify();
+    }
+    fn fill_context_window_from_catalog(&mut self) {
+        let window = self
+            .model_info()
+            .and_then(|model| model.metadata.as_ref()?.limits.as_ref()?.context);
+        if let Some(context) = self.context.as_mut().filter(|c| c.window.is_none()) {
+            context.window = window.filter(|window| *window > 0);
+        }
+    }
+    fn model_info(&self) -> Option<&Model> {
+        if self.catalog_loading {
+            return None;
+        }
+        match self.model.as_deref().or(self.resolved_model.as_deref()) {
+            Some(id) => self
+                .catalog
+                .iter()
+                .find(|m| m.id == id || m.alias_target.as_deref() == Some(id)),
+            None => self.catalog.iter().find(|m| m.default),
         }
     }
     /// A new tab shows the model and access it was created with from its
@@ -2029,7 +2334,7 @@ impl Conversation {
                         && s.agent_settings(id)?
                             .is_some_and(|saved| saved.revision == settings.revision)
                     {
-                        s.title(id, &title)?;
+                        s.placeholder_title(id, &title)?;
                     }
                     Ok(())
                 });
@@ -2040,6 +2345,56 @@ impl Conversation {
             .detach();
     }
     fn menu_choice(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(model) = id.strip_prefix("web-model:") {
+            self.change_web_control(
+                "select_model",
+                serde_json::json!({"model":model}),
+                None,
+                Vec::new(),
+                cx,
+            );
+            return;
+        }
+        if let Some(effort) = id.strip_prefix("web-effort:") {
+            self.change_web_control(
+                "set_effort",
+                serde_json::json!({"effort":effort}),
+                None,
+                Vec::new(),
+                cx,
+            );
+            return;
+        }
+        if let Some(enabled) = id.strip_prefix("web-thinking:") {
+            self.change_web_control(
+                "set_thinking",
+                serde_json::json!({"enabled":enabled == "true"}),
+                None,
+                Vec::new(),
+                cx,
+            );
+            return;
+        }
+        if let Some(tool) = id.strip_prefix("web-tool:") {
+            self.change_web_control(
+                "select_tool",
+                serde_json::json!({"tool":tool}),
+                None,
+                Vec::new(),
+                cx,
+            );
+            return;
+        }
+        if let Some(enabled) = id.strip_prefix("web-tools:") {
+            self.change_web_control(
+                "set_tools",
+                serde_json::json!({"enabled":enabled == "true"}),
+                None,
+                Vec::new(),
+                cx,
+            );
+            return;
+        }
         if self.git_action_choice(id, cx) {
             return;
         }
@@ -2073,10 +2428,23 @@ impl Conversation {
         } else if let Some(effort) = id.strip_prefix("effort:") {
             self.set_effort_choice(effort, cx);
         } else if let Some(tier) = id.strip_prefix("tier:") {
+            if !tier.is_empty()
+                && !self
+                    .model_info()
+                    .is_some_and(|m| m.tiers.iter().any(|(id, _)| id == tier))
+            {
+                return;
+            }
             self.settings.service_tier = (!tier.is_empty()).then(|| tier.to_owned());
             self.settings.model_settings.remove("serviceTier");
         } else if let Some(setting) = id.strip_prefix("model-setting:") {
             if let Ok((key, value)) = serde_json::from_str::<(String, String)>(setting) {
+                if !self
+                    .model_info()
+                    .is_some_and(|m| m.supports_setting(&key, &value))
+                {
+                    return;
+                }
                 if is_effort_key(&key)
                     && (!self.is_remote() || matches!(key.as_str(), "effort" | "reasoningEffort"))
                 {
@@ -2085,6 +2453,11 @@ impl Conversation {
                 self.settings.model_settings.insert(key, value);
             }
         } else if let Some(key) = id.strip_prefix("model-toggle:") {
+            if !self.model_info().is_some_and(|m| {
+                m.supports_setting(key, "true") && m.supports_setting(key, "false")
+            }) {
+                return;
+            }
             let current = self
                 .settings
                 .model_settings
@@ -2119,10 +2492,20 @@ impl Conversation {
                         self.settings.worktree_base.clone().or(self.branch.clone());
                     self.refresh_git(cx);
                 }
-                "fast" => self.settings.fast = !self.settings.fast,
-                "fast:on" => self.settings.fast = true,
-                "fast:off" => self.settings.fast = false,
+                "fast" | "fast:on" | "fast:off" => {
+                    if !self.model_info().is_some_and(|m| m.fast) {
+                        return;
+                    }
+                    self.settings.fast = if id == "fast" {
+                        !self.settings.fast
+                    } else {
+                        id == "fast:on"
+                    };
+                }
                 "thinking" => {
+                    if !self.model_info().is_some_and(|m| m.thinking) {
+                        return;
+                    }
                     self.settings.thinking = Some(!self.settings.thinking.unwrap_or(false))
                 }
                 "plan" | "operator" | "orchestrator" | "draft" => {
@@ -2136,6 +2519,13 @@ impl Conversation {
         cx.notify();
     }
     fn set_effort_choice(&mut self, effort: &str, cx: &mut Context<Self>) {
+        if !effort.is_empty()
+            && self
+                .model_info()
+                .is_some_and(|m| !m.efforts.iter().any(|e| e == effort))
+        {
+            return;
+        }
         self.settings
             .model_settings
             .retain(|key, _| !is_effort_key(key));
@@ -2152,9 +2542,11 @@ impl Conversation {
         }
     }
     fn selected_effort(&self) -> Option<&str> {
+        let model = self.model_info()?;
         self.settings
             .effort
             .as_deref()
+            .filter(|v| model.efforts.iter().any(|e| e == v))
             .or_else(|| {
                 [
                     "effort",
@@ -2164,12 +2556,19 @@ impl Conversation {
                     "variant",
                 ]
                 .into_iter()
-                .find_map(|key| self.settings.model_settings.get(key).map(String::as_str))
+                .find_map(|key| {
+                    self.settings
+                        .model_settings
+                        .get(key)
+                        .map(String::as_str)
+                        .filter(|v| model.efforts.iter().any(|e| e == v))
+                })
             })
-            .or_else(|| self.model_info().and_then(|m| m.default_effort.as_deref()))
             .or_else(|| {
-                self.model_info()
-                    .and_then(|m| m.efforts.first().map(String::as_str))
+                model
+                    .default_effort
+                    .as_deref()
+                    .filter(|v| model.efforts.iter().any(|e| e == v))
             })
     }
     fn effort_label(&self) -> SharedString {
@@ -2193,6 +2592,19 @@ impl Conversation {
                     .map(String::as_str)
             })
             .filter(|value| !value.is_empty() && *value != "default")
+            .filter(|value| {
+                self.model_info()
+                    .is_some_and(|m| m.tiers.iter().any(|(id, _)| id == value))
+            })
+    }
+    /// The model trigger's fast-mode bolt: shown while fast mode is on,
+    /// unless beside mode already has its own Fast pill.
+    fn trigger_fast(&self, beside: bool) -> bool {
+        self.model_info().is_some_and(|model| {
+            model.fast
+                && self.settings.fast
+                && !(beside && model.efforts.is_empty() && model.tiers.is_empty())
+        })
     }
     /// Combined ModelPicker trigger; beside mode renders these as separate pills.
     fn trigger_effort_label(&self) -> Option<SharedString> {
@@ -2213,6 +2625,7 @@ impl Conversation {
                     .settings
                     .model_settings
                     .get(&control.id)
+                    .filter(|value| control.choices.iter().any(|(id, _)| id == *value))
                     .unwrap_or(&control.current);
                 return Some(
                     control
@@ -2227,8 +2640,7 @@ impl Conversation {
             }
             return (!model.efforts.is_empty()).then(|| self.effort_label());
         }
-        // Keep the saved effort visible while the live catalog is loading.
-        self.settings.effort.as_ref().map(|_| self.effort_label())
+        None
     }
     fn effort_items(&self) -> Vec<MenuAction> {
         self.model_info().map_or_else(Vec::new, |model| {
@@ -2244,6 +2656,15 @@ impl Conversation {
     }
     /// The pill's label, which drops the catalog names' "Claude " prefix.
     fn model_label(&self) -> SharedString {
+        if Kind::from_id(&self.summary.provider).is_web() {
+            return self
+                .resolved_model
+                .as_deref()
+                .filter(|s| *s != "web-default")
+                .unwrap_or("Models & thinking")
+                .to_owned()
+                .into();
+        }
         let name = self
             .model_info()
             .map(|m| model_display_name(Kind::from_id(&self.summary.provider), &m.id, &m.name))
@@ -2267,6 +2688,11 @@ impl Conversation {
         picked: &ModelPicked,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.in_room() && self.summary.provider != picked.0.id() {
+            self.status = "Use Add agent to bring another provider into this conversation.".into();
+            cx.notify();
+            return false;
+        }
         if self.fork_pending
             || self.editing_last_turn.pending()
             || self.status == "Preparing handoff…"
@@ -2343,9 +2769,13 @@ impl Conversation {
                 if let Some(pending) = &self.settings.pending_provider_switch {
                     self.settings.handoff = Some(monocode_core::agent::Handoff {
                         from: pending.from.clone(),
-                        brief: monocode_core::response::handoff(
-                            self.transcript.read(cx).source_rows(),
-                        ),
+                        brief: if Kind::from_id(&pending.from).is_web() || picked.0.is_web() {
+                            monocode_core::response::web_handoff(
+                                self.transcript.read(cx).source_rows(),
+                            )
+                        } else {
+                            monocode_core::response::handoff(self.transcript.read(cx).source_rows())
+                        },
                     });
                 }
             }
@@ -2411,6 +2841,7 @@ impl Conversation {
     }
     fn toggle_menu(&mut self, kind: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
         if kind == ComposerMenu::Model
+            && !Kind::from_id(&self.summary.provider).is_web()
             && cx
                 .try_global::<crate::settings::Preferences>()
                 .is_some_and(|p| p.model_controls == "beside")
@@ -2440,6 +2871,11 @@ impl Conversation {
                 })
             })
             .flatten();
+        let provider = Kind::from_id(&self.summary.provider);
+        let web = (matches!(kind, ComposerMenu::Model | ComposerMenu::Setting(0))
+            && provider.is_web())
+            || (kind == ComposerMenu::Add && provider == Kind::QwenWeb);
+        let provider_items = if web { items.clone() } else { Vec::new() };
         let menu = cx.new(|cx| {
             let menu = Menu::new(label, items, window, cx)
                 .width(width)
@@ -2468,6 +2904,19 @@ impl Conversation {
                 cx.notify();
             }),
         );
+        if web {
+            self.change_web_control(
+                if kind == ComposerMenu::Add {
+                    "open_tools_menu"
+                } else {
+                    "open_model_menu"
+                },
+                serde_json::json!({}),
+                Some(menu.clone()),
+                provider_items,
+                cx,
+            );
+        }
         self.menu = Some(OpenMenu {
             kind,
             menu,
@@ -2475,6 +2924,91 @@ impl Conversation {
         });
         cx.notify();
     }
+    fn change_web_control(
+        &mut self,
+        action: &'static str,
+        mut input: serde_json::Value,
+        menu: Option<Entity<Menu>>,
+        provider_items: Vec<MenuItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if !Kind::from_id(&self.summary.provider).is_web() || self.is_remote() {
+            return;
+        }
+        let account = self.settings.account.id.clone();
+        let provider = Kind::from_id(&self.summary.provider);
+        if let Some(binding) = self.summary.provider_id.as_deref() {
+            match crate::web_chat::thread_for(provider, binding, &account) {
+                Ok(url) => input["expectedUrl"] = url.into(),
+                Err(error) => {
+                    self.attachment_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let result = load_web_controls(cx, provider, &account, action, input).await;
+            let _ = this.update(cx, |this, cx| {
+                if Kind::from_id(&this.summary.provider) != provider
+                    || this.settings.account.id != account
+                {
+                    return;
+                }
+                if let Ok(value) = &result {
+                    this.mono_ui.web_controls = value["controls"].clone();
+                    if let Some(label) = value["controls"]["modelLabel"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        this.resolved_model =
+                            Some(label.split_whitespace().collect::<Vec<_>>().join(" "));
+                    }
+                }
+                if let Some(menu) = menu {
+                    if !this.menu.as_ref().is_some_and(|open| open.menu == menu) {
+                        return;
+                    }
+                    let mut items = match &result {
+                        Ok(value) if this.menu_is(ComposerMenu::Setting(0)) => {
+                            web_thinking_items(&value["controls"])
+                                .into_iter()
+                                .map(Into::into)
+                                .collect()
+                        }
+                        Ok(value) if this.menu_is(ComposerMenu::Add) => {
+                            web_tool_items(&value["controls"])
+                        }
+                        Ok(value) => web_model_items(&value["controls"]),
+                        Err(error) => vec![
+                            MenuAction::new("web-error", error.clone())
+                                .disabled(true)
+                                .into(),
+                        ],
+                    };
+                    items.push(MenuItem::Separator);
+                    items.extend(provider_items);
+                    menu.update(cx, |menu, cx| menu.set_items(items, cx));
+                } else {
+                    match result {
+                        Ok(value) => {
+                            if let Some(label) = value["controls"]["modelLabel"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                this.resolved_model =
+                                    Some(label.split_whitespace().collect::<Vec<_>>().join(" "));
+                            }
+                        }
+                        Err(error) => this.attachment_error = Some(error),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn menu_items(
         &self,
         kind: ComposerMenu,
@@ -2519,10 +3053,8 @@ impl Conversation {
                     &picker,
                     window,
                     |this, _, picked: &GitPicked, window, cx| match picked {
-                        GitPicked::Worktree(path) => {
-                            if this.use_existing_worktree(path, cx) {
-                                this.close_menu(window, cx);
-                            }
+                        GitPicked::Worktree(path) if this.use_existing_worktree(path, cx) => {
+                            this.close_menu(window, cx);
                         }
                         GitPicked::Dismissed => this.close_menu(window, cx),
                         _ => {}
@@ -2590,6 +3122,10 @@ impl Conversation {
                             .disabled(self.busy || self.follow_ups.state.draft.is_some()),
                     ]
                     .into_iter()
+                    .filter(|action| {
+                        provider != Kind::QwenWeb
+                            || matches!(action.id.as_ref(), "upload" | "draft")
+                    })
                     .map(|action| {
                         let checked = match action.id.as_ref() {
                             "plan" => self.settings.plan,
@@ -2636,31 +3172,39 @@ impl Conversation {
                     },
                 ));
                 let focus = list.read(cx).search_focus(cx);
-                let mut items = if cx
-                    .try_global::<crate::settings::Preferences>()
-                    .is_none_or(|p| p.model_controls != "beside")
+                let mut items = if !provider.is_web()
+                    && cx
+                        .try_global::<crate::settings::Preferences>()
+                        .is_none_or(|p| p.model_controls != "beside")
                 {
                     self.mono_model_options()
                 } else {
                     Vec::new()
                 };
                 items.push(
-                    MenuAction::new("model", "Model")
-                        .value_image(provider.id())
-                        .value(self.model_info().map_or_else(
-                            || model_name(provider, self.model.as_deref()),
-                            |model| model_display_name(provider, &model.id, &model.name),
-                        ))
-                        .flyout(Flyout {
-                            view: list.into(),
-                            width: 640.,
-                            padding: 0.,
-                            height: Some(442.),
-                            max_height: None,
-                            focus: Some(focus),
-                            surface: None,
-                        })
-                        .into(),
+                    MenuAction::new(
+                        "model",
+                        if provider.is_web() {
+                            "Connector"
+                        } else {
+                            "Model"
+                        },
+                    )
+                    .value_image(provider.id())
+                    .value(self.model_info().map_or_else(
+                        || model_name(provider, self.model.as_deref()),
+                        |model| model_display_name(provider, &model.id, &model.name),
+                    ))
+                    .flyout(Flyout {
+                        view: list.into(),
+                        width: 640.,
+                        padding: 0.,
+                        height: Some(442.),
+                        max_height: None,
+                        focus: Some(focus),
+                        surface: None,
+                    })
+                    .into(),
                 );
                 ("Model and settings", items, 250., MenuStyle::Settings)
             }
@@ -2674,16 +3218,18 @@ impl Conversation {
                 let items = self.mono_access_options();
                 ("Access", items, 288., MenuStyle::Access)
             }
+            ComposerMenu::Setting(0) if provider.is_web() => (
+                "Thinking",
+                vec![MenuItem::Note("Loading website thinking controls…".into())],
+                250.,
+                MenuStyle::Settings,
+            ),
             ComposerMenu::Setting(ix) => self.mono_setting_menu(ix),
         }
     }
     /// The model trigger: the composer's model menu.
     #[cfg(test)]
     pub(crate) fn toggle_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.mono.is_some() {
-            self.toggle_mono_models(window, cx);
-            return;
-        }
         self.toggle_menu(ComposerMenu::Model, window, cx);
     }
     /// `App: Switch Model` (Cmd+.): toggles the recent models, as ModelPicker's
@@ -2755,11 +3301,14 @@ impl Conversation {
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stop_room(cx);
+        self.queue_native_goal_pause();
         self.pause_goal("Stopped by you", cx);
         if !self.busy || self.stopping {
             return;
         }
         self.stopping = true;
+        self.cancel_title_generation();
         self.busy = false;
         self.follow_ups.resuming = false;
         self.follow_ups.continuations.clear();
@@ -2828,7 +3377,8 @@ impl Conversation {
             .try_global::<crate::settings::Preferences>()
             .is_some_and(|p| p.model_controls == "beside");
         let trigger_effort = (!beside).then(|| self.trigger_effort_label()).flatten();
-        let controls = if beside {
+        let trigger_fast = self.trigger_fast(beside);
+        let controls = if beside || self.catalog_loading {
             self.model_controls(cx)
         } else {
             Vec::new()
@@ -2868,6 +3418,7 @@ impl Conversation {
             .children(self.model_list_popover(cx))
             .children(self.orchestration_card(cx))
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
+            .child(self.changes_shelf(window, cx))
             .child(self.background_shelf(window, cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
@@ -2944,8 +3495,10 @@ impl Conversation {
                     .flex_col()
                     .on_mouse_down(
                         MouseButton::Left,
+                        // Keep a focus-tracking ancestor from taking focus back.
                         cx.listener(|this, _, window, cx| {
-                            window.focus(&this.input.focus_handle(cx), cx)
+                            window.focus(&this.input.focus_handle(cx), cx);
+                            window.prevent_default();
                         }),
                     )
                     .child(self.completion.read(cx).composer_probe())
@@ -2955,7 +3508,7 @@ impl Conversation {
                     .child(
                         div()
                             .px_3()
-                            .pt(px(14.))
+                            .pt(px(10.))
                             .pb(px(14.))
                             .child(self.completion.clone()),
                     )
@@ -3032,10 +3585,33 @@ impl Conversation {
                                                         .child(effort),
                                                 )
                                             })
+                                            .when(trigger_fast, |d| {
+                                                d.child(fast_bolt())
+                                            })
                                             .child(icon("chevron-down", 12.)),
                                     )
                                     .children(controls)
-                                    .child(
+                                    .when(Kind::from_id(&self.summary.provider).is_web(), |d| {
+                                        d.child(
+                                            tool_pill("composer-web-chat", format!("{} account", Kind::from_id(&self.summary.provider).label()))
+                                                .aria_description("Open this account for sign-in or account settings. Messages and replies stay in Monocode; local tools are unavailable.")
+                                                .child(icon("login-01", 14.))
+                                                .child(pill_label("Account"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(center) = crate::accounts::get(cx) {
+                                                        let id = this.settings.account.id.clone();
+                                                        center.update(cx, |center, cx| center.begin_auth(
+                                                            Kind::from_id(&this.summary.provider),
+                                                            &id,
+                                                            monocode_core::accounts::AuthAction::SignIn,
+                                                            None,
+                                                            cx,
+                                                        ));
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .when(!Kind::from_id(&self.summary.provider).is_web(), |d| d.child(
                                         tool_pill("composer-access", "Access")
                                             .aria_label(format!(
                                                 "Access, {}",
@@ -3070,7 +3646,7 @@ impl Conversation {
                                             )
                                             .child(pill_label(self.settings.access.label()))
                                             .child(icon("chevron-down", 12.)),
-                                    ),
+                                    )),
                             )
                             .child(self.action(has_value, window, cx)),
                     )
@@ -3146,28 +3722,52 @@ impl Conversation {
         } else {
             self.branch.clone()
         };
-        let ratio = self.context.and_then(|usage| usage.ratio());
-        let show_context = ratio.is_some() || draft;
-        let headline = ratio
-            .map(|r| format!("{:.0}% context used", r * 100.))
-            .unwrap_or_else(|| "No context used yet".into());
-        let detail = self.context.map(|usage| {
-            format!(
-                "{} / {} tokens",
-                monocode_core::context::format_tokens(usage.used),
-                monocode_core::context::format_tokens(usage.window.unwrap_or(0))
-            )
-        });
+        let show_context = !self.is_remote()
+            || self.context.is_some()
+            || draft
+            || self.usage_status(cx).0.is_some();
         div()
             .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(10.))
-            .pt(px(6.))
+            .pt(px(4.))
             .px(px(15.))
             .child(workspace)
+            .when(self.summary.has_messages, |d| {
+                let available = self.can_duplicate(cx);
+                let native = monocode_core::provider::supports_session_fork(Kind::from_id(
+                    &self.summary.provider,
+                ));
+                d.child(
+                    workspace_button(
+                        "composer-fork-session",
+                        "git-branch-2",
+                        "Fork".into(),
+                        available,
+                    )
+                    .debug_selector(|| "composer-fork-session".into())
+                    .aria_label("Fork session")
+                    .aria_description(if !available {
+                        "Finish or stop the current turn and resolve pending work before forking"
+                    } else if native {
+                        "Create an independent provider session from this conversation"
+                    } else {
+                        "Create a new session with copied conversation context"
+                    })
+                    .when(!available, |button| button.opacity(0.4))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if available {
+                            this.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx);
+                        }
+                    })),
+                )
+            })
             .child(self.monitor_button(cx))
-            .when(self.is_omp(), |d| d.child(self.omp_tasks_button(cx)))
+            .child(self.omp_tasks_button(cx))
+            .child(self.tree_button(cx))
+            .child(self.team_button(cx))
             .when_some(branch, |d, branch| {
                 let detached = !new && self.git.as_ref().is_some_and(|s| s.detached);
                 let label = if detached {
@@ -3233,58 +3833,18 @@ impl Conversation {
                                     .truncate()
                                     .text_size(px(11.))
                                     .text_color(content(0.45))
-                                    .child(self.status.clone()),
+                                    .child(self.status.clone())
+                                    .tooltip({
+                                        let status = self.status.clone();
+                                        move |_, cx| {
+                                            cx.new(|_| StatusTooltip(status.clone())).into()
+                                        }
+                                    }),
                             )
                         },
                     )
                     .when(show_context, |d| {
-                        d.child(
-                            div()
-                                .id("context-meter")
-                                .role(Role::Image)
-                                .aria_label(format!(
-                                    "{headline}{}",
-                                    detail
-                                        .as_ref()
-                                        .map(|s| format!(", {s}"))
-                                        .unwrap_or_default()
-                                ))
-                                .child(self.context_anchor.probe())
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.context_hovered = *hovered;
-                                    cx.notify();
-                                }))
-                                .child(crate::context_meter::ring(ratio.unwrap_or(0.)))
-                                .when(self.context_hovered, |d| {
-                                    d.child(
-                                        popover(
-                                            "context-tooltip",
-                                            Anchor::Slot(self.context_anchor.clone()),
-                                        )
-                                        .side(Side::Top)
-                                        .align(Align::End)
-                                        .max_width(240.)
-                                        .padding(10.)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .text_color(content(1.))
-                                                .child(headline)
-                                                .when_some(detail, |d, detail| {
-                                                    d.child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(content(0.5))
-                                                            .child(detail),
-                                                    )
-                                                }),
-                                        ),
-                                    )
-                                }),
-                        )
+                        d.child(self.context_control("context-meter", cx))
                     }),
             )
     }
@@ -3447,13 +4007,58 @@ impl Conversation {
                                 )),
                         )
                     })
+                    .children(self.room_bar(cx))
                     .child(self.composer(window, cx))
                     .when(!docked, |d| {
                         d.child(div().flex_grow(1.).flex_shrink(1.).flex_basis(px(18.)))
                     }),
             )
+            .children(self.inspector_panel(cx))
+            .children(self.image_crop_panel(cx))
             .into_any()
     }
+}
+
+/// For profiling without clicking: with `MONOCODE_PERF_PROMPT=<text>`, the
+/// first chat created switches to Claude and sends that text once, a few
+/// seconds after launch. scripts/perf/frame-run.sh sets it. It only runs
+/// while `MONOCODE_CLAUDE_BINARY` replaces `claude`, so it never reaches a
+/// real provider.
+fn perf_prompt(cx: &mut Context<Conversation>) {
+    static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(prompt) = std::env::var("MONOCODE_PERF_PROMPT")
+        .ok()
+        .filter(|prompt| !prompt.is_empty())
+    else {
+        return;
+    };
+    if std::env::var_os("MONOCODE_CLAUDE_BINARY").is_none()
+        || SENT.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+        this.update(cx, |this, cx| {
+            if this.summary.has_messages {
+                return;
+            }
+            let claude = monocode_core::provider::Kind::Claude.id();
+            if this.summary.provider != claude {
+                this.summary.provider = claude.into();
+                this.summary.provider_id = None;
+                this.model = None;
+                this.completion
+                    .update(cx, |completion, cx| completion.set_provider(claude, cx));
+                this.catalog.clear();
+            }
+            this.launch_prompt(prompt, cx);
+        })
+        .ok();
+    })
+    .detach();
 }
 
 /// The access mode the last composer pick left as the default for new chats.
@@ -3496,6 +4101,229 @@ pub(crate) fn effort_name(value: &str) -> String {
         other => other,
     }
     .into()
+}
+
+async fn load_web_controls(
+    cx: &gpui::AsyncApp,
+    provider: Kind,
+    account: &str,
+    action: &'static str,
+    input: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    async fn call(
+        cx: &gpui::AsyncApp,
+        provider: Kind,
+        account: &str,
+        action: &'static str,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let reply = cx.update(|cx| {
+            crate::web_chat::composer_control(provider, account, action, input.clone(), cx)
+        })?;
+        reply.recv().await.map_err(|e| e.to_string())?
+    }
+    async fn settle(
+        cx: &gpui::AsyncApp,
+        provider: Kind,
+        account: &str,
+    ) -> Result<serde_json::Value, String> {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(180))
+            .await;
+        call(cx, provider, account, "status", &serde_json::json!({})).await
+    }
+    if let Some(expected) = input["expectedUrl"].as_str() {
+        let initial = call(cx, provider, account, "status", &serde_json::json!({})).await?;
+        let current_clean = initial["url"].as_str().unwrap_or("").trim_end_matches('/');
+        let expected_clean = expected.trim_end_matches('/');
+        if current_clean != expected_clean
+            && !(expected_clean == "https://claude.ai/new"
+                && current_clean == "https://claude.ai/new")
+        {
+            let exp = expected.to_string();
+            let acc = account.to_string();
+            cx.update(move |cx| crate::web_chat::navigate(provider, &acc, &exp, cx))?;
+            let started = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let check = call(cx, provider, account, "status", &serde_json::json!({})).await?;
+                let check_url = check["url"].as_str().unwrap_or("").trim_end_matches('/');
+                if check_url == expected_clean && check["editor"] == true {
+                    break;
+                }
+                if started.elapsed() > std::time::Duration::from_secs(8) {
+                    return Err("The website could not open this conversation (the thread may be deleted, expired, or unavailable). Check the website before changing controls.".into());
+                }
+            }
+        }
+    }
+    if provider == Kind::QwenWeb {
+        // Mutate only the explicitly chosen website control, then gather the
+        // current model's choices. Never reuse another model's thinking/tools.
+        if !matches!(
+            action,
+            "open_model_menu" | "open_effort_menu" | "open_tools_menu"
+        ) {
+            let opening = match action {
+                "select_model" => "open_model_menu",
+                "set_effort" => "open_effort_menu",
+                _ => "open_tools_menu",
+            };
+            call(cx, provider, account, opening, &input).await?;
+            settle(cx, provider, account).await?;
+            call(cx, provider, account, action, &input).await?;
+            settle(cx, provider, account).await?;
+        }
+        // Qwen uses separate popovers. Keep only the options observed for
+        // this account and the now-selected model in each current popover.
+        call(cx, provider, account, "open_model_menu", &input).await?;
+        let model_value = settle(cx, provider, account).await?;
+        let models = model_value["controls"]["modelOptions"].clone();
+        let mut efforts = serde_json::Value::Null;
+        if model_value["controls"]["effortMenuAvailable"] == true {
+            call(cx, provider, account, "open_effort_menu", &input).await?;
+            efforts = settle(cx, provider, account).await?["controls"]["effortOptions"].clone();
+        }
+        let mut tools = serde_json::Value::Null;
+        if model_value["controls"]["toolsMenuAvailable"] == true {
+            call(cx, provider, account, "open_tools_menu", &input).await?;
+            tools = settle(cx, provider, account).await?["controls"]["toolOptions"].clone();
+        }
+        let mut value = settle(cx, provider, account).await?;
+        value["controls"]["modelOptions"] = models;
+        value["controls"]["effortOptions"] = efforts;
+        value["controls"]["toolOptions"] = tools;
+        return Ok(value);
+    }
+    call(cx, provider, account, "open_model_menu", &input).await?;
+    let mut value = settle(cx, provider, account).await?;
+    if matches!(
+        action,
+        "open_model_menu" | "open_effort_menu" | "set_effort"
+    ) && value["controls"]["effortMenuAvailable"] == true
+    {
+        call(cx, provider, account, "open_effort_menu", &input).await?;
+        value = settle(cx, provider, account).await?;
+    }
+    if !matches!(action, "open_model_menu" | "open_effort_menu") {
+        call(cx, provider, account, action, &input).await?;
+        value = settle(cx, provider, account).await?;
+    }
+    Ok(value)
+}
+
+fn web_thinking_items(controls: &serde_json::Value) -> Vec<MenuAction> {
+    let mut items = vec![];
+    if controls["thinkingAvailable"] == true {
+        if let Some(enabled) = controls["thinkingEnabled"].as_bool() {
+            items.push(
+                MenuAction::new(format!("web-thinking:{}", !enabled), "Extended thinking")
+                    .checked(enabled),
+            );
+        }
+    }
+    for option in controls["effortOptions"].as_array().into_iter().flatten() {
+        if let Some(label) = option["label"].as_str().filter(|s| !s.trim().is_empty()) {
+            items.push(
+                MenuAction::new(format!("web-effort:{label}"), label.to_owned())
+                    .checked(option["selected"] == true)
+                    .disabled(option["enabled"] == false),
+            );
+        }
+    }
+    items
+}
+
+fn web_model_items(controls: &serde_json::Value) -> Vec<MenuItem> {
+    let current = controls["modelLabel"]
+        .as_str()
+        .unwrap_or("Website selected");
+    let models: Vec<_> = controls["modelOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .map(|name| {
+            MenuAction::new(format!("web-model:{name}"), name.to_owned()).checked(name == current)
+        })
+        .collect();
+    let mut items: Vec<MenuItem> = vec![
+        MenuAction::new("web-models", "Model")
+            .value(current.to_owned())
+            .disabled(models.is_empty())
+            .submenu(models)
+            .into(),
+    ];
+    let thinking = web_thinking_items(controls);
+    if !thinking.is_empty() {
+        let selected = thinking
+            .iter()
+            .find(|item| item.checked)
+            .map(|item| item.label.clone())
+            .unwrap_or_else(|| "Off".into());
+        items.push(
+            MenuAction::new("web-thinking-options", "Thinking")
+                .value(selected)
+                .submenu(thinking)
+                .into(),
+        );
+    }
+    let tools: Vec<_> = controls["toolOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            option["label"].as_str().map(|label| {
+                MenuAction::new(format!("web-tool:{label}"), label.to_owned())
+                    .checked(option["selected"] == true)
+                    .disabled(option["enabled"] == false)
+            })
+        })
+        .collect();
+    if !tools.is_empty() {
+        items.push(
+            MenuAction::new("web-tool-options", "Website tools")
+                .submenu(tools)
+                .into(),
+        );
+    }
+    if let Some(enabled) = controls["toolsEnabled"].as_bool() {
+        items.push(
+            MenuAction::new(format!("web-tools:{}", !enabled), "Tools")
+                .checked(enabled)
+                .into(),
+        );
+    }
+    items
+}
+
+fn web_tool_items(controls: &serde_json::Value) -> Vec<MenuItem> {
+    let mut items = vec![];
+    if let Some(enabled) = controls["toolsEnabled"].as_bool() {
+        items.push(
+            MenuAction::new(format!("web-tools:{}", !enabled), "Tools")
+                .checked(enabled)
+                .into(),
+        );
+    }
+    for option in controls["toolOptions"].as_array().into_iter().flatten() {
+        if let Some(label) = option["label"].as_str().filter(|s| !s.trim().is_empty()) {
+            items.push(
+                MenuAction::new(format!("web-tool:{label}"), label.to_owned())
+                    .checked(option["selected"] == true)
+                    .disabled(option["enabled"] == false)
+                    .into(),
+            );
+        }
+    }
+    if items.is_empty() {
+        items.push(MenuItem::Note(
+            "No website tool controls are available in this mode.".into(),
+        ));
+    }
+    items
 }
 
 fn model_control_toggle(control: &catalog::ModelControl) -> bool {
@@ -3610,7 +4438,7 @@ mod composer_motion_tests {
                     } else {
                         composer.top() + px(1.)
                     };
-                    assert_eq!(field.top() - top, px(14.));
+                    assert_eq!(field.top() - top, px(10.));
                     assert_eq!(toolbar.top() - field.bottom(), px(14.));
                     assert_eq!(field.size.height, px(66.));
                     window
@@ -3761,6 +4589,7 @@ mod composer_motion_tests {
 }
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_room(cx);
         self.restore_goal();
         if self._input_focus.is_none() {
             let focus = self.input.focus_handle(cx);
@@ -3828,6 +4657,22 @@ impl Render for Conversation {
             .relative()
             .capture_action(
                 cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
+                    if this.team.open {
+                        this.team.open = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.inspector.open {
+                        this.close_inspector(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.image_crop.take().is_some() {
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.omp_tasks.open {
                         this.close_omp_tasks(cx);
                         cx.notify();
@@ -3866,8 +4711,17 @@ impl Render for Conversation {
                 )
             })
             .child({
-                let pill = self.git_action_pill(cx);
-                let beside = pill.is_some();
+                let git = self.git_action_pill(cx);
+                let changes = self.changes_pill(cx);
+                let beside = git.is_some() || changes.is_some();
+                let pill = beside.then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(git)
+                        .children(changes)
+                });
                 self.transcript
                     .update(cx, |t, cx| t.set_jump_beside_pill(beside, cx));
                 div()
@@ -3914,6 +4768,7 @@ impl Render for Conversation {
                             .flex_col()
                             .px(px(10.))
                             .pb(px(6.))
+                            .children(self.room_bar(cx))
                             .child({
                                 let composer = self
                                     .composer_motion
@@ -3931,6 +4786,10 @@ impl Render for Conversation {
             .children(self.goal_bar(cx))
             .children(self.monitor_panel(cx))
             .children(self.omp_tasks_panel(cx))
+            .children(self.team_panel(cx))
+            .children(self.tree_panel(cx))
+            .children(self.inspector_panel(cx))
+            .children(self.image_crop_panel(cx))
             .when_some(self.btw.as_ref(), |d, sheet| d.child(sheet.clone()))
             .children(self.remote_plan_reader(cx))
             .into_any()
@@ -3938,7 +4797,8 @@ impl Render for Conversation {
 }
 
 // The composer's `h-6.5` toolbar pills share `bg-selection` and its hover.
-fn tool_pill(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+fn tool_pill(id: &'static str, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
         .role(Role::Button)
@@ -4027,6 +4887,59 @@ fn send_button(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
+// Reuse Monocode's existing secondary button, including its sizing and states.
+pub(super) fn composer_button(
+    id: &'static str,
+    glyph: &'static str,
+    label: SharedString,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    crate::settings::widgets::secondary_button(id, label.clone(), false, !enabled)
+        .h(px(24.))
+        .py_0()
+        .px(px(8.))
+        .text_size(px(12.))
+        .bg(content(0.06))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(glyph, 14.))
+        .child(label)
+}
+// Workspace actions stay quiet beside the branch until the pointer reaches them.
+pub(super) fn workspace_button(
+    id: &'static str,
+    glyph: &'static str,
+    label: SharedString,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(6.))
+        .h(px(24.))
+        .px(px(8.))
+        .rounded_md()
+        .border_1()
+        .border_color(content(0.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .whitespace_nowrap()
+        .text_color(content(0.55))
+        .when(!enabled, |d| d.opacity(0.4))
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(|s| {
+                s.border_color(content(0.1))
+                    .bg(content(0.08))
+                    .text_color(content(1.))
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(glyph, 14.))
+        .child(label)
+}
 // GitPickerTrigger: the quiet `h-6` controls in the bar under the box.
 pub(super) fn bar_trigger(
     id: &'static str,
@@ -4114,6 +5027,294 @@ mod menu_tests {
     use gpui::{TestAppContext, WindowHandle, point};
     use monocode_core::store::Store;
     use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[test]
+    fn web_picker_exposes_only_observed_models_and_thinking_controls() {
+        let rows = web_model_items(&serde_json::json!({
+            "modelLabel":"Sonnet", "modelOptions":["Haiku","Sonnet"],
+            "thinkingAvailable":true,"thinkingEnabled":false,
+            "effortOptions":[{"label":"High","selected":true}]
+        }));
+        let actions: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MenuItem::Action(action) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actions.iter().map(|a| a.label.as_ref()).collect::<Vec<_>>(),
+            ["Model", "Thinking"]
+        );
+        assert_eq!(
+            actions[0]
+                .submenu
+                .iter()
+                .map(|a| (a.id.as_ref(), a.checked))
+                .collect::<Vec<_>>(),
+            [("web-model:Haiku", false), ("web-model:Sonnet", true)]
+        );
+        assert_eq!(
+            actions[1]
+                .submenu
+                .iter()
+                .map(|a| (a.id.as_ref(), a.checked))
+                .collect::<Vec<_>>(),
+            [("web-thinking:true", false), ("web-effort:High", true)]
+        );
+        let empty = web_model_items(&serde_json::json!({}));
+        assert!(empty.iter().all(|row| match row {
+            MenuItem::Action(action) => action.disabled,
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn qwen_picker_preserves_observed_modes_and_tool_availability() {
+        let rows = web_model_items(&serde_json::json!({
+            "modelLabel":"Qwen3.7-Plus", "modelOptions":["Qwen3.7-Plus","Qwen4-Max-Preview","Qwen3.8-Max"],
+            "thinkingAvailable":false,
+            "effortOptions":[{"label":"Auto","selected":true},{"label":"Thinking","selected":false},{"label":"Fast","selected":false}],
+            "toolOptions":[{"label":"Web search","selected":true,"enabled":true},{"label":"Create Video","selected":false,"enabled":false}],
+            "toolsEnabled":true
+        }));
+        let actions: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MenuItem::Action(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions[0].submenu.len(), 3);
+        assert_eq!(
+            actions[1]
+                .submenu
+                .iter()
+                .map(|a| (a.id.as_ref(), a.checked))
+                .collect::<Vec<_>>(),
+            [
+                ("web-effort:Auto", true),
+                ("web-effort:Thinking", false),
+                ("web-effort:Fast", false)
+            ]
+        );
+        assert_eq!(actions[2].submenu[0].id.as_ref(), "web-tool:Web search");
+        assert!(actions[2].submenu[0].checked);
+        assert!(!actions[2].submenu[0].disabled);
+        assert!(actions[2].submenu[1].disabled);
+        assert_eq!(actions[3].id.as_ref(), "web-tools:false");
+        assert!(actions[3].checked);
+    }
+
+    #[gpui::test]
+    fn web_model_and_thinking_rows_fit_and_open_separate_submenus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::popover::bind(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.update(|cx| cx.open_window(gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(point(px(0.),px(0.)),gpui::size(px(480.),px(500.))))),
+            ..Default::default()
+        }, |window,cx| cx.new(|cx| Menu::new("Model and thinking", web_model_items(&serde_json::json!({
+            "modelLabel":"Sonnet 5.5","modelOptions":["Sonnet 5.5","Haiku 5.5"],
+            "effortOptions":[{"label":"Low","selected":false},{"label":"Medium","selected":true},{"label":"High","selected":false}]
+        })), window,cx).width(250.).style(MenuStyle::Settings))).unwrap());
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let models = visual.debug_bounds("menu-action-web-models").unwrap();
+        let thinking = visual
+            .debug_bounds("menu-action-web-thinking-options")
+            .unwrap();
+        assert!(models.bottom() <= thinking.top());
+        assert!(models.size.height >= px(32.) && thinking.size.height >= px(32.));
+        visual.simulate_click(models.center(), Default::default());
+        visual.run_until_parked();
+        let sonnet = visual
+            .debug_bounds("menu-action-web-model:Sonnet 5.5")
+            .unwrap();
+        let haiku = visual
+            .debug_bounds("menu-action-web-model:Haiku 5.5")
+            .unwrap();
+        assert!(sonnet.bottom() <= haiku.top());
+    }
+
+    #[gpui::test]
+    fn model_controls_loading_replaces_stale_controls_until_the_current_result_arrives(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            // Isolate this loader's clock from the home page's ink animation.
+            cx.set_global(crate::settings::Preferences {
+                empty_session: "none".into(),
+                ..Default::default()
+            });
+        });
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.model = Some("selected".into());
+                view.catalog = vec![Model {
+                    id: "selected".into(),
+                    name: "Selected".into(),
+                    alias_target: None,
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                    fast: false,
+                    thinking: false,
+                    default: true,
+                    tiers: Vec::new(),
+                    controls: Vec::new(),
+                    metadata: None,
+                }];
+                view.catalog_epoch = 10;
+                view.catalog_loading = true;
+                view.settings.effort = Some("high".into());
+                assert!(view.trigger_effort_label().is_none());
+                assert!(view.mono_model_options().is_empty());
+                view.menu_choice("thinking", cx);
+                view.menu_choice("fast:on", cx);
+                assert!(view.settings.thinking.is_none() && !view.settings.fast);
+                // Neither an older request nor another provider can end this load.
+                view.finish_catalog(Kind::Claude, 9, Err("old error".into()), cx);
+                view.finish_catalog(Kind::Codex, 10, Ok(Vec::new()), cx);
+                assert!(view.catalog_loading);
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let bounds = visual
+            .debug_bounds("model-controls-loading")
+            .expect("combined picker shows a blank loading box");
+        assert_eq!(bounds.size, gpui::size(px(64.), px(26.)));
+        assert!(visual.debug_bounds("composer-model-effort").is_none());
+        visual.run_until_parked();
+        visual.update(|_, cx| assert!(crate::pulse::running(cx)));
+        window
+            .update(visual, |_, _, cx| {
+                cx.global_mut::<crate::settings::Preferences>()
+                    .model_controls = "beside".into();
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-controls-loading").is_some());
+        window
+            .update(visual, |view, _, cx| {
+                view.finish_catalog(Kind::Claude, 10, Ok(view.catalog.clone()), cx);
+                assert!(!view.catalog_loading);
+                assert_eq!(view.selected_effort(), Some("high"));
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-controls-loading").is_none());
+        window
+            .update(visual, |view, _, _| {
+                assert!(view.mono_ui.setting_anchors[0].get().is_some());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.update(|_, cx| assert!(!crate::pulse::running(cx)));
+    }
+
+    #[gpui::test]
+    fn model_controls_loading_stops_on_failure_or_account_removal_and_respects_reduced_motion(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.catalog_loading = true;
+                view.catalog_epoch = 5;
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-controls-loading").is_some());
+        visual.update(|_, cx| assert!(!crate::pulse::running(cx)));
+        window
+            .update(visual, |view, _, cx| {
+                view.finish_catalog(Kind::Claude, 5, Err("offline".into()), cx);
+                assert!(!view.catalog_loading);
+                assert!(view.model_controls(cx).is_empty());
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-controls-loading").is_none());
+        window
+            .update(visual, |view, _, cx| {
+                view.catalog_loading = true;
+                view.catalog_epoch = 6;
+                view.account_unavailable(cx);
+                view.finish_catalog(Kind::Claude, 6, Ok(Vec::new()), cx);
+                assert!(!view.catalog_loading);
+                assert!(view.model_controls(cx).is_empty());
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-controls-loading").is_none());
+    }
+
+    #[gpui::test]
+    fn unsupported_or_unknown_model_controls_are_hidden_and_stale_actions_are_ignored(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.model = Some("limited".into());
+                view.settings.effort = Some("max".into());
+                view.catalog = vec![Model {
+                    id: "limited".into(),
+                    name: "Limited".into(),
+                    alias_target: None,
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                    fast: false,
+                    thinking: false,
+                    default: true,
+                    tiers: Vec::new(),
+                    controls: Vec::new(),
+                    metadata: None,
+                }];
+                assert_eq!(view.trigger_effort_label().as_deref(), Some("Low"));
+                let labels = view
+                    .mono_model_options()
+                    .iter()
+                    .filter_map(|item| {
+                        if let MenuItem::Action(a) = item {
+                            Some(a.id.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                assert!(!labels.contains("fast") && !labels.contains("thinking"));
+                view.menu_choice("effort:max", cx);
+                assert_eq!(view.selected_effort(), Some("low"));
+                view.menu_choice("fast:on", cx);
+                view.menu_choice("thinking", cx);
+                view.menu_choice("tier:ultrafast", cx);
+                assert!(
+                    !view.settings.fast
+                        && view.settings.thinking.is_none()
+                        && view.settings.service_tier.is_none()
+                );
+                view.menu_choice("effort:high", cx);
+                assert_eq!(view.selected_effort(), Some("high"));
+                view.catalog.clear();
+                assert!(view.trigger_effort_label().is_none());
+                assert!(view.mono_model_options().is_empty());
+            })
+            .unwrap();
+    }
     #[gpui::test]
     fn combined_picker_paints_effort_and_beside_mode_moves_it_to_its_own_control(
         cx: &mut TestAppContext,
@@ -4179,7 +5380,7 @@ mod menu_tests {
                 view.settings.effort = Some("xhigh".into());
                 view.catalog.clear();
                 assert_eq!(view.model_label(), "GPT-6.1-Sol");
-                assert_eq!(view.trigger_effort_label().as_deref(), Some("Extra High"));
+                assert!(view.trigger_effort_label().is_none());
                 view.catalog.push(Model {
                     metadata: None,
                     alias_target: None,
@@ -4433,6 +5634,56 @@ mod menu_tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    fn browser_context_keeps_drafts_and_rejects_changed_project_or_attachments(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |chat, _, cx| {
+                chat.input
+                    .update(cx, |input, cx| input.set_text("Existing draft".into(), cx));
+                assert!(chat.external_context_attachments(cx).is_err());
+                chat.loaded = true;
+                let attachments = chat.external_context_attachments(cx).unwrap();
+                chat.accept_external_context(
+                    "/work/monocode",
+                    &attachments,
+                    "Selected browser element",
+                    vec![],
+                    cx,
+                )
+                .unwrap();
+                assert_eq!(
+                    chat.input.read(cx).content.as_ref(),
+                    "Existing draft\n\nSelected browser element"
+                );
+                let draft = chat.input.read(cx).content.clone();
+                assert!(
+                    chat.accept_external_context(
+                        "/another-project",
+                        &attachments,
+                        "Wrong project",
+                        vec![],
+                        cx
+                    )
+                    .is_err()
+                );
+                chat.attachments.push("/fixture/added.png".into());
+                assert!(
+                    chat.accept_external_context(
+                        "/work/monocode",
+                        &attachments,
+                        "Stale attachments",
+                        vec![],
+                        cx
+                    )
+                    .is_err()
+                );
+                assert_eq!(chat.input.read(cx).content, draft);
+            })
+            .unwrap();
+    }
     fn conversation(cx: &mut TestAppContext) -> WindowHandle<Conversation> {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("claude", "/work/monocode").unwrap();
@@ -4872,4 +6123,29 @@ mod menu_tests {
             .unwrap();
         assert!(input_focused(window, cx));
     }
+}
+
+/// Provider errors remain readable when the compact composer line truncates.
+struct StatusTooltip(String);
+impl Render for StatusTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .max_w(px(480.))
+            .bg(floating_fill())
+            .border_1()
+            .border_color(content(0.12))
+            .text_size(px(11.))
+            .text_color(content(0.85))
+            .child(self.0.clone())
+    }
+}
+
+/// The amber bolt the model trigger carries while fast mode is on.
+pub(crate) fn fast_bolt() -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .child(icon("zap", 12.).text_color(gpui::rgb(0xfbbf24)))
 }

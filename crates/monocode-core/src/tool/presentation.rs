@@ -209,12 +209,12 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         .filter(|s| !s.is_empty());
     let mut shown = ToolPresentation {
         action: match name.as_str() {
-            "read" => "Read",
+            "read" | "reading a page" | "read page" | "read_page" => "Read",
             "write" => "Write",
             "edit" | "filechange" => "Edit",
             "grep" => "Find",
             "glob" => "List",
-            "websearch" => "Search",
+            "websearch" | "web search" | "web_search" => "Search",
             _ => "",
         }
         .into(),
@@ -326,7 +326,14 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
     }
     if shown.target.is_empty() {
         shown.target = path.or(query).unwrap_or_else(|| {
-            if title != call.name {
+            if !call.output.trim().is_empty()
+                && call
+                    .display
+                    .as_ref()
+                    .is_some_and(|d| d["source"] == "rendered Claude Web activity")
+            {
+                call.output.clone()
+            } else if title != call.name {
                 title
             } else if input.is_object() {
                 String::new()
@@ -334,6 +341,12 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
                 call.input.clone()
             }
         });
+    }
+    if matches!(shown.action.as_str(), "Read" | "Write" | "Edit" | "List")
+        && shown.file_path.is_none()
+        && !shown.target.is_empty()
+    {
+        shown.file_path = Some(shown.target.clone());
     }
     shown.target = shown.target.lines().next().unwrap_or("").into();
     shown
@@ -1098,5 +1111,22 @@ mod visual_tests {
             (shown.action.as_str(), shown.target.as_str()),
             ("Drew", "Stars per week")
         );
+    }
+    #[test]
+    fn web_search_and_page_reading_tools_present_their_action_and_targets() {
+        let mut search = ToolCall::new("search-1", "Web search");
+        search.output = "GPUI official documentation".into();
+        search.display = Some(serde_json::json!({"source":"rendered Claude Web activity"}));
+        let shown = search.presentation();
+        assert_eq!(shown.action, "Search");
+        assert_eq!(shown.target, "GPUI official documentation");
+
+        let mut read = ToolCall::new("read-1", "Reading a page");
+        read.output = "https://www.gpui.rs/".into();
+        read.display = search.display.clone();
+        let shown = read.presentation();
+        assert_eq!(shown.action, "Read");
+        assert_eq!(shown.target, "https://www.gpui.rs/");
+        assert_eq!(shown.file_path.as_deref(), Some("https://www.gpui.rs/"));
     }
 }

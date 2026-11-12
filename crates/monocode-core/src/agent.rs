@@ -88,6 +88,12 @@ impl AccessMode {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Explicit per-session OMP prompt-cache warming mode. Never starts inference by itself.
+    pub cache_warming: Option<String>,
+    #[serde(skip)]
+    pub diagnostics: Option<crate::diagnostics::RunContext>,
+    #[serde(skip)]
+    pub supplied_context: Vec<crate::diagnostics::ContextSource>,
     /// Exact imported provider binding; never silently fall back to a new chat.
     pub external_session: Option<crate::session_discovery::Binding>,
     /// Copied-context sessions send this once, until a new binding is saved.
@@ -100,6 +106,9 @@ pub struct Settings {
     /// Application-owned goal continuation; providers must not start a second driver.
     #[serde(skip)]
     pub local_goal_id: Option<String>,
+    /// Explicit, transport-only native goal action. Never restored from settings.
+    #[serde(skip)]
+    pub native_goal: Option<crate::provider::NativeGoalAction>,
     pub account: crate::accounts::Profile,
     pub usage_limit: Option<crate::usage::Limit>,
     /// Isolated background text jobs; never persisted as conversation settings.
@@ -211,6 +220,8 @@ pub struct TurnMetrics {
     pub cache_read_tokens: u64,
     #[serde(alias = "cacheWriteTokens")]
     pub cache_write_tokens: u64,
+    /// Reasoning or unclassified tokens reported outside the named categories.
+    pub other_tokens: u64,
     #[serde(alias = "cacheHitPercent")]
     pub cache_hit_percent: Option<f64>,
 }
@@ -220,6 +231,7 @@ impl TurnMetrics {
             || self.output_tokens > 0
             || self.cache_read_tokens > 0
             || self.cache_write_tokens > 0
+            || self.other_tokens > 0
             || self.cache_hit_percent.is_some()
     }
 }

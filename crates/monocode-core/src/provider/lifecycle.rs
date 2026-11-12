@@ -2,6 +2,55 @@
 use super::*;
 static CONTROL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A provider retry is progress through recovery, not a recovered response.
+/// Give each advancing attempt time to connect, but bound both stalls and the
+/// complete recovery episode. Duplicate notices cannot keep a turn busy forever.
+pub(super) struct CodexReconnect {
+    pub(super) started: Instant,
+    pub(super) advanced: Instant,
+    attempt: u32,
+    message: String,
+}
+impl CodexReconnect {
+    pub(super) fn new(message: &str) -> Self {
+        Self {
+            started: Instant::now(),
+            advanced: Instant::now(),
+            attempt: 0,
+            message: message.into(),
+        }
+    }
+    pub(super) fn update(&mut self, message: &str) {
+        // The app-server emits "Reconnecting... N/M". Ignore arbitrary digits
+        // in error details and never renew for duplicate or regressing attempts.
+        let attempt = message
+            .strip_prefix("Reconnecting")
+            .and_then(|s| s.trim_start_matches(['.', '…', ' ']).split_once('/'))
+            .and_then(|(n, total)| {
+                Some((n.parse::<u32>().ok()?, total.trim().parse::<u32>().ok()?))
+            })
+            .filter(|(n, total)| *n > 0 && n <= total);
+        if let Some((attempt, _)) = attempt.filter(|(n, _)| *n > self.attempt) {
+            self.attempt = attempt;
+            self.advanced = Instant::now();
+        }
+        self.message = message.into();
+    }
+    fn timeout(&self) -> Option<String> {
+        let reason = if self.started.elapsed() >= Duration::from_secs(15 * 60) {
+            "Codex connection recovery exceeded 15 minutes"
+        } else if self.advanced.elapsed() >= Duration::from_secs(5 * 60) {
+            "Codex connection recovery made no progress for 5 minutes"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{reason}. Your conversation is saved. Send a message to continue in this thread. Last provider status: {}",
+            self.message
+        ))
+    }
+}
+
 impl Protocol {
     pub(super) fn codex_elicitation(
         &mut self,
@@ -41,7 +90,12 @@ impl Protocol {
         if self.claude_prompt_sent {
             return Ok(());
         }
-        let prompt = if self.request.settings.effort.as_deref() == Some("ultrathink") {
+        if self.request.settings.native_goal.is_some() && !self.goal.checked {
+            return Ok(());
+        }
+        let prompt = if let Some(action) = &self.request.settings.native_goal {
+            action.claude_command()
+        } else if self.request.settings.effort.as_deref() == Some("ultrathink") {
             if self.request.prompt.is_empty() {
                 "Ultrathink:".into()
             } else {
@@ -65,6 +119,15 @@ impl Protocol {
         started: Instant,
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
+        // Never time out ordinary thinking, tool execution or approval waits.
+        if let Some(error) = self
+            .codex_reconnect
+            .as_ref()
+            .and_then(CodexReconnect::timeout)
+        {
+            return Err(error);
+        }
+        self.native_goal_tick()?;
         let mut events = self.expire_questions(stdin)?;
         if self.request.kind.is_acp() {
             events.extend(self.acp_tick(stdin)?);
@@ -74,6 +137,12 @@ impl Protocol {
             // The desktop adapter proceeds after eight seconds even when older
             // CLIs never acknowledge the initialize control request.
             if !self.claude_prompt_sent && started.elapsed() >= Duration::from_secs(8) {
+                if self.request.settings.native_goal.is_some() && !self.goal.checked {
+                    return Err(
+                        "Claude did not advertise native goal commands; no goal command was sent"
+                            .into(),
+                    );
+                }
                 self.claude_prompt(stdin)?;
             }
             self.sync_background(&mut events);
@@ -99,6 +168,12 @@ impl Protocol {
         self.interrupt_id = Some(interrupt_id.clone());
         match self.request.kind {
             Kind::Codex => {
+                if self.request.settings.native_goal.is_some() {
+                    write_json(
+                        stdin,
+                        json!({"id":"native-goal-stop","method":"thread/goal/set","params":{"threadId":self.request.provider_id,"status":"paused","origin":"user"}}),
+                    )?;
+                }
                 self.approvals.clear();
                 self.questions.clear();
                 if let (Some(thread), Some(turn)) = (&self.request.provider_id, &self.active_turn) {
@@ -108,7 +183,7 @@ impl Protocol {
                     )?;
                     return Ok(true);
                 }
-                Ok(false)
+                Ok(self.request.settings.native_goal.is_some())
             }
             Kind::Claude => {
                 // Deny outstanding permissions and skip questions before interrupt,

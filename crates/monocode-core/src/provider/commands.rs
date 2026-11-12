@@ -50,6 +50,9 @@ pub fn prepare_prompt(
     attachments: &[PathBuf],
 ) -> Result<String, String> {
     let text = native_prompt(kind, text);
+    if kind.is_web() {
+        return crate::composer::prepare_web_prompt(&text, cwd, attachments);
+    }
     if matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/') {
         crate::composer::validate_attachments(attachments)?;
         return Ok(text);
@@ -140,7 +143,7 @@ pub fn supports_compact(kind: Kind) -> bool {
 pub fn compact(
     mut request: Request,
     cancel: Arc<AtomicBool>,
-    emit: impl FnMut(Vec<Event>) -> Result<(), String>,
+    mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<(), String> {
     if !supports_compact(request.kind) {
         return Err(format!(
@@ -153,11 +156,23 @@ pub fn compact(
     }
     request.prompt = "/compact".into();
     request.settings.attachments.clear();
-    run_operation(request, cancel, None, false, true, false, emit).map(|_| ())
+    let mut trace = crate::diagnostics::RequestTrace::start(&request);
+    let result = run_operation(request, cancel, None, false, true, false, |events| {
+        if let Some(trace) = &mut trace {
+            trace.observe(&events);
+        }
+        emit(events)
+    })
+    .map(|_| ());
+    if let Some(trace) = trace {
+        trace.finish(&result);
+    }
+    result
 }
 
 /// Pi-family command discovery is an isolated no-session RPC, matching
 /// piSkills.ts. It never submits an empty prompt or resumes the main session.
+/// Browser-backed providers have no CLI command catalog to probe.
 pub fn discover_commands(
     mut request: Request,
     cancel: Arc<AtomicBool>,
@@ -205,6 +220,23 @@ impl Protocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_command_discovery_never_contacts_a_transport_or_cli() {
+        let commands = discover_commands(
+            Request {
+                kind: Kind::ClaudeWeb,
+                binary: "/not-a-browser".into(),
+                cwd: "/missing-project".into(),
+                prompt: "Do not submit this prompt".into(),
+                provider_id: Some("https://claude.ai/chat/existing".into()),
+                model: None,
+                settings: Settings::default(),
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(commands.is_empty());
+    }
     #[test]
     fn native_escape_only_rewrites_reserved_leading_commands() {
         assert_eq!(
@@ -308,7 +340,7 @@ mod tests {
             let mut output = Vec::new();
             protocol
                 .frame(
-                    json!({"type":"response","id":"native-state","success":true,"data":{}}),
+                    json!({"type":"response","id":"native-state","success":true,"data":{"sessionId":"session"}}),
                     &mut output,
                 )
                 .unwrap();

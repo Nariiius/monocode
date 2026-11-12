@@ -15,9 +15,26 @@ impl Interjection {
     pub fn label(&self) -> &str {
         match self.custom_type.as_str() {
             "advisor" => "Advisor",
+            "async-result" => "Background result",
+            "warning" => "Warning",
+            "configWarning" => "Configuration warning",
+            "deprecationNotice" => "Deprecation notice",
+            "model-rerouted" => "Model changed",
+            "provider-status" => "Provider notice",
             "custom" => "Notice",
             label => label,
         }
+    }
+    /// A display-only projection. Keep the provider's exact payload in storage.
+    pub fn display_text(&self) -> &str {
+        if self.custom_type == "async-result" {
+            let body = self.text.trim();
+            if let Some(body) = body.strip_prefix("<system-notice>") {
+                let body = body.trim();
+                return body.strip_suffix("</system-notice>").unwrap_or(body).trim();
+            }
+        }
+        &self.text
     }
 }
 

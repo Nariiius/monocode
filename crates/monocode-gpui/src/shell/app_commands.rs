@@ -391,6 +391,9 @@ impl Shell {
                         store.title(summary.id,&title)?;summary.title=title;
                         store.configure_agent(summary.id,kind.id(),&settings)?;
                         store.save_started_link(summary.id,caller)?;
+                        if input["notifyOnComplete"] == true {
+                            store.watch_team_session(caller, summary.id, &request)?;
+                        }
                         store.prepare_app_prompt(summary.id,&request,&prompt)?;
                         summary.has_messages=true;
                     }
@@ -494,6 +497,21 @@ impl Shell {
                                 match app::prompt(&input) {
                                     Err(e) => Err(e),
                                     Ok(prompt) => {
+                                        if action == "sessions.send"
+                                            && input["notifyOnComplete"] == true
+                                        {
+                                            let watched = locked(&self.store).and_then(|store| {
+                                                store.watch_team_session(
+                                                    call.session,
+                                                    id,
+                                                    &call.request_id,
+                                                )
+                                            });
+                                            if let Err(error) = watched {
+                                                self.finish_app_call(call, Err(error), cx);
+                                                return;
+                                            }
+                                        }
                                         view.update(cx, |v, cx| {
                                             if action == "sessions.draft" {
                                                 v.save_app_draft(prompt, cx)

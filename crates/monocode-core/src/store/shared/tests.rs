@@ -159,6 +159,23 @@ fn desktop_habit_reports_are_dated_by_their_run() {
 }
 
 #[test]
+fn codex_edit_without_receipts_counts_archived_turns_before_provider_verification() {
+    let mut store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let (id, _, _) = indexed_mono(&mut store, 25);
+    store.provider_id(id, "saved-thread").unwrap();
+    let window = store.load(id).unwrap();
+    assert!(store.history_before(id).unwrap().is_some());
+    let edit = store
+        .prepare_edit_last_turn(id, &window.rows, None)
+        .unwrap();
+    let target = store.edit_rewind_target(id, &edit).unwrap();
+    assert_eq!(target.user_index, 24);
+    assert_eq!(target.user_count, 25);
+    assert_eq!(target.prompt, "Question 24");
+    assert_eq!(store.load(id).unwrap().rows, window.rows);
+}
+
+#[test]
 fn a_long_indexed_mono_opens_on_its_newest_turns_and_pages_older_ones() {
     let mut store = Store::open_monocode(Path::new(":memory:")).unwrap();
     let (id, _, blocks) = indexed_mono(&mut store, 25);
@@ -1248,4 +1265,17 @@ fn a_steer_with_an_earlier_turns_start_still_joins_the_running_turn() {
     .unwrap();
     assert_eq!(turns[&5].joined_turn, Some(3));
     assert_eq!(turns[&5].started_at, None);
+}
+
+#[test]
+fn context_estimate_provenance_survives_shared_storage() {
+    let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let id = store.create("claude-web", "/project").unwrap().id;
+    let usage = crate::context::Usage {
+        used: 1234,
+        window: None,
+        estimated: true,
+    };
+    store.save_context_usage(id, &usage).unwrap();
+    assert_eq!(store.context_usage(id).unwrap(), Some(usage));
 }

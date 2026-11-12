@@ -15,6 +15,7 @@ fn update(status: impl Into<String>, finished: bool) -> Update {
     Update {
         worktree_cwd: None,
         commands: None,
+        native_goal: None,
         provider_turn_id: None,
         turn_ready: false,
         follow_up_delivered: vec![],

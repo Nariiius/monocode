@@ -362,10 +362,11 @@ impl Shell {
     }
 
     fn session_menu_ids(&self, id: i64, cx: &App) -> Vec<i64> {
-        if !self.selected_sessions.contains(&id) {
+        let visible = self.sidebar_session_ids(cx);
+        if !self.selected_sessions.contains(&id) || !visible.contains(&id) {
             return vec![id];
         }
-        self.sidebar_session_ids(cx)
+        visible
             .into_iter()
             .filter(|id| self.selected_sessions.contains(id))
             .collect()
@@ -440,6 +441,14 @@ impl Shell {
             items.push(MenuItem::Separator);
         }
         items.push(MenuAction::new("pin", if all_pinned { "Unpin" } else { "Pin" }).into());
+        let all_stashed = ids
+            .iter()
+            .all(|id| self.workspace.stashed_sessions.contains(id));
+        items.push(
+            MenuAction::new("stash", if all_stashed { "Unstash" } else { "Stash" })
+                .disabled(all_archived && !all_stashed)
+                .into(),
+        );
         if !multiple {
             items.extend([
                 MenuAction::new("rename", "Rename").shortcut("F2").into(),
@@ -470,9 +479,9 @@ impl Shell {
             let label =
                 if monocode_core::provider::supports_session_fork(Kind::from_id(&summary.provider))
                 {
-                    "Duplicate session"
+                    "Fork session"
                 } else {
-                    "Duplicate session (copied context)"
+                    "Fork session (copied context)"
                 };
             items.push(
                 MenuAction::new("duplicate-session", label)
@@ -481,7 +490,7 @@ impl Shell {
             );
             if monocode_core::provider::supports_session_fork(Kind::from_id(&summary.provider)) {
                 items.push(
-                    MenuAction::new("duplicate-session-context", "Duplicate with copied context")
+                    MenuAction::new("duplicate-session-context", "Fork with copied context")
                         .disabled(blocked)
                         .into(),
                 );
@@ -550,6 +559,7 @@ impl Shell {
         let summary = self.session_metadata(id, cx).summary.clone();
         let ids = self.session_menu_ids(id, cx);
         match action {
+            "stash" => self.toggle_stashed_sessions(&ids, cx),
             "duplicate-session" | "duplicate-session-context" => {
                 self.open(id, window, cx);
                 if let Some(view) = self.ensure_session(id, cx) {
@@ -798,6 +808,16 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self
+            .workspace
+            .terminal_panes
+            .iter()
+            .any(|(pane, t)| t.owner == id && self.workspace.tab_of(*pane).is_some())
+        {
+            self.error = Some("Close this session's terminal panes before deleting it".into());
+            cx.notify();
+            return;
+        }
         if !self.session_summaries.contains_key(&id) || !self.deleting.insert(id) {
             return;
         }
@@ -866,6 +886,7 @@ impl Shell {
         self.order.retain(|s| *s != id);
         self.busy_sessions.remove(&id);
         self.unseen_finished.remove(&id);
+        self.remove_from_stash(id, cx);
         self.selected_sessions.remove(&id);
         self.reminders.retain(|r| r.session_id != id);
         self.workspace.project_focus.retain(|_, s| *s != id);
@@ -955,9 +976,7 @@ impl Shell {
         if commit && !name.is_empty() {
             match renaming.target {
                 RenameTarget::Session(id) => {
-                    if self.session_summaries.contains_key(&id)
-                        && self.session_metadata(id, cx).summary.title != name
-                    {
+                    if self.session_summaries.contains_key(&id) {
                         if let Some(summary) = self.session_summaries.get_mut(&id) {
                             summary.title = name.clone();
                         }
@@ -1917,6 +1936,29 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui::test]
+    fn stashed_context_menus_keep_normal_selection_but_scope_cross_project_shelf_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, stashed, other) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.toggle_stashed_sessions(&[stashed], cx);
+                shell.selected_sessions = HashSet::from([stashed, other]);
+                shell.workspace.project = shell.session_metadata(other, cx).summary.cwd.clone();
+                assert_eq!(shell.session_menu_ids(stashed, cx), vec![stashed]);
+                let project = shell.session_metadata(stashed, cx).summary.cwd.clone();
+                shell.sessions[&other].update(cx, |chat, _| {
+                    chat.summary.cwd = project.clone();
+                    chat.summary.has_messages = true;
+                });
+                shell.workspace.project = project;
+                let normal = shell.sidebar_session_ids(cx);
+                assert!(normal.contains(&stashed) && normal.contains(&other));
+                assert_eq!(shell.session_menu_ids(stashed, cx), normal);
+            })
+            .unwrap();
+    }
     use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 
     fn setup(cx: &mut TestAppContext) -> (WindowHandle<Shell>, i64, i64) {
@@ -2091,10 +2133,10 @@ mod tests {
         assert!((options.center().x - mono.center().x).abs() <= px(1.));
         assert!((options.center().x - filter.center().x).abs() <= px(1.));
         let project = visual.debug_bounds("sidebar-project-button").unwrap();
-        let search = visual.debug_bounds("sidebar-search-field").unwrap();
-        assert_eq!(project.left(), search.left());
+        let search = visual.debug_bounds("sidebar-search-button").unwrap();
         assert_eq!(project.size.height, px(28.));
-        assert!(project.right() < options.left());
+        assert!(project.right() < search.left());
+        assert!(search.right() <= options.left());
     }
 
     #[gpui::test]

@@ -12,6 +12,9 @@ impl Shell {
     }
     pub(super) fn session_working_copy<'a>(&'a self, id: i64, cx: &'a App) -> &'a str {
         let id = self.workspace.session_for_pane(id);
+        if self.workspace.mono_panes.contains_key(&id) {
+            return self.working_copy();
+        }
         let session = self.session_metadata(id, cx);
         self.session_worktrees
             .get(&id)

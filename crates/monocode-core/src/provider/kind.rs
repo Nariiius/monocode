@@ -3,6 +3,8 @@
 pub enum Kind {
     Codex,
     Claude,
+    ClaudeWeb,
+    QwenWeb,
     Cursor,
     Grok,
     OpenCode,
@@ -12,9 +14,11 @@ pub enum Kind {
     Fx,
     Hermes,
     Devin,
+    Freebuff,
+    Kiro,
 }
 impl Kind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::Claude,
         Self::Codex,
         Self::Cursor,
@@ -26,11 +30,17 @@ impl Kind {
         Self::Hermes,
         Self::Antigravity,
         Self::Devin,
+        Self::Freebuff,
+        Self::Kiro,
+        Self::ClaudeWeb,
+        Self::QwenWeb,
     ];
     pub fn id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::ClaudeWeb => "claude-web",
+            Self::QwenWeb => "qwen-web",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
@@ -40,12 +50,16 @@ impl Kind {
             Self::Fx => "fx",
             Self::Hermes => "hermes",
             Self::Devin => "devin",
+            Self::Freebuff => "freebuff",
+            Self::Kiro => "kiro",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
+            Self::ClaudeWeb => "Claude Web",
+            Self::QwenWeb => "Qwen Web",
             Self::Cursor => "Cursor",
             Self::Grok => "Grok Build",
             Self::OpenCode => "OpenCode",
@@ -55,6 +69,8 @@ impl Kind {
             Self::Fx => "fx",
             Self::Hermes => "Hermes Agent",
             Self::Devin => "Devin",
+            Self::Freebuff => "Freebuff",
+            Self::Kiro => "Kiro",
         }
     }
     pub fn parse(id: &str) -> Option<Self> {
@@ -66,6 +82,7 @@ impl Kind {
     pub fn binary_name(self) -> &'static str {
         match self {
             Self::Cursor => "cursor-agent",
+            Self::Kiro => "kiro-cli",
             Self::Antigravity => "agy_acp_server.par",
             _ => self.id(),
         }
@@ -83,20 +100,43 @@ impl Kind {
             _ => &[],
         }
     }
+    pub fn is_web(self) -> bool {
+        matches!(self, Self::ClaudeWeb | Self::QwenWeb)
+    }
     pub fn is_acp(self) -> bool {
-        !matches!(self, Self::Codex | Self::Claude | Self::Pi | Self::Omp)
+        !matches!(
+            self,
+            Self::Codex
+                | Self::Claude
+                | Self::ClaudeWeb
+                | Self::QwenWeb
+                | Self::Pi
+                | Self::Omp
+                | Self::Freebuff
+        )
     }
     pub fn is_pi(self) -> bool {
         matches!(self, Self::Pi | Self::Omp)
     }
     pub fn subscription_usage(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(
+            self,
+            Self::Codex
+                | Self::Claude
+                | Self::Omp
+                | Self::Pi
+                | Self::Kiro
+                | Self::Cursor
+                | Self::Freebuff
+        )
     }
     /// The name shown when the binary is missing, matching the React harness map.
     fn install_name(self) -> &'static str {
         match self {
             Self::Codex => "Codex CLI",
             Self::Claude => "Claude Code CLI",
+            Self::ClaudeWeb => "Claude Web",
+            Self::QwenWeb => "Qwen Web",
             Self::Cursor => "Cursor CLI",
             Self::Grok => "Grok Build CLI",
             Self::OpenCode => "OpenCode CLI",
@@ -106,6 +146,8 @@ impl Kind {
             Self::Fx => "fx CLI",
             Self::Hermes => "Hermes Agent CLI",
             Self::Devin => "Devin CLI",
+            Self::Freebuff => "Freebuff CLI",
+            Self::Kiro => "Kiro CLI",
         }
     }
     /// The install command React shows in its hint, when it has one.
@@ -122,12 +164,26 @@ impl Kind {
             Self::Devin => Some("irm https://static.devin.ai/cli/setup.ps1 | iex"),
             #[cfg(not(windows))]
             Self::Devin => Some("curl -fsSL https://cli.devin.ai/install.sh | bash"),
-            Self::Codex | Self::Claude | Self::Cursor | Self::OpenCode | Self::Antigravity => None,
+            Self::Freebuff => Some("npm install -g freebuff"),
+            Self::Kiro => Some("curl -fsSL https://cli.kiro.dev/install | bash"),
+            Self::Codex
+            | Self::Claude
+            | Self::ClaudeWeb
+            | Self::QwenWeb
+            | Self::Cursor
+            | Self::OpenCode
+            | Self::Antigravity => None,
         }
     }
     /// The same "not found" copy React uses. React only checks that a binary
     /// exists, so the hint never mentions signing in.
     pub fn unavailable_hint(self) -> String {
+        if self.is_web() {
+            return format!(
+                "{} uses Monocode's embedded browser. Open its account to sign in.",
+                self.label()
+            );
+        }
         let name = self.install_name();
         match self.install_command() {
             Some(install) => format!(
@@ -152,6 +208,15 @@ mod tests {
         }
         assert_eq!(Kind::parse("unknown"), None);
         assert_eq!(Kind::Cursor.binary_name(), "cursor-agent");
+    }
+    #[test]
+    fn web_chat_does_not_advertise_cli_or_subscription_capabilities() {
+        assert!(!Kind::ClaudeWeb.is_acp());
+        assert!(!Kind::ClaudeWeb.is_pi());
+        assert!(!Kind::ClaudeWeb.subscription_usage());
+        assert!(Kind::ClaudeWeb
+            .unavailable_hint()
+            .contains("embedded browser"));
     }
     #[test]
     fn unavailable_hint_matches_the_react_copy() {

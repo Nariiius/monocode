@@ -544,6 +544,7 @@ impl State {
         }
         let tokens = &info["tokens"];
         let metrics = TurnMetrics {
+            other_tokens: 0,
             input_tokens: tokens["input"].as_u64().unwrap_or(0),
             output_tokens: tokens["output"].as_u64().unwrap_or(0)
                 + tokens["reasoning"].as_u64().unwrap_or(0),

@@ -1,7 +1,9 @@
 // Navigation and frame style are independent. The original layout adds a
 // project rail beside the sessions sidebar. The new layout keeps one sidebar
 // and offers either an inset rounded card or the existing full-height boxy frame.
-use super::{CORNER_BUTTONS_WIDTH, CORNER_CONTROL_GAP, Shell, titlebar_drag_area};
+use super::{
+    APP_TOOL_BUTTONS_WIDTH, CORNER_BUTTONS_WIDTH, CORNER_CONTROL_GAP, Shell, titlebar_drag_area,
+};
 use crate::{
     popover::{Anchor, popover},
     project_tabs::{TabReveal, tab_button},
@@ -374,8 +376,6 @@ impl Shell {
             && self.classic_surface_open(cx);
         let tab_bar = if spans_window || (original && self.search_page()) {
             None
-        } else if original && self.app_view_open() {
-            Some(self.titlebar_controls_space(self.classic_app_surface_header(cx), window))
         } else if original && self.mono_active(cx) {
             let bar = self.classic_mono_header(cx);
             Some(self.titlebar_controls_space(bar, window))
@@ -384,7 +384,10 @@ impl Shell {
         };
         let show_navigation = !spans_window;
         let navigation = show_navigation.then(|| self.navigation(cx));
-        let corner = (self.settings.is_none() && !original).then(|| self.panel_toggle(window, cx));
+        let corner = self
+            .settings
+            .is_none()
+            .then(|| self.panel_toggle(window, cx));
         let body = div()
             .flex_1()
             .min_h_0()
@@ -511,23 +514,24 @@ impl Shell {
     pub(super) fn corner_room(&self, cx: &gpui::App) -> f32 {
         // Client-drawn window controls hold the corner's right end.
         let controls = self.window_controls;
-        if self.workspace.classic_layout && !self.mono_active(cx) {
-            return controls;
+        if self.workspace.classic_layout {
+            return APP_TOOL_BUTTONS_WIDTH + 12. + controls;
         }
         if self.mono_active(cx) {
             return if self.corner_tabs_shown() {
-                let minimum = if self.right_panel_width() >= 312. + controls {
-                    312.
-                } else {
-                    252.
-                };
+                let minimum =
+                    if self.right_panel_width() >= 312. + APP_TOOL_BUTTONS_WIDTH + controls {
+                        312. + APP_TOOL_BUTTONS_WIDTH
+                    } else {
+                        252. + APP_TOOL_BUTTONS_WIDTH
+                    };
                 self.right_drawn.max(minimum + controls)
             } else {
                 6. + CORNER_BUTTONS_WIDTH + 12. + controls
             };
         }
         if !self.git.read(cx).available() {
-            return 6. + 24. + 12. + controls;
+            return 6. + 24. + APP_TOOL_BUTTONS_WIDTH + 12. + controls;
         }
         // The toggle and the compact tool tabs, including the open label's padding.
         let tabs = if self.corner_tabs_shown() {
@@ -556,6 +560,7 @@ impl Shell {
             return row
                 .pl_1p5()
                 .pr(px(12. + self.window_controls))
+                .child(self.app_tool_buttons(cx))
                 .child(self.file_search_button(cx))
                 .into_any_element();
         }
@@ -650,6 +655,7 @@ impl Shell {
                     .child(titlebar_drag_area().flex_1().min_w_0())
             })
             .children(self.project_diff_stat(cx))
+            .child(self.app_tool_buttons(cx))
             .child(self.file_search_button(cx).mx(px(CORNER_CONTROL_GAP)))
             .child(
                 // Closed, the toggle carries the changes dot itself.
@@ -718,14 +724,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        if let Some(search) = self.app_search.as_ref().filter(|s| !s.panel) {
+        if let Some(search) = self.app_search.as_ref().filter(|_| self.search_page()) {
             return div()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .flex()
                 .overflow_hidden()
-                .child(search.view.clone());
+                .relative()
+                .child(self.pane_bounds.layout_probe())
+                .child(search.view.clone())
+                .children(self.drop_hint(super::mono_panes::APP_VIEW));
         }
         if let Some(settings) = &self.settings {
             return div()
@@ -809,10 +818,12 @@ impl Shell {
                     .cached(StyleRefinement::default().flex_1().min_w_0().h(px(height))),
             )
             .map(|d| {
+                let tools = self.minimized_tools_footer(cx);
                 let pressure = self.pressure_chip(cx);
                 let terminal = self.terminal_footer(cx);
-                let between = pressure.is_some() && terminal.is_some();
-                d.children(pressure)
+                let between = (tools.is_some() || pressure.is_some()) && terminal.is_some();
+                d.children(tools)
+                    .children(pressure)
                     .when(between, |d| {
                         d.child(
                             super::terminal_dock::footer_separator()
@@ -927,6 +938,164 @@ mod tests {
     }
 
     #[gpui::test]
+    fn browser_and_computer_controls_share_the_corner_in_all_layouts(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        let root = std::env::temp_dir().join(format!(
+            "monocode-corner-tools-{}",
+            monocode_core::mono::new_id()
+        ));
+        window
+            .update(cx, |shell, _, cx| {
+                cx.set_reduce_motion(true);
+                shell.browser = Some(cx.new(|cx| {
+                    crate::browser::Browser::new(shell.workspace.project.clone(), root.clone(), cx)
+                }));
+                shell.computer_use =
+                    Some(cx.new(|cx| crate::computer_use::ComputerUse::new(root.clone(), cx)));
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for (original, boxy) in [(false, false), (false, true), (true, true)] {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.workspace.classic_layout = original;
+                    shell.workspace.new_layout_boxy = boxy;
+                    shell.layout_changed(cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            let browser = visual
+                .debug_bounds("titlebar-browser")
+                .expect("Browser in top-right chrome");
+            let computer = visual
+                .debug_bounds("titlebar-computer-use")
+                .expect("Computer Use in top-right chrome");
+            assert_eq!(browser.size.width, px(24.));
+            assert_eq!(browser.top(), computer.top());
+            assert!(browser.right() <= computer.left());
+            assert!(browser.top() < px(TITLE_BAR_HEIGHT));
+            visual.simulate_click(browser.center(), Default::default());
+            visual.run_until_parked();
+            window
+                .update(visual, |shell, _, _| {
+                    assert_eq!(
+                        shell.workspace.active,
+                        shell
+                            .workspace
+                            .view_pane(&TitleTab::App(crate::workspace::AppView::Browser))
+                    )
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            let computer = visual.debug_bounds("titlebar-computer-use").unwrap();
+            visual.simulate_click(computer.center(), Default::default());
+            visual.run_until_parked();
+            window
+                .update(visual, |shell, w, cx| {
+                    assert_eq!(
+                        shell.workspace.active,
+                        shell
+                            .workspace
+                            .view_pane(&TitleTab::App(crate::workspace::AppView::ComputerUse))
+                    );
+                    shell.close_app_view(w, cx);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn corner_controls_stay_inside_window_at_narrow_widths(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for viewport in [466., 640., 800., 1024., 1500.] {
+            visual.simulate_window_resize(window.into(), gpui::size(px(viewport), px(800.)));
+            for boxy in [false, true] {
+                for open in [false, true] {
+                    window
+                        .update(visual, |shell, w, cx| {
+                            shell.workspace.classic_layout = false;
+                            shell.workspace.new_layout_boxy = boxy;
+                            shell.workspace.sidebar_width = 260.;
+                            shell.workspace.right_panel_width = 220.;
+                            shell.git.update(cx, |git, cx| {
+                                git.stats = Some(monocode_core::scm::DiffStats {
+                                    files: 1,
+                                    additions: 0,
+                                    deletions: 0,
+                                });
+                                cx.notify();
+                            });
+                            shell.set_right_panel_open(open, w, cx);
+                            shell.layout_changed(cx);
+                        })
+                        .unwrap();
+                    visual.run_until_parked();
+                    visual.refresh().unwrap();
+                    for selector in [
+                        "titlebar-browser",
+                        "titlebar-computer-use",
+                        "titlebar-file-search",
+                        "toggle-right-panel",
+                    ] {
+                        let bounds = visual.debug_bounds(selector).unwrap();
+                        assert!(
+                            bounds.left() >= px(0.) && bounds.right() <= px(viewport),
+                            "{selector} {bounds:?} outside {viewport} boxy={boxy} open={open}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn open_panel_keeps_corner_buttons_within_its_clip_for_sessions_and_monos(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, manager, mono, session) = mixed_window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for (original, boxy) in [(false, false), (false, true), (true, true)] {
+            for is_mono in [false, true] {
+                window
+                    .update(visual, |shell, w, cx| {
+                        shell.workspace.classic_layout = original;
+                        shell.workspace.new_layout_boxy = boxy;
+                        shell.workspace.right_panel_width = 220.;
+                        if is_mono {
+                            manager.update(cx, |m, cx| m.open(&mono, w, cx));
+                        } else {
+                            shell.open(session, w, cx);
+                        }
+                        shell.set_right_panel_open(true, w, cx);
+                        shell.layout_changed(cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                visual.refresh().unwrap();
+                let browser = visual.debug_bounds("titlebar-browser").unwrap();
+                let computer = visual.debug_bounds("titlebar-computer-use").unwrap();
+                assert_eq!(browser.size.width, px(24.));
+                assert_eq!(computer.size.width, px(24.));
+                assert!(browser.right() <= computer.left());
+                if let Some(frame) = visual.debug_bounds("right-panel-frame") {
+                    assert!(
+                        browser.left() >= frame.left(),
+                        "Browser crossed panel clip in original={original} boxy={boxy} mono={is_mono}"
+                    );
+                    assert!(
+                        computer.right() <= frame.right(),
+                        "Computer Use crossed panel clip in original={original} boxy={boxy} mono={is_mono}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     fn project_tabs_abbreviate_then_become_icons_without_losing_header_controls(
         cx: &mut TestAppContext,
     ) {
@@ -955,7 +1124,7 @@ mod tests {
             };
             let label_selector = Box::leak(format!("{}-label", selectors[1]).into_boxed_str());
             let mut full_label_width = None;
-            for width in [420., 290., 270., 260., 220., 420.] {
+            for width in [476., 346., 326., 316., 276., 476.] {
                 window
                     .update(visual, |shell, _, cx| {
                         shell.workspace.new_layout_boxy = boxy;
@@ -979,16 +1148,25 @@ mod tests {
                 assert!(tabs[1].right() <= stats.left());
                 assert!(stats.right() <= search.left());
                 assert!(search.right() <= toggle.left());
-                assert_eq!(search.left() - stats.right(), px(CORNER_CONTROL_GAP));
+                let browser = visual.debug_bounds("titlebar-browser").unwrap();
+                let computer = visual.debug_bounds("titlebar-computer-use").unwrap();
+                assert!(browser.left() >= stats.right());
+                assert_eq!(computer.left() - browser.right(), px(CORNER_CONTROL_GAP));
+                assert_eq!(
+                    search.left() - computer.right(),
+                    px(2. * CORNER_CONTROL_GAP)
+                );
+                assert_eq!(browser.size.width, px(24.));
+                assert_eq!(computer.size.width, px(24.));
                 assert_eq!(toggle.left() - search.right(), px(CORNER_CONTROL_GAP));
                 assert_eq!(toggle.size.width, px(24.));
-                if width == 420. {
+                if width == 476. {
                     let label = visual.debug_bounds(label_selector).unwrap();
                     if let Some(full_width) = full_label_width {
                         assert_eq!(label.size.width, full_width);
                     }
                     full_label_width = Some(label.size.width);
-                } else if width == 290. {
+                } else if width == 346. {
                     let label = visual.debug_bounds(label_selector).unwrap();
                     assert!(label.size.width > px(0.));
                     assert!(label.size.width < full_label_width.unwrap());
@@ -1146,7 +1324,7 @@ mod tests {
             window
                 .update(cx, |shell, w, cx| {
                     let slide = shell.right_slide.as_ref().unwrap();
-                    slide.elapsed(Duration::from_millis(ms));
+                    slide.freeze_elapsed(Duration::from_millis(ms));
                     let now = Instant::now();
                     let before = slide.at(now);
                     if shell.mono_active(cx) {
@@ -1172,7 +1350,7 @@ mod tests {
             let frame = visual.debug_bounds("right-panel-frame").unwrap();
             let content = visual.debug_bounds("right-panel-content").unwrap();
             let width = window
-                .update(visual, |shell, _, _| shell.workspace.right_panel_width)
+                .update(visual, |shell, _, _| shell.right_panel_width())
                 .unwrap();
             assert!(frame.size.width > px(0.) && frame.size.width < px(width));
             assert_eq!(content.size.width, px(width - 1.));
@@ -1211,7 +1389,7 @@ mod tests {
         assert_eq!(
             visual.debug_bounds("right-panel-frame").unwrap().size.width,
             px(window
-                .update(visual, |shell, _, _| shell.workspace.right_panel_width)
+                .update(visual, |shell, _, _| shell.right_panel_width())
                 .unwrap())
         );
         assert!(visual.debug_bounds("mono-overview-panel").is_some());

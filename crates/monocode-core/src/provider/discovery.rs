@@ -4,6 +4,9 @@ use super::*;
 use std::sync::OnceLock;
 type IdentityCache = HashMap<(Kind, PathBuf), Option<std::time::SystemTime>>;
 pub(super) fn matches(kind: Kind, path: &Path) -> bool {
+    if kind.is_web() {
+        return false;
+    }
     if kind == Kind::Cursor {
         if path.components().any(|p| p.as_os_str() == ".grok") {
             return false;
@@ -60,6 +63,7 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
 }
 fn help_matches(kind: Kind, text: &str) -> bool {
     match kind {
+        Kind::ClaudeWeb | Kind::QwenWeb => false,
         Kind::Pi | Kind::Omp => text.contains("--mode") && text.contains("rpc"),
         Kind::Fx => {
             text.contains("acp") && (text.contains("fx.sh") || text.contains("coding agent"))
@@ -71,6 +75,11 @@ fn help_matches(kind: Kind, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_chat_never_accepts_a_cli_binary() {
+        assert!(!matches(Kind::ClaudeWeb, Path::new("/not-a-browser")));
+        assert!(!help_matches(Kind::ClaudeWeb, "Claude Web --mode rpc"));
+    }
     #[test]
     fn rejects_unrelated_binaries_with_the_same_name() {
         assert!(!help_matches(

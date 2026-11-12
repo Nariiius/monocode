@@ -14,53 +14,6 @@ impl Shell {
         !self.classic_surface_open(cx)
     }
 
-    pub(super) fn classic_app_surface_header(&self, cx: &App) -> AnyElement {
-        let view = self
-            .active_app_view
-            .expect("an application destination is open");
-        let inset = if !self.workspace.project_rail_open {
-            self.strip_lead(cx) + 6.
-        } else {
-            12.
-        };
-        titlebar_drag_area()
-            .id("classic-app-surface-header")
-            .debug_selector(|| "classic-app-surface-header".into())
-            .h(px(TITLE_BAR_HEIGHT))
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(content(0.07))
-            .flex()
-            .items_center()
-            .pl(px(inset))
-            .pr(px(12. + self.window_controls))
-            .gap_2()
-            .child(
-                icon(
-                    if view == app_views::AppView::Notes {
-                        "file"
-                    } else {
-                        view.icon()
-                    },
-                    14.,
-                )
-                .text_color(content(0.45)),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "classic-app-surface-title".into())
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(content(1.))
-                    .child(view.label()),
-            )
-            .into_any_element()
-    }
-
     pub(super) fn classic_mono_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let monos = self.monos.as_ref().expect("a Mono is open").clone();
         let open = self.workspace.right_panel_open;

@@ -273,7 +273,13 @@ impl Store {
 
     fn legacy_source_summary(&self, id: i64, original: &str) -> Result<Option<Session>, String> {
         let sql = if self.shared.is_some() {
-            format!("SELECT title,harness,cwd,provider_session_id,updated_at,{},{},{},{} FROM sessions WHERE id=?1 AND cwd >= 'remote://' AND cwd < 'remote:/0'",self.shared_field("has_user_message","0"),self.shared_field("archived","0"),self.shared_field("pinned","0"),self.shared_field("linked_work_item_json","NULL"))
+            format!(
+                "SELECT title,harness,cwd,provider_session_id,updated_at,{},{},{},{} FROM sessions WHERE id=?1 AND cwd >= 'remote://' AND cwd < 'remote:/0'",
+                self.shared_field("has_user_message", "0"),
+                self.shared_field("archived", "0"),
+                self.shared_field("pinned", "0"),
+                self.shared_field("linked_work_item_json", "NULL")
+            )
         } else {
             "SELECT title,provider,cwd,provider_id,updated_at,0,archived,pinned,work_item FROM native_sessions WHERE id=?1 AND cwd >= 'remote://' AND cwd < 'remote:/0'".into()
         };

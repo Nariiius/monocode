@@ -156,6 +156,15 @@ impl Code {
     }
 }
 impl Input {
+    pub(crate) fn set_editor_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.font_size = size.clamp(10., 32.);
+        self.line_height = self.font_size * 1.6;
+        if let Some(code) = &mut self.code {
+            code.layout_width = None;
+            code.reveal = true;
+        }
+        cx.notify();
+    }
     pub(crate) fn editor(cx: &mut Context<Self>) -> Self {
         let mut input = Self::new(cx);
         input.code = Some(Code::new());

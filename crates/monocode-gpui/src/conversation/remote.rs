@@ -279,7 +279,8 @@ impl Conversation {
             return true;
         }
         if text.starts_with('/')
-            && !["/plan", "/draft"]
+            && monocode_core::composer::consume_command(text, "draft").is_none()
+            && !["/plan"]
                 .iter()
                 .any(|command| text == *command || text.starts_with(&format!("{command} ")))
         {

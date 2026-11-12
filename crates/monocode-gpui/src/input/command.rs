@@ -16,8 +16,8 @@ pub(crate) enum Command {
 }
 impl Command {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "draft" => Some(Self::Draft),
+        match name.to_ascii_lowercase().as_str() {
+            "draft" | "drafting" => Some(Self::Draft),
             "plan" => Some(Self::Plan),
             "operator" => Some(Self::Operator),
             "orchestrator" => Some(Self::Orchestrator),
@@ -75,6 +75,7 @@ pub(super) struct CommandLayout {
     /// Actual `/command` replaces one byte; a retained selected mode is virtual.
     source_prefix: usize,
     display_prefix: usize,
+    name_len: usize,
 }
 impl CommandLayout {
     pub fn to_display(self, at: usize) -> usize {
@@ -96,7 +97,7 @@ impl CommandLayout {
         }
     }
     pub fn name_range(self) -> Range<usize> {
-        ICON_SLOT.len()..ICON_SLOT.len() + self.mode.name().len()
+        ICON_SLOT.len()..ICON_SLOT.len() + self.name_len
     }
     pub fn icon_range(self) -> Range<usize> {
         0..ICON_SLOT.len()
@@ -127,7 +128,11 @@ impl Input {
     }
     pub(crate) fn has_message_text(&self) -> bool {
         let body = Command::leading(&self.content).map_or(self.content.as_ref(), |mode| {
-            &self.content[mode.name().len() + 1..]
+            let _ = mode;
+            &self.content[self
+                .content
+                .find(char::is_whitespace)
+                .unwrap_or(self.content.len())..]
         });
         !body.trim().is_empty()
     }
@@ -140,12 +145,18 @@ impl Input {
                 mode,
                 source_prefix: 1,
                 display_prefix: ICON_SLOT.len(),
+                name_len: self
+                    .content
+                    .find(char::is_whitespace)
+                    .unwrap_or(self.content.len())
+                    - 1,
             })
         } else {
             self.selected_command.map(|mode| CommandLayout {
                 mode,
                 source_prefix: 0,
                 display_prefix: ICON_SLOT.len() + mode.name().len() + 1,
+                name_len: mode.name().len(),
             })
         }
     }

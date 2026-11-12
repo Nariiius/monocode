@@ -172,7 +172,7 @@ impl Preview {
     }
 }
 
-fn diagram_svg(source: &str, dark: bool) -> Result<(String, f32, f32), String> {
+pub(crate) fn diagram_svg(source: &str, dark: bool) -> Result<(String, f32, f32), String> {
     if source.len() > MAX_SOURCE_BYTES || source.lines().count() > MAX_SOURCE_LINES {
         return Err("Diagram is too large to preview. You can still copy its source.".into());
     }

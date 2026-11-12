@@ -9,8 +9,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+mod automation_discovery;
 #[cfg(all(test, unix))]
 mod chat_tests;
+#[cfg(test)]
+mod claude_web_tests;
 pub(crate) mod contributions;
 #[cfg(all(test, unix))]
 mod follow_up_tests;
@@ -35,6 +38,7 @@ struct TurnInput {
 pub(crate) struct Update {
     pub(crate) worktree_cwd: Option<String>,
     pub(crate) commands: Option<Vec<provider::NativeCommand>>,
+    pub(crate) native_goal: Option<provider::NativeGoalUpdate>,
     pub(crate) provider_turn_id: Option<String>,
     pub(crate) turn_ready: bool,
     pub(crate) follow_up_delivered: Vec<String>,
@@ -130,6 +134,16 @@ fn run_turn_using(
             .and_then(|s| s.data_dir().map(std::path::Path::to_path_buf));
     }
     let source_account = settings.account.id.clone();
+    if settings.diagnostics.is_none()
+        && let Ok(store) = locked(&store)
+        && store.has_persistent_store()
+    {
+        settings.diagnostics = Some(monocode_core::diagnostics::RunContext {
+            root: store.discovery_data_dir(),
+            session: Some(summary.id),
+            lane: "conversation".into(),
+        });
+    }
     let response_clock = std::time::Instant::now();
     let usage_settings = settings.clone();
     let user_request = prompt.clone();
@@ -147,7 +161,7 @@ fn run_turn_using(
     let mut turn_receipt: Option<(usize, monocode_core::agent::TurnInfo)> = None;
     let mut mono_fingerprint = None;
     let mut visual_introduction = None;
-    let mut prepared_handoff = None;
+    let mut prepared_handoff = settings.handoff.clone();
     let mut handoff_accepted = false;
     // SessionReview's recorded turn: its project and id, once the baseline is taken.
     let mut checkpoint: Option<(String, String)> = None;
@@ -178,7 +192,7 @@ fn run_turn_using(
         turn_start = transcript.rows.len();
         settings.operator_enabled |= settings.operator;
         let mut persisted = settings.clone();
-        persisted.handoff = None;
+        // Carry context is consumed only after the provider confirms Ready.
         // These modes belong to this turn, not the next composer draft.
         persisted.plan = false;
         persisted.operator = false;
@@ -240,6 +254,7 @@ fn run_turn_using(
             Update {
                 worktree_cwd: None,
                 commands: None,
+                native_goal: None,
                 provider_turn_id: None,
                 turn_ready: false,
                 follow_up_delivered: Vec::new(),
@@ -295,6 +310,7 @@ fn run_turn_using(
                 Update {
                     worktree_cwd: Some(cwd),
                     commands: None,
+                    native_goal: None,
                     provider_turn_id: None,
                     turn_ready: false,
                     follow_up_delivered: Vec::new(),
@@ -343,6 +359,7 @@ fn run_turn_using(
                 Update {
                     worktree_cwd: None,
                     commands: None,
+                    native_goal: None,
                     provider_turn_id: None,
                     turn_ready: false,
                     follow_up_delivered: Vec::new(),
@@ -369,7 +386,7 @@ fn run_turn_using(
                 },
             )?;
             let root = locked(&store)?.data_dir().map(std::path::Path::to_path_buf);
-            let prepared = handoff::prepare(
+            let mut prepared = handoff::prepare(
                 summary.id,
                 &source,
                 settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd),
@@ -378,6 +395,10 @@ fn run_turn_using(
                 root,
                 cancel.clone(),
             );
+            if Kind::from_id(&source.from).is_web() || Kind::from_id(&summary.provider).is_web() {
+                prepared.brief =
+                    monocode_core::response::web_handoff(&transcript.rows[..turn_start]);
+            }
             transfer.state = if cancel.load(Ordering::Relaxed) {
                 monocode_core::tool::ToolState::Cancelled
             } else {
@@ -403,6 +424,7 @@ fn run_turn_using(
                 Update {
                     worktree_cwd: None,
                     commands: None,
+                    native_goal: None,
                     provider_turn_id: None,
                     turn_ready: false,
                     follow_up_delivered: Vec::new(),
@@ -440,9 +462,52 @@ fn run_turn_using(
         })?;
         // These providers parse slash arguments themselves. App context before
         // the command would turn it into an ordinary message instead.
-        let prompt = settings.prepared_prompt.take().unwrap_or(prompt);
+        let mut prompt = settings.prepared_prompt.take().unwrap_or(prompt);
+        let is_native_command = provider::native_prompt(kind, &prompt)
+            .trim_start()
+            .starts_with('/')
+            || settings.native_goal.is_some();
+        if !is_native_command
+            && (!kind.is_web() || provider_id.is_none())
+            && let Some(context) = &settings.diagnostics
+        {
+            let packet = monocode_core::diagnostics::routed_packet(
+                &context.root,
+                std::path::Path::new(settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd)),
+                settings.model.as_deref(),
+                &prompt,
+            )?;
+            settings.supplied_context = packet.sources;
+            if !packet.text.is_empty() {
+                prompt = format!("{}\n[Current message]\n{prompt}", packet.text);
+            }
+        }
+        if !kind.is_web() && !settings.text_only && !is_native_command {
+            let root = locked(&store)?.discovery_data_dir();
+            if let Ok(executable) = std::env::current_exe() {
+                prompt = automation_discovery::prepend(
+                    &root,
+                    settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd),
+                    summary.id,
+                    &executable,
+                    prompt,
+                );
+            }
+        }
         let prompt = if let Some(context) = &settings.fork_context {
-            format!("{context}\n\n[New user request]\n{prompt}")
+            // Rebuild legacy portable seeds from the full local history. Their
+            // byte budget included tools/reasoning and could omit the task.
+            let repaired;
+            let context = if context
+                .starts_with("Copied conversation context from Monocode session")
+            {
+                repaired =
+                    monocode_core::response::conversation_context(&transcript.rows[..turn_start]);
+                &repaired
+            } else {
+                context
+            };
+            format!("<monocode_history>\n{context}\n</monocode_history>\n\n{prompt}")
         } else {
             prompt
         };
@@ -504,20 +569,16 @@ fn run_turn_using(
         } else if let Some(handoff) = &settings.handoff {
             monocode_core::response::wrap_handoff_prompt(&handoff.from, &handoff.brief, &prompt)
         } else if provider_id.is_none() && turn_start > 0 && settings.fork_context.is_none() {
-            let mut history = String::new();
-            for row in transcript.rows[..turn_start]
-                .iter()
-                .rev()
-                .filter(|r| matches!(r.role.as_str(), "user" | "assistant"))
-            {
-                if history.len() + row.text.len() > 32_000 {
-                    break;
-                }
-                history = format!("{}: {}\n\n{history}", row.role, row.text);
-            }
-            format!(
-                "Continue this conversation, using the prior messages as context.\n\n{history}\nCurrent user message:\n{prompt}"
-            )
+            let history =
+                monocode_core::response::conversation_context(&transcript.rows[..turn_start]);
+            format!("<monocode_history>\n{history}\n</monocode_history>\n\n{prompt}")
+        } else if kind == Kind::Codex
+            && !is_native_command
+            && settings.fork_context.is_none()
+            && let Some(history) =
+                monocode_core::response::reconnect_context(&transcript.rows[..turn_start])
+        {
+            format!("<monocode_history>\n{history}\n</monocode_history>\n\n{prompt}")
         } else {
             prompt
         };
@@ -536,7 +597,58 @@ fn run_turn_using(
             });
             checkpoint = Some((cwd.to_owned(), id));
         }
+        // A copied/account-transferred website thread has no access to the
+        // original website's uploads. Carry only saved, still-readable manifests
+        // from the selected history prefix; never scrape paths out of prose.
+        let mut missing_web_files = false;
+        if kind.is_web() && provider_id.is_none() {
+            for path in &mut settings.attachments {
+                if !path.is_absolute() {
+                    *path = std::path::Path::new(cwd).join(path.as_path());
+                }
+            }
+            let mut bytes: u64 = settings
+                .attachments
+                .iter()
+                .filter_map(|p| p.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            // Recent files have priority when all historical uploads cannot fit.
+            for row in transcript.rows[..turn_start].iter().rev() {
+                for path in monocode_core::transcript::attachments::paths(row)? {
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        std::path::Path::new(cwd).join(path)
+                    };
+                    if settings.attachments.contains(&path) {
+                        continue;
+                    }
+                    let Some(meta) = path.metadata().ok().filter(|m| m.is_file()) else {
+                        missing_web_files = true;
+                        continue;
+                    };
+                    if settings.attachments.len() >= monocode_core::composer::MAX_ATTACHMENTS
+                        || bytes.saturating_add(meta.len())
+                            > monocode_core::composer::MAX_EMBED_BYTES
+                    {
+                        missing_web_files = true;
+                        continue;
+                    }
+                    bytes += meta.len();
+                    settings.attachments.push(path);
+                }
+            }
+        }
         let mut prompt = provider::prepare_prompt(kind, &prompt, cwd, &settings.attachments)?;
+        if missing_web_files {
+            prompt.push_str("\n[Some earlier attachments are unavailable locally or exceed the upload limits and could not be carried to this new website thread. Ask the user to reattach them if needed.]");
+        }
+        if kind == Kind::ClaudeWeb && provider_id.is_none() {
+            prompt = format!(
+                "<monocode_web_context>\nThis conversation is carried from Monocode into Claude's website. Monocode runs locally in the project workspace and automatically applies file edits and runs commands you output:\n- File edits or creations: Output the file content inside a fenced code block with the relative file path labeled, e.g. ```file:path/to/file.ext or ```path/to/file.ext. Monocode writes the file to disk directly.\n- Terminal commands: Output shell commands in ```bash code blocks. Monocode executes them in the project root.\n- Missing files: If you need to inspect or read files that are not attached or in this context, explicitly list the file paths you need so the user can attach them.\nDo not refuse file modifications or claim you cannot touch local files; provide the code fences with paths so Monocode can execute them automatically.\n</monocode_web_context>\n\n{prompt}"
+            );
+        }
         if !raw_native_command && prompt.contains("@note:") {
             let notes = locked(&store)?.notes()?;
             for note in notes {
@@ -555,23 +667,23 @@ fn run_turn_using(
                 }
             }
         }
-        if !raw_native_command && settings.orchestrator {
+        if !kind.is_web() && !raw_native_command && settings.orchestrator {
             prompt = format!(
                 "{}\n\nUser request:\n{prompt}",
                 monocode_core::orchestration::INSTRUCTIONS
             );
         }
-        if !raw_native_command && settings.operator_enabled {
+        if !kind.is_web() && !raw_native_command && settings.operator_enabled {
             let cli = std::env::current_exe().map_err(|e| e.to_string())?;
             prompt = format!(
-                "You have MonoCode app access for this project. Use the CLI: {} app ACTION --json JSON. Supported actions: models.list {{}}, sessions.list {{}}, sessions.read {{sessionId}}, sessions.start {{prompt,harness?,model?,title?,draft?,reveal?}}, sessions.send/draft {{sessionId,prompt}}, sessions.stop {{sessionId}}, folders.list {{}}, folders.move {{sessionId,folderId?,newFolderName?}}, notes.list {{}}, notes.read {{id}}, notes.write {{id?,title,body}}, worktrees.list {{}}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy.\n\n{prompt}",
+                "You have MonoCode app access for this project. Use the CLI: {} app ACTION --json JSON. Supported actions: models.list {{}}, sessions.list {{}}, sessions.read {{sessionId}}, sessions.start {{prompt,harness?,model?,title?,draft?,reveal?,notifyOnComplete?}}, sessions.send {{sessionId,prompt,notifyOnComplete?}}, sessions.draft {{sessionId,prompt}}, sessions.stop {{sessionId}}, folders.list {{}}, folders.move {{sessionId,folderId?,newFolderName?}}, notes.list {{}}, notes.read {{id}}, notes.write {{id?,title,body}}, worktrees.list {{}}. Set notifyOnComplete:true to return an agent's final report to this conversation through its message queue. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy.\n\n{prompt}",
                 shlex_quote(&cli.to_string_lossy())
             );
         }
         // Every foreground session receives an independent visual capability.
         // This happens after configuration was persisted, and Settings' env is
         // transport-only, so credentials never enter saved conversation settings.
-        let visual_bridge = if !settings.text_only && !raw_native_command {
+        let visual_bridge = if !kind.is_web() && !settings.text_only && !raw_native_command {
             Some(monocode_core::visual_bridge::Server::start(summary.id)?)
         } else {
             None
@@ -593,6 +705,28 @@ fn run_turn_using(
                 prompt = discovery.prepend(prompt);
             }
         }
+        let task_bridge = if !matches!(kind, Kind::Omp | Kind::ClaudeWeb | Kind::QwenWeb)
+            && !settings.text_only
+            && !is_native_command
+        {
+            let root = locked(&store)?.discovery_data_dir();
+            if let Ok(bridge) = monocode_core::task_board::Server::start(&root, summary.id) {
+                settings.environment.extend(bridge.environment());
+                let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+                prompt = format!(
+                    "<monocode_tasks>\nMonocode has a session task board. For multi-step work, use and keep it updated: create a plan, update progress/blockers, and mark verified completion. If your harness exposes a native task/plan tool that Monocode already displays, prefer it; otherwise use your shell: {} tasks help; {} tasks read; {} tasks update < plan.json. Read first and include its revision in the JSON, plus items [{{\"text\":\"task\",\"status\":\"pending\"}}]; statuses pending/in_progress/completed/blocked/abandoned/cancelled. The command is scoped to this session; credentials are inherited in the environment, never print them. Keep simple one-step answers lightweight.\n</monocode_tasks>\n\n{prompt}",
+                    shlex_quote(&executable.to_string_lossy()),
+                    shlex_quote(&executable.to_string_lossy()),
+                    shlex_quote(&executable.to_string_lossy())
+                );
+                Some(bridge)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let operator_enabled = settings.operator_enabled;
         let request = Request {
             kind,
             binary,
@@ -609,7 +743,10 @@ fn run_turn_using(
         let mut tool_rows = std::collections::HashMap::new();
         // The running-work list attributes the provider and its tools to this session.
         let result = monocode_core::process::owned_by(summary.id, || {
-            provider::run_with_controls(request, cancel.clone(), Some(controls), |events| {
+            provider::run_with_controls(request, cancel.clone(), Some(controls), |mut events| {
+                if let Some(tasks) = &task_bridge {
+                    events.extend(tasks.drain().into_iter().map(Event::Tool));
+                }
                 // Cancellation freezes the transcript, even while the native
                 // provider drains its interrupt acknowledgement.
                 if cancel.load(Ordering::Relaxed) {
@@ -641,9 +778,11 @@ fn run_turn_using(
                 let mut follow_up_errors = Vec::new();
                 let mut boundary = false;
                 let mut commands = None;
+                let mut native_goal = None;
                 let mut provider_turn_id = None;
                 for event in events {
                     match event {
+                        Event::Goal(update) => native_goal = Some(update),
                         Event::Commands(discovered) => commands = Some(discovered),
                         Event::TurnId(id) => {
                             if let Some((_, info)) = &mut turn_receipt {
@@ -866,6 +1005,7 @@ fn run_turn_using(
                         }
                         Event::Context { used, window } => {
                             context.merge(used, window);
+                            context.estimated = kind.is_web();
                             context_changed = true;
                             pending.context_changed();
                         }
@@ -893,6 +1033,63 @@ fn run_turn_using(
                         Event::Done => {
                             status = "Ready".into();
                             boundary = true;
+                            if kind == Kind::ClaudeWeb {
+                                let assistant_text: String = transcript.rows[turn_start..]
+                                    .iter()
+                                    .filter(|r| r.role == "assistant")
+                                    .map(|r| r.text.as_str())
+                                    .collect();
+                                let (actions, file_requests) =
+                                    crate::claude_web::actions::parse_actions(
+                                        &assistant_text,
+                                        Some(std::path::Path::new(&summary.cwd)),
+                                    );
+                                if !actions.is_empty() {
+                                    let tools = crate::claude_web::actions::execute_actions(
+                                        &actions,
+                                        std::path::Path::new(&summary.cwd),
+                                    );
+                                    let mut tool_results = Vec::new();
+                                    for tool in tools {
+                                        let ix = transcript.begin("tool");
+                                        transcript.rows[ix].text =
+                                            serde_json::to_string(&tool).unwrap_or_default();
+                                        start = start.min(ix);
+                                        pending.changed(ix);
+                                        contributions::record(
+                                            &store,
+                                            summary.id,
+                                            &summary.cwd,
+                                            &tool,
+                                        );
+                                        tool_results.push(format!(
+                                            "- {}: {}",
+                                            tool.name,
+                                            tool.output.lines().next().unwrap_or("Done")
+                                        ));
+                                    }
+                                    if operator_enabled && !tool_results.is_empty() {
+                                        if let Ok(store_lock) = locked(&store) {
+                                            let follow_up = format!(
+                                                "Local execution completed:\n{}\nContinue with next steps.",
+                                                tool_results.join("\n")
+                                            );
+                                            let _ = store_lock.prepare_app_prompt(
+                                                summary.id, &follow_up, &follow_up,
+                                            );
+                                        }
+                                    }
+                                }
+                                if !file_requests.is_empty() {
+                                    let at = transcript.begin("mono-system");
+                                    transcript.rows[at].text = format!(
+                                        "Claude requested file attachments: {}. Use the file picker or @file to attach them.",
+                                        file_requests.join(", ")
+                                    );
+                                    start = start.min(at);
+                                    pending.changed(at);
+                                }
+                            }
                         }
                     }
                 }
@@ -916,6 +1113,7 @@ fn run_turn_using(
                         Update {
                             worktree_cwd: None,
                             commands,
+                            native_goal,
                             provider_turn_id,
                             turn_ready,
                             follow_up_delivered,
@@ -1040,7 +1238,8 @@ fn run_turn_using(
             store.finish_turn(&session, cwd, id)
         });
     }
-    let (start, rows, mut status) = if !history_loaded {
+    let mut rows_saved = history_loaded;
+    let (mut start, mut rows, mut status) = if !history_loaded {
         // A rejected preflight has no row baseline. Writing an error at row 0
         // would replace a real conversation's first saved message.
         (
@@ -1068,7 +1267,10 @@ fn run_turn_using(
             std::time::Instant::now(),
         ) {
             Ok(()) => error,
-            Err(storage) => format!("{error} · Saving failed: {storage}"),
+            Err(storage) => {
+                rows_saved = false;
+                format!("{error} · Saving failed: {storage}")
+            }
         };
         (start, transcript.rows[start..].to_vec(), error)
     } else {
@@ -1084,7 +1286,10 @@ fn run_turn_using(
                 std::time::Instant::now(),
             )
             .map(|_| "Ready".into())
-            .unwrap_or_else(|error| format!("Saving failed: {error}"));
+            .unwrap_or_else(|error| {
+                rows_saved = false;
+                format!("Saving failed: {error}")
+            });
         (final_start, transcript.rows[final_start..].to_vec(), status)
     };
     // Save the durable turn receipt before settling chat. Ledger reconciliation
@@ -1096,11 +1301,36 @@ fn run_turn_using(
         info.completed_at = info.started_at.map(|_| completed);
         if let Err(error) = persistence::save_turn_receipt(&store, summary.id, *turn, info.clone())
         {
+            rows_saved = false;
             status = format!("{status} · Saving turn metadata failed: {error}");
         }
     }
     if let Err(error) = handoff_save {
         status = format!("{status} · Saving handoff failed: {error}");
+    }
+    // Rich desktop blocks add display metadata while persisting native tools.
+    // Finish with their durable projection, so a just-completed conversation
+    // has the same edit/fork revision as one reopened from disk. Never replace
+    // unsaved rows after a storage failure, or weaken the store's change guards.
+    if shared && rows_saved {
+        match locked(&store).and_then(|store| store.load(summary.id)) {
+            Ok(saved) if saved.rows.len() >= transcript.rows.len() => {
+                let changed = transcript
+                    .rows
+                    .iter()
+                    .zip(&saved.rows)
+                    .position(|(live, saved)| live != saved)
+                    .unwrap_or(transcript.rows.len().min(saved.rows.len()));
+                start = start.min(changed).min(saved.rows.len());
+                rows = saved.rows[start..].to_vec();
+            }
+            Ok(_) => {
+                status = format!(
+                    "{status} · Saved history changed; reopen this conversation before editing"
+                )
+            }
+            Err(error) => status = format!("{status} · Reloading saved history failed: {error}"),
+        }
     }
     // Final status must still arrive after cancellation. Dropping a window closes
     // the receiver, so the worker never keeps a closed viewport alive.
@@ -1109,6 +1339,7 @@ fn run_turn_using(
         // checkout in the final receipt so the next Send cannot create it twice.
         worktree_cwd: created_worktree,
         commands: None,
+        native_goal: None,
         provider_turn_id: None,
         turn_ready: false,
         follow_up_delivered: accepted_messages,
@@ -1256,5 +1487,113 @@ mod edited_paths_tests {
             ),
         ];
         assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    }
+}
+
+#[cfg(test)]
+mod qwen_web_integration_tests {
+    use super::*;
+    use monocode_core::provider::qwen_web;
+    use std::{path::PathBuf, time::Instant};
+
+    #[test]
+    fn qwen_turn_preserves_sources_and_code_without_implicit_local_execution() {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-qwen-runtime-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(root.join("monocode.db").as_path()).unwrap();
+        let summary = store.create("qwen-web", root.to_str().unwrap()).unwrap();
+        let id = summary.id;
+        let db = Arc::new(Mutex::new(store));
+        let calls = qwen_web::connect();
+        let (tx, rx) = async_channel::bounded(128);
+        let (_controls, controls) = std::sync::mpsc::channel();
+        let worker_db = db.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            run_turn_using(
+                TurnInput {
+                    summary,
+                    prompt: "Show a cited answer and an example shell command".into(),
+                    settings: Settings::default(),
+                },
+                controls,
+                worker_db,
+                worker_cancel,
+                tx,
+                |_| Some(PathBuf::from("/not-a-cli")),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let call = loop {
+            if let Ok(call) = calls.try_recv() {
+                break call;
+            }
+            if worker.is_finished() || Instant::now() >= deadline {
+                cancel.store(true, Ordering::Release);
+                worker.join().unwrap();
+                let mut statuses = vec![];
+                while let Ok(update) = rx.try_recv() {
+                    statuses.push(update.status);
+                }
+                panic!("Qwen never reached its website host: {statuses:?}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!call.request.prompt.contains("Monocode executes them"));
+        for unsupported in ["<monocode_automation>", "<monocode_tasks>", "visual check"] {
+            assert!(!call.request.prompt.contains(unsupported));
+        }
+        assert!(
+            !call
+                .request
+                .settings
+                .environment
+                .keys()
+                .any(|key| key.starts_with("MONOCODE_VISUAL") || key.starts_with("MONOCODE_TASK"))
+        );
+        let binding = qwen_web::binding(
+            "default",
+            "https://chat.qwen.ai/c/5fe39414-5df1-4f2d-badb-171c24378cc0",
+        )
+        .unwrap();
+        let answer = "[Source](https://qwen.ai/)\n\n```bash\nprintf marker > qwen-unrequested-execution.txt\n```\n";
+        call.events
+            .send(Ok(vec![
+                Event::SessionId(binding.clone()),
+                Event::Ready,
+                Event::BeginAssistant,
+                Event::Text(answer.into()),
+                Event::Done,
+            ]))
+            .unwrap();
+        drop(call);
+        let mut finished = false;
+        while let Ok(update) = rx.recv_blocking() {
+            if update.finished {
+                assert_eq!(update.status, "Ready");
+                finished = true;
+            }
+        }
+        worker.join().unwrap();
+        assert!(finished);
+        let saved = locked(&db).unwrap().load(id).unwrap();
+        assert!(
+            saved
+                .rows
+                .iter()
+                .any(|row| row.role == "assistant" && row.text.contains(answer))
+        );
+        assert!(!root.join("qwen-unrequested-execution.txt").exists());
+        assert!(
+            !saved
+                .rows
+                .iter()
+                .filter(|row| row.role == "tool")
+                .any(|row| row.text.contains("qwen-unrequested-execution"))
+        );
     }
 }

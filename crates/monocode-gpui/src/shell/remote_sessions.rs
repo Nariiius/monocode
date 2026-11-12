@@ -71,6 +71,7 @@ impl Shell {
                             .collect();
                         for id in removed {
                             this.remote_marks.remove(&id);
+                            this.remove_from_stash(id, cx);
                             this.order.retain(|existing| *existing != id);
                             if let Some(view) = this.sessions.get(&id) {
                                 view.update(cx, |view, cx| {
@@ -89,7 +90,10 @@ impl Shell {
                         }
                         for (summary, running, waiting, draft) in summaries {
                             let id = summary.id;
-                            this.remote_marks.insert(id, (running, waiting));
+                            let was_running = this
+                                .remote_marks
+                                .insert(id, (running, waiting))
+                                .is_some_and(|state| state.0);
                             if draft {
                                 this.draft_sessions.insert(id);
                             } else {
@@ -112,7 +116,9 @@ impl Shell {
                                 });
                             }
                             this.session_summaries.insert(id, summary);
+                            this.stashed_remote_activity(id, was_running, running, cx);
                         }
+                        this.update_chat_visibility(cx);
                         if this.workspace.project == project {
                             this.refresh_sidebar_structure(cx);
                             this.invalidate_chrome(cx);

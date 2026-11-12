@@ -41,6 +41,17 @@ pub fn append_selection_quote(draft: &str, text: &str) -> String {
 mod quote_tests {
     use super::*;
     #[test]
+    fn drafting_alias_saves_only_complete_command_tokens() {
+        assert_eq!(
+            consume_command("  /DRAFTING remember later", "draft"),
+            Some("remember later")
+        );
+        assert_eq!(consume_command("/drafting", "draft"), Some(""));
+        assert_eq!(consume_command("/drafting-work send", "draft"), None);
+        assert_eq!(consume_command("text /drafting send", "draft"), None);
+        assert_eq!(consume_command("/drafting send", "plan"), None);
+    }
+    #[test]
     fn quote_preserves_existing_draft_blank_lines_and_unicode() {
         assert_eq!(
             append_selection_quote("draft", " one\r\n\r\ncafé 🙂 "),
@@ -107,9 +118,9 @@ pub fn token_at(text: &str, cursor: usize) -> Option<Token> {
 pub fn consume_command<'a>(text: &'a str, command: &str) -> Option<&'a str> {
     let text = text.trim_start();
     let end = text.find(char::is_whitespace).unwrap_or(text.len());
-    text[..end]
-        .eq_ignore_ascii_case(&format!("/{command}"))
-        .then(|| text[end..].trim_start())
+    (text[..end].eq_ignore_ascii_case(&format!("/{command}"))
+        || command.eq_ignore_ascii_case("draft") && text[..end].eq_ignore_ascii_case("/drafting"))
+    .then(|| text[end..].trim_start())
 }
 
 /// Prefer leaf and consecutive matches, then a compact fuzzy subsequence.
@@ -239,6 +250,46 @@ fn scaled_bgra(image: image::DynamicImage, scale: f64) -> image::RgbaImage {
 }
 /// Resolve only exact, boundary-delimited known skill invocations. The original
 /// draft remains the visible user message; these instructions travel on the wire.
+/// Resolve explicit attachments and project file mentions for website upload.
+pub fn web_attachments(
+    text: &str,
+    cwd: &str,
+    attachments: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let mut files = attachments.to_vec();
+    if let Ok(root) = Path::new(cwd).canonicalize() {
+        for relative in mentions(text) {
+            if let Ok(path) = root.join(relative).canonicalize() {
+                if path.starts_with(&root)
+                    && path.is_file()
+                    && !files
+                        .iter()
+                        .any(|file| file.canonicalize().ok().as_ref() == Some(&path))
+                {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    validate_attachments(&files)?;
+    Ok(files)
+}
+
+pub fn prepare_web_prompt(
+    text: &str,
+    cwd: &str,
+    attachments: &[PathBuf],
+) -> Result<String, String> {
+    let files = web_attachments(text, cwd, attachments)?;
+    // Retain skill instructions, but send file bytes through the website uploader.
+    let text = if text.trim().is_empty() && !files.is_empty() {
+        "The user attached these files. Use the conversation to determine what to do with them; ask if the intent is unclear."
+    } else {
+        text
+    };
+    prepare_prompt(text, cwd, &[])
+}
+
 pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<String, String> {
     validate_attachments(attachments)?;
     let mut blocks = Vec::new();
@@ -389,6 +440,43 @@ fn mentions_in_line(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_context_keeps_file_bytes_out_of_the_prompt_and_validates_uploads() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("rules.txt"), "PROJECT_CONTEXT_BODY").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "OUTSIDE_CONTEXT_BODY").unwrap();
+        let prompt = prepare_web_prompt(
+            &format!(
+                "Explain @rules.txt and @{}",
+                outside.path().join("secret.txt").display()
+            ),
+            root.path().to_str().unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert!(!prompt.contains("PROJECT_CONTEXT_BODY"));
+        let files =
+            web_attachments("Explain @rules.txt", root.path().to_str().unwrap(), &[]).unwrap();
+        assert_eq!(
+            files,
+            vec![root.path().join("rules.txt").canonicalize().unwrap()]
+        );
+        assert!(!prompt.contains("OUTSIDE_CONTEXT_BODY"));
+        std::fs::write(root.path().join("binary.dat"), [1, 0, 2]).unwrap();
+        assert!(prepare_web_prompt(
+            "Inspect",
+            root.path().to_str().unwrap(),
+            &[root.path().join("binary.dat")]
+        )
+        .is_ok());
+        assert!(prepare_web_prompt(
+            "Inspect",
+            root.path().to_str().unwrap(),
+            &[root.path().join("missing.txt")]
+        )
+        .is_err());
+    }
     #[test]
     fn thumbnails_cover_the_chip_and_swap_to_bgra() {
         let mut png = Vec::new();

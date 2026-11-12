@@ -1,11 +1,23 @@
 //! Context-window accounting, matching sessions/model/contextUsage.ts.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[path = "context_saved_pi.rs"]
+mod saved_pi;
+/// Latest provider-reported usage from a local Pi/OMP active branch. No inference.
+pub fn saved_pi_usage(
+    kind: crate::provider::Kind,
+    provider_id: &str,
+    settings: &crate::agent::Settings,
+) -> Option<Usage> {
+    saved_pi::restore(kind, provider_id, settings)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub used: u64,
     pub window: Option<u64>,
+    #[serde(default)]
+    pub estimated: bool,
 }
 impl Usage {
     pub fn ratio(self) -> Option<f32> {

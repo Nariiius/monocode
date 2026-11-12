@@ -162,8 +162,9 @@ impl Shell {
             }
     }
     pub(super) fn toggle_primary_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings stand in for the sidebar and can't be hidden.
-        if self.settings.is_some() {
+        // The classic layout's settings stand in for the project rail and
+        // can't be hidden.
+        if self.settings.is_some() && self.workspace.classic_layout {
             return;
         }
         if self.workspace.classic_layout && self.settings.is_none() {
@@ -619,6 +620,8 @@ impl Shell {
                     ("Notes", "file"),
                     ("Automations", "zap"),
                     ("Usage", "chart-square"),
+                    ("Computer Use", "computer"),
+                    ("Browser", "globe"),
                 ]
                 .into_iter()
                 .filter(|(label, _)| match *label {
@@ -668,6 +671,8 @@ impl Shell {
                             "Notes" => this.open_notes(w, cx),
                             "Automations" => this.open_automations(w, cx),
                             "Usage" => this.open_usage(w, cx),
+                            "Computer Use" => this.open_computer_use(w, cx),
+                            "Browser" => this.open_browser(w, cx),
                             _ => (),
                         }))
                 }),
@@ -848,6 +853,9 @@ impl Shell {
                         self.workspace.sidebar_automations_visible,
                     ),
                     (workspace::AppView::Usage, true),
+                    (workspace::AppView::Limits, true),
+                    (workspace::AppView::ComputerUse, true),
+                    (workspace::AppView::Browser, true),
                 ]
                 .into_iter()
                 .filter(|(_, v)| *v)
@@ -864,6 +872,9 @@ impl Shell {
                             workspace::AppView::Notes => "rail-notes",
                             workspace::AppView::Automations => "rail-automations",
                             workspace::AppView::Usage => "rail-usage",
+                            workspace::AppView::Limits => "rail-limits",
+                            workspace::AppView::ComputerUse => "rail-computer-use",
+                            workspace::AppView::Browser => "rail-browser",
                         },
                         view.label(),
                         glyph,
@@ -891,6 +902,9 @@ impl Shell {
                                 workspace::AppView::Notes => this.open_notes(w, cx),
                                 workspace::AppView::Automations => this.open_automations(w, cx),
                                 workspace::AppView::Usage => this.open_usage(w, cx),
+                                workspace::AppView::Limits => this.open_limits(w, cx),
+                                workspace::AppView::ComputerUse => this.open_computer_use(w, cx),
+                                workspace::AppView::Browser => this.open_browser(w, cx),
                             }
                         }
                     }))

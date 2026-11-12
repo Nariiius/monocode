@@ -5,19 +5,26 @@
 
 mod accounts;
 mod activity;
+mod app_log;
 mod app_menu;
 mod arcade;
 mod assets;
+#[cfg(feature = "ui-audit")]
+mod audit_capture;
 mod automations;
+mod browser;
 mod changes;
+mod claude_web;
 mod composer_completion;
 mod composer_motion;
 mod composer_runner;
+mod computer_use;
 mod context_meter;
 mod conversation;
 #[cfg(debug_assertions)]
 mod dev_reload;
 mod diff_view;
+mod document_surface;
 mod editor_analysis;
 mod editor_scrollbar;
 mod editor_syntax;
@@ -26,6 +33,7 @@ mod file_editor;
 mod file_icons;
 mod fixtures;
 mod fonts;
+mod frame_log;
 mod fs_watch;
 mod git_cache;
 mod git_graph;
@@ -53,6 +61,7 @@ mod notes;
 mod notifications;
 mod pane_layout;
 mod pane_motion;
+mod panic_report;
 mod particle_text;
 mod phase_tile;
 mod pickers;
@@ -66,6 +75,8 @@ mod pulse;
 mod questions;
 mod quick_composer;
 mod quick_open;
+mod qwen_web;
+mod web_chat;
 mod reflow_motion;
 mod resource_pressure;
 mod response_actions;
@@ -89,9 +100,11 @@ mod theme;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
 mod transcript;
+mod limits_dashboard;
 mod usage_dashboard;
 mod usage_footer;
 mod visuals;
+mod web_links;
 #[cfg(test)]
 mod wheel_glide_tests;
 mod window_state;
@@ -200,10 +213,48 @@ fn plist_data_mode(plist: &str) -> Option<bool> {
     }
 }
 fn main() {
+    panic_report::install();
     if let Some(code) = monocode_core::remote::ssh_askpass::maybe_run() {
         std::process::exit(code);
     }
     let cli_args: Vec<_> = std::env::args().skip(1).collect();
+    if cli_args.first().is_some_and(|arg| arg == "tasks") {
+        if let Err(error) = monocode_core::task_board::cli(&cli_args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args
+        .first()
+        .is_some_and(|arg| arg == "browser" || arg == "browser-mcp")
+    {
+        let result = if cli_args[0] == "browser" {
+            monocode_core::browser::cli(&cli_args[1..])
+        } else {
+            monocode_core::browser::mcp_stdio()
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args
+        .first()
+        .is_some_and(|arg| arg == "computer-use-mcp" || arg == "computer-use")
+    {
+        let result = if cli_args[0] == "computer-use" {
+            monocode_core::computer_use::cli(&cli_args[1..])
+        } else {
+            monocode_core::computer_use::mcp_stdio(&cli_args[1..])
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cli_args
         .first()
         .is_some_and(|arg| arg == "--version" || arg == "-V")
@@ -222,6 +273,17 @@ fn main() {
         if let Err(error) = monocode_core::mono::bridge::mcp_stdio() {
             eprintln!("{error}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "room-mcp") {
+        if let Err(error) = monocode_core::room::bridge::mcp_stdio() { eprintln!("{error}"); std::process::exit(1); }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "room") {
+        match monocode_core::room::bridge::client(&cli_args[1..]) {
+            Ok(value) => { println!("{value}"); if value["ok"] != true { std::process::exit(1); } }
+            Err(error) => { println!("{}", serde_json::json!({"ok":false,"error":error})); std::process::exit(1); }
         }
         return;
     }
@@ -363,6 +425,9 @@ fn main() {
             .unwrap_or(std::path::Path::new("."))
             .join("checkpoints"),
     );
+    monocode_core::catalog::init_persistent_cache(
+        &database.with_file_name("provider-models.json"),
+    );
     let saved = db.ui_state().unwrap_or_else(|e| {
         eprintln!("Cannot read workspace settings: {e}");
         None
@@ -444,6 +509,7 @@ fn main() {
     }
     let sidebar_metadata = db.session_sidebar_metadata(&projects);
     let db = Arc::new(Mutex::new(db));
+    app_log::init();
     let platform = gpui_platform::current_platform(false);
     let title_raster = particle_text::GlyphRaster(platform.text_system());
     gpui::Application::with_platform(platform)
@@ -455,6 +521,7 @@ fn main() {
             image_memory::init(cx);
             #[cfg(target_os = "macos")]
             memory_log::start(cx);
+            frame_log::start(cx);
             gpu_trim::start(cx);
             #[cfg(target_os = "macos")]
             hang_watchdog::start(database.with_file_name("gpui-hangs"), cx);
@@ -462,6 +529,10 @@ fn main() {
             image_lightbox::bind(cx);
             composer_completion::bind(cx);
             file_editor::bind(cx);
+            if let Ok(store) = db.lock() {
+                claude_web::install(store.discovery_data_dir(), cx);
+                qwen_web::install(store.discovery_data_dir(), cx);
+            }
             popover::bind(cx);
             cx.set_prompt_builder(modal::prompt_builder);
             explorer::bind(cx);
@@ -558,6 +629,8 @@ fn main() {
                             .detach();
                         });
                     }
+                    #[cfg(feature = "ui-audit")]
+                    audit_capture::install(window, cx);
                     window.activate_window();
                     shell
                 },
