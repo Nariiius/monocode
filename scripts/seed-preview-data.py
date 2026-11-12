@@ -10,6 +10,7 @@ with a new UUID for the prior preview version without silent overwrite.
 
 import argparse
 import datetime
+from contextlib import closing
 import json
 import hashlib
 import re
@@ -59,6 +60,21 @@ def copy_tree(source, target, report, skip_names=None):
     target.mkdir(mode=0o700, exist_ok=True)
     for path in sorted(source.iterdir()):
         name = path.name
+        # Runtime capabilities belong only to the process/profile that issued
+        # them. A Preview must obtain its own explicit automation grant.
+        if (name == "agent-access.json" and ("browser" in path.parts or "computer-use" in path.parts)) or (
+            name.startswith("client-") and name.endswith(".token") and "computer-use" in path.parts
+        ):
+            report["transient_files_skipped"] += 1
+            continue
+        # An isolated Chromium extension engine must start its own process and
+        # DevTools transport. Never inherit a live source browser's rendezvous
+        # files or singleton sockets, including dangling symlinks.
+        if "browser" in path.parts and name in (
+            "DevToolsActivePort", "SingletonLock", "SingletonSocket", "SingletonCookie"
+        ):
+            report["transient_files_skipped"] += 1
+            continue
         if name == "usage-history.sqlite-checkpoints.json" or name in skip_names:
             report["transient_files_skipped"] += 1
             continue
@@ -141,6 +157,67 @@ def rebase_app_paths(destination, source):
         if path.is_file():
             parsed = json.loads(path.read_text())
             path.write_text(json.dumps(rewrite(parsed), ensure_ascii=False) + "\n")
+
+
+def pause_mono_schedules(destination):
+    """Pause cloned schedulers, retaining identities, definitions and run history."""
+    desktop_ids = set()
+    snapshot = destination / "desktop-preferences.snapshot.json"
+    if snapshot.is_file():
+        values = json.loads(snapshot.read_text()).get("values", {})
+        roster = json.loads(values.get("monocode:mono-roster", "[]"))
+        desktop_ids = {m["id"] for m in roster if isinstance(m, dict) and isinstance(m.get("id"), str)}
+    # Desktop reconciliation imports identity fields only. A native entry with
+    # heartbeatMinutes=0 prevents a desktop-only Mono acquiring the default timer.
+    legacy_path = destination / "monocode.db.gpui.json"
+    legacy = json.loads(legacy_path.read_text()) if legacy_path.is_file() else {}
+    for filename, table in (("monocode.db", "native_settings"),
+                            ("monocode.db.gpui.sqlite3", "settings")):
+        path = destination / filename
+        if not path.is_file() and not ((desktop_ids or "mono-roster" in legacy) and table == "settings"):
+            continue
+        with closing(sqlite3.connect(path)) as connection, connection:
+            if table == "settings":
+                connection.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                if connection.execute("PRAGMA user_version").fetchone()[0] == 0:
+                    # Mirror the app's one-time legacy import, including every
+                    # unrelated key, before marking this sidecar initialized.
+                    connection.executemany("INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)", legacy.items())
+                    connection.execute("PRAGMA user_version=1")
+            tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if table not in tables:
+                continue
+            row = connection.execute(f"SELECT value FROM {table} WHERE key='mono-roster'").fetchone()
+            roster = json.loads(row[0]) if row else {"monos": []}
+            if not isinstance(roster, dict) or not isinstance(roster.get("monos", []), list):
+                raise ValueError("Cannot pause malformed Preview Mono roster")
+            monos = roster.setdefault("monos", [])
+            # A baseline without a local identity represents a deliberate native
+            # deletion. Do not resurrect it merely to disable its timer.
+            deleted = {m.get("id") for m in (roster.get("desktop_source") or []) if isinstance(m, dict)} - {m.get("id") for m in monos if isinstance(m, dict)}
+            if table == "settings":
+                present = {m.get("id") for m in monos if isinstance(m, dict)}
+                monos.extend({"id": identity} for identity in sorted(desktop_ids - present - deleted))
+            for mono in monos:
+                if not isinstance(mono, dict):
+                    raise ValueError("Cannot pause malformed Preview Mono identity")
+                mono["heartbeatMinutes"] = 0
+            if row or monos:
+                connection.execute(f"INSERT OR REPLACE INTO {table} (key,value) VALUES ('mono-roster',?)", (json.dumps(roster),))
+    root = destination / "monos"
+    if root.is_dir():
+        for path in root.glob("*/habits.json"):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Cannot pause non-regular Preview habits file")
+            habits = json.loads(path.read_text().strip() or "[]")
+            if not isinstance(habits, list) or any(not isinstance(h, dict) for h in habits):
+                raise ValueError("Cannot pause malformed Preview habits")
+            for habit in habits:
+                habit["enabled"] = False
+                habit["runRequested"] = False
+                habit["runningSince"] = None
+                habit.pop("runNowRequestedAt", None)
+            path.write_text(json.dumps(habits, ensure_ascii=False, indent=2) + "\n")
 
 
 def session_handle(session):
@@ -539,6 +616,8 @@ def seed_preview(main_source, destination, prior_preview=None):
                         connection.execute("UPDATE automations SET enabled=0")
         finally:
             connection.close()
+
+        pause_mono_schedules(destination)
 
         # Verify database integrity before removing marker
         dest_db = destination / "monocode.db"

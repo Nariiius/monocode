@@ -1,7 +1,42 @@
 MonoCode is not affiliated with, endorsed by, or sponsored by the makers of the
 agent harnesses it can drive.
 
-Provider marks that appear in the UI (including Claude, Codex, Cursor, GitHub, GitLab, Linear, Grok, OpenCode, Pi, omp, fx, Hermes, Nous Research, Devin, and Cognition) are trademarks of their respective owners and are used only to identify those products.
+Public model data sources
+-------------------------
+The model picker downloads and caches public model facts from models.dev and
+registry-reported intelligence/speed estimates from oh-my-pi. The data is not
+bundled as a static benchmark database. Their MIT notices are retained here:
+
+models.dev: https://github.com/anomalyco/models.dev
+Copyright (c) 2025 models.dev
+
+oh-my-pi: https://github.com/can1357/oh-my-pi
+Copyright (c) 2025 Mario Zechner
+Copyright (c) 2025-2026 Can Bölük
+Copyright (c) 2026 Stencil Labs, Inc.
+
+MIT License
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Provider marks that appear in the UI (including Claude, Codex, Cursor, GitHub, GitLab, Linear, Grok, OpenCode, Pi, omp, fx, Hermes, Nous Research, Devin, Cognition, and Freebuff) are trademarks of their respective owners and are used only to identify those products.
+The Freebuff mark uses the two polygons from the official freebuff.com header
+(https://freebuff.com/, retrieved 2026-11-06), cropped to the mark without its
+wordmark. The official site does not publish a separate logo license; this
+attribution does not grant trademark rights or imply endorsement.
 
 The native UI uses Zed Industries' GPUI framework through gpui-pre and
 gpui-pre-platform 0.3.9 (Zed snapshot
@@ -73,3 +108,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Claude Web token length estimates follow the local o200k token count × 1.4
+method documented by lugia19/Claude-Usage-Extension:
+https://github.com/lugia19/Claude-Usage-Extension
+The implementation uses the MIT-licensed tiktoken-rs tokenizer; no extension
+source is embedded, and estimates do not represent Anthropic billing or quota.
+
+Kiro provider icon: official Kiro brand artwork from https://kiro.dev/icon.svg.
+Kiro and its logo are trademarks of Amazon Web Services. Used for provider identification.

@@ -3,6 +3,10 @@
 Monocode Native is the experimental Rust + GPUI app. The production app still
 uses React/Tauri. Native builds have their own Cargo workspace and lockfile.
 
+For this local fork, the native app is the main installation. Its additions and
+remaining limits are in the [feature guide](fork-features.md) and
+[fork status](../../FORK-STATUS.md). Upstream preview status remains separate.
+
 ## Requirements
 
 - Node.js 22+ and a current stable Rust toolchain.
@@ -89,6 +93,10 @@ npm run native:build
 This creates an optimized preview without launching it. Local macOS builds use
 separate preview data and never replace the main app automatically.
 
+When the main setup exists, macOS packaging creates a fresh private
+`Monocode Preview <build>-<timestamp>-<suffix>` data directory, retains earlier
+Preview chats and pauses copied schedules. See [custom migration](custom-migration.md).
+
 On macOS, open:
 
 ```sh
@@ -107,7 +115,7 @@ verification.
 
 ## Data and configuration
 
-Development stores `monocode.db` under:
+Without a per-build profile or explicit override, development stores `monocode.db` under:
 
 | Platform | Development directory |
 | --- | --- |

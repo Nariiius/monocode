@@ -17,6 +17,7 @@ import { loadProjectProviderSettings } from "./projectProviders";
 
 export type HarnessId =
   | "claude"
+  | "claude-web"
   | "codex"
   | "cursor"
   | "grok"
@@ -26,7 +27,8 @@ export type HarnessId =
   | "fx"
   | "hermes"
   | "antigravity"
-  | "devin";
+  | "devin"
+  | "freebuff";
 
 export const HARNESSES: HarnessId[] = [
   "claude",
@@ -40,6 +42,8 @@ export const HARNESSES: HarnessId[] = [
   "hermes",
   "antigravity",
   "devin",
+  "freebuff",
+  "claude-web",
 ];
 
 export type BlockRole =
@@ -540,6 +544,7 @@ export type PendingHarnessSwitch = {
 
 export const HARNESS_LABEL: Record<HarnessId, string> = {
   claude: "claude",
+  "claude-web": "claude-web",
   codex: "codex",
   cursor: "cursor",
   grok: "grok",
@@ -550,10 +555,12 @@ export const HARNESS_LABEL: Record<HarnessId, string> = {
   hermes: "hermes",
   antigravity: "antigravity",
   devin: "devin",
+  freebuff: "freebuff",
 };
 
 export const HARNESS_TITLE: Record<HarnessId, string> = {
   claude: "Claude Code",
+  "claude-web": "Claude Web",
   codex: "Codex",
   cursor: "Cursor",
   grok: "Grok Build",
@@ -564,6 +571,7 @@ export const HARNESS_TITLE: Record<HarnessId, string> = {
   hermes: "Hermes Agent",
   antigravity: "Antigravity",
   devin: "Devin",
+  freebuff: "Freebuff",
 };
 
 /** fx ACP rejects attachment prompt blocks. */

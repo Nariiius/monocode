@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import plistlib
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -78,6 +79,36 @@ def create_fake_helper(script_path, fail_mode=None):
 
 
 class PreparePreviewBuildTests(unittest.TestCase):
+
+    def test_updates_retain_the_installed_profile_without_copying_or_resetting_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            support = root / "support"
+            name = "Monocode Preview signed-in"
+            init_main_profile(support / name)
+            bundle = root / "Monocode Preview.app"
+            info = bundle / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            info.write_bytes(plistlib.dumps({"MonocodeDevelopmentDirectory": name}))
+            before = (support / name / "monocode.db").read_bytes()
+            for _ in range(2):
+                self.assertEqual(prep.installed_profile(support, bundle), name)
+            self.assertEqual((support / name / "monocode.db").read_bytes(), before)
+            self.assertEqual(list(support.iterdir()), [support / name])
+            (support / name / "MIGRATION-INCOMPLETE").touch()
+            with self.assertRaisesRegex(RuntimeError, "refusing to reset"):
+                prep.installed_profile(support, bundle)
+
+    def test_profile_reuse_rejects_main_and_path_traversal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / "Preview.app"
+            info = bundle / "Contents/Info.plist"
+            info.parent.mkdir(parents=True)
+            for name in ["Monocode Development", "../Monocode Preview", "Monocode Preview/other"]:
+                info.write_bytes(plistlib.dumps({"MonocodeDevelopmentDirectory": name}))
+                with self.assertRaises(ValueError):
+                    prep.installed_profile(root, bundle)
 
     def test_fresh_destination_per_build_and_fake_helper_invocations(self):
         """Prepare generates a unique fresh destination per build and invokes helper in both modes."""
@@ -193,7 +224,7 @@ class PreparePreviewBuildTests(unittest.TestCase):
             registry_data = json.loads(registry_file.read_text())
             self.assertEqual(registry_data["directory"], name)
             self.assertEqual(registry_data["source"], str(source.resolve()))
-            self.assertEqual(registry_data["previous_preview"], str(prior_dir))
+            self.assertEqual(registry_data["previous_preview"], str(prior_dir.resolve()))
             self.assertEqual(registry_data["build"], "success-build")
 
     def test_source_migration_incomplete_rejected(self):

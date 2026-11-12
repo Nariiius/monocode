@@ -2,6 +2,7 @@
 """Offline unit and integration tests for seed-preview-data.py."""
 
 import datetime
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -192,7 +193,7 @@ class SeedPreviewDataTests(unittest.TestCase):
                 self.assertFalse((dest / "MIGRATION-INCOMPLETE").exists())
                 self.assertTrue((dest / "monocode.db").is_file())
 
-                with sqlite3.connect(dest / "monocode.db") as dest_conn:
+                with closing(sqlite3.connect(dest / "monocode.db")) as dest_conn, dest_conn:
                     row = dest_conn.execute("SELECT id, title FROM sessions WHERE id='s1'").fetchone()
                     self.assertEqual(row, ("s1", "WAL Chat"))
 
@@ -241,6 +242,22 @@ class SeedPreviewDataTests(unittest.TestCase):
             (main_src / "usage-history.sqlite").touch()
             (main_src / "migration-backups").mkdir()
             (main_src / "migration-backups" / "old.db").touch()
+            browser = main_src / "browser" / "project"
+            browser.mkdir(parents=True)
+            (browser / "agent-access.json").write_text('{"token":"runtime-only"}')
+            (browser / "profiles.json").write_text('[]')
+            chromium = browser / "chromium" / "profile"
+            chromium.mkdir(parents=True)
+            (chromium / "DevToolsActivePort").write_text('12345\n/devtools/browser/private')
+            (chromium / "SingletonLock").symlink_to('/private/nonexistent-browser-lock')
+            (chromium / "SingletonSocket").symlink_to('/private/nonexistent-browser-socket')
+            (chromium / "SingletonCookie").write_text('private-cookie')
+            (chromium / "Preferences").write_text('{"extensions": {}}')
+            computer = main_src / "computer-use"
+            computer.mkdir()
+            (computer / "client-fixture.token").write_text("runtime-only")
+            (computer / "agent-access.json").write_text('{"endpoint":"/tmp/runtime-only.sock","token_file":"client-fixture.token"}')
+            (computer / "workflow.json").write_text('{}')
 
             config_file = main_src / "config.json"
             config_file.write_text('{"main": true}')
@@ -258,6 +275,16 @@ class SeedPreviewDataTests(unittest.TestCase):
             # usage-history.sqlite is preserved
             self.assertTrue((dest / "usage-history.sqlite").exists())
             self.assertFalse((dest / "migration-backups").exists())
+            self.assertFalse((dest / "browser/project/agent-access.json").exists())
+            self.assertFalse((dest / "computer-use/client-fixture.token").exists())
+            self.assertFalse((dest / "computer-use/agent-access.json").exists())
+            self.assertTrue((dest / "browser/project/profiles.json").exists())
+            for name in ("DevToolsActivePort", "SingletonLock", "SingletonSocket", "SingletonCookie"):
+                copied = dest / "browser/project/chromium/profile" / name
+                self.assertFalse(os.path.lexists(copied), name)
+                self.assertTrue(os.path.lexists(chromium / name), "source kept")
+            self.assertTrue((dest / "browser/project/chromium/profile/Preferences").is_file())
+            self.assertTrue((dest / "computer-use/workflow.json").exists())
 
             self.assertEqual((dest / "config.json").stat().st_mode & 0o777, 0o600)
             self.assertEqual((dest / "run.sh").stat().st_mode & 0o777, 0o700)
@@ -270,12 +297,12 @@ class SeedPreviewDataTests(unittest.TestCase):
             init_db(main_src / "monocode.db")
             init_sidecar(main_src / "monocode.db.gpui.sqlite3")
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at) "
                     "VALUES ('main-s1', '/project', 'codex', 'gpt-4', 'default', 'Main Chat', 10, 20)"
                 )
-            with sqlite3.connect(main_src / "monocode.db.gpui.sqlite3") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db.gpui.sqlite3")) as conn, conn:
                 conn.execute("INSERT INTO settings (key, value) VALUES ('workspace_theme', 'dark')")
 
             prior_prev = root / "prior_preview"
@@ -283,7 +310,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             init_db(prior_prev / "monocode.db")
             init_sidecar(prior_prev / "monocode.db.gpui.sqlite3")
 
-            with sqlite3.connect(prior_prev / "monocode.db") as conn:
+            with closing(sqlite3.connect(prior_prev / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at) "
                     "VALUES ('prev-s1', '/project', 'claude', 'claude-3', 'default', 'Preview Only Chat', 30, 40)"
@@ -292,7 +319,7 @@ class SeedPreviewDataTests(unittest.TestCase):
                     "INSERT INTO mono_blocks (session_id, seq, block_id, block_json) "
                     "VALUES ('prev-s1', 0, 'b1', '{\"role\":\"user\"}')"
                 )
-            with sqlite3.connect(prior_prev / "monocode.db.gpui.sqlite3") as conn:
+            with closing(sqlite3.connect(prior_prev / "monocode.db.gpui.sqlite3")) as conn, conn:
                 conn.execute("INSERT INTO settings (key, value) VALUES ('workspace_theme', 'light')")
                 conn.execute("INSERT INTO settings (key, value) VALUES ('preview_flag', 'enabled')")
 
@@ -304,7 +331,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             report = seed.seed_preview(main_src, dest, prior_preview=prior_prev)
             self.assertEqual(report["preview_only_chats_merged"], 1)
 
-            with sqlite3.connect(dest / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db")) as conn, conn:
                 sessions = conn.execute("SELECT id, title FROM sessions ORDER BY id").fetchall()
                 self.assertEqual(
                     sessions,
@@ -313,7 +340,7 @@ class SeedPreviewDataTests(unittest.TestCase):
                 blocks = conn.execute("SELECT session_id, block_id FROM mono_blocks").fetchall()
                 self.assertEqual(blocks, [("prev-s1", "b1")])
 
-            with sqlite3.connect(dest / "monocode.db.gpui.sqlite3") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db.gpui.sqlite3")) as conn, conn:
                 settings_dict = dict(conn.execute("SELECT key, value FROM settings").fetchall())
                 self.assertEqual(settings_dict.get("workspace_theme"), "dark")
                 self.assertEqual(settings_dict.get("preview_flag"), "enabled")
@@ -329,7 +356,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             main_src.mkdir()
             init_db(main_src / "monocode.db")
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at, provider_account_id) "
                     "VALUES ('chat-shared', '/main-proj', 'codex', 'gpt-5', 'default', 'Main Chat Title', 100, 200, 'acc-main')"
@@ -338,7 +365,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             prior_prev = root / "prior_prev"
             prior_prev.mkdir()
             init_db(prior_prev / "monocode.db")
-            with sqlite3.connect(prior_prev / "monocode.db") as conn:
+            with closing(sqlite3.connect(prior_prev / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at, provider_account_id) "
                     "VALUES ('chat-shared', '/prev-proj', 'claude', 'claude-3-opus', 'default', 'Preview Diverged Title', 100, 250, 'acc-preview')"
@@ -356,7 +383,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             report = seed.seed_preview(main_src, dest, prior_preview=prior_prev)
             self.assertEqual(report["chat_collisions_preserved_under_new_uuid"], 1)
 
-            with sqlite3.connect(dest / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db")) as conn, conn:
                 main_row = conn.execute(
                     "SELECT id, cwd, harness, title, provider_account_id FROM sessions WHERE id='chat-shared'"
                 ).fetchone()
@@ -391,7 +418,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             app_att_path = f"{main_str}/monocode.db.threads/s1/attachments/file.png"
             external_proj = "/Users/developer/my-projects/repo"
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 blocks = json.dumps([{"role": "user", "attachments": [{"path": app_att_path}]}])
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, blocks_json, created_at, updated_at) "
@@ -403,7 +430,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             seed.seed_preview(main_src, dest)
             dest_str = str(dest.resolve())
 
-            with sqlite3.connect(dest / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db")) as conn, conn:
                 cwd, blocks_json = conn.execute("SELECT cwd, blocks_json FROM sessions WHERE id='s1'").fetchone()
                 self.assertEqual(cwd, external_proj)
                 parsed = json.loads(blocks_json)
@@ -419,7 +446,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             main_src.mkdir()
             init_db(main_src / "monocode.db")
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at) "
                     "VALUES ('s1', '/p', 'codex', 'gpt', 'default', 'Chat 1', 1, 2)"
@@ -429,7 +456,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             seed.seed_preview(main_src, dest1)
             self.assertTrue((dest1 / "monocode.db").is_file())
 
-            with sqlite3.connect(dest1 / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest1 / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at) "
                     "VALUES ('prev-1', '/p', 'claude', 'opus', 'default', 'Preview Chat', 3, 4)"
@@ -439,7 +466,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             report = seed.seed_preview(main_src, dest2, prior_preview=dest1)
             self.assertTrue(report["complete"])
 
-            with sqlite3.connect(dest2 / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest2 / "monocode.db")) as conn, conn:
                 ids = [r[0] for r in conn.execute("SELECT id FROM sessions ORDER BY id").fetchall()]
                 self.assertEqual(ids, ["prev-1", "s1"])
 
@@ -466,7 +493,7 @@ class SeedPreviewDataTests(unittest.TestCase):
                 }
             ]
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, blocks_json, created_at, updated_at) "
                     "VALUES ('s1', '/home/user/code', 'codex', 'gpt-4', 'default', 'Prompt Preservation Test', ?, 1, 2)",
@@ -477,7 +504,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             seed.seed_preview(main_src, dest)
             dest_str = str(dest.resolve())
 
-            with sqlite3.connect(dest / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db")) as conn, conn:
                 blocks_raw = conn.execute("SELECT blocks_json FROM sessions WHERE id='s1'").fetchone()[0]
                 parsed = json.loads(blocks_raw)[0]
                 # Attachment path rebased to dest
@@ -496,7 +523,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             init_db(main_src / "monocode.db")
             init_sidecar(main_src / "monocode.db.gpui.sqlite3")
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at) "
                     "VALUES ('colliding-s1', '/proj', 'codex', 'gpt-4', 'default', 'Main Chat', 10, 20)"
@@ -507,7 +534,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             init_db(prior_prev / "monocode.db")
             init_sidecar(prior_prev / "monocode.db.gpui.sqlite3")
 
-            with sqlite3.connect(prior_prev / "monocode.db") as conn:
+            with closing(sqlite3.connect(prior_prev / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at) "
                     "VALUES ('colliding-s1', '/proj-prior', 'claude', 'claude-3', 'default', 'Prior Preview Chat', 10, 25)"
@@ -522,7 +549,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             prev_composer.mkdir(parents=True)
             (prev_composer / "draft.json").write_text('{"draft": "unsent"}')
 
-            with sqlite3.connect(prior_prev / "monocode.db.gpui.sqlite3") as conn:
+            with closing(sqlite3.connect(prior_prev / "monocode.db.gpui.sqlite3")) as conn, conn:
                 conn.execute(
                     "INSERT INTO settings (key, value) VALUES (?, ?)",
                     (f"composer_draft:{old_handle}", f'{str(prior_prev.resolve())}/composer-messages/{old_handle}/draft.json')
@@ -536,7 +563,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             self.assertNotEqual(new_id, "colliding-s1")
             new_handle = seed.session_handle(new_id)
 
-            with sqlite3.connect(dest / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db")) as conn, conn:
                 blocks = conn.execute("SELECT session_id, block_id FROM mono_blocks WHERE block_id='b-prev'").fetchall()
                 self.assertEqual(blocks, [(new_id, "b-prev")])
 
@@ -544,7 +571,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             self.assertTrue(dest_composer.is_file())
             self.assertEqual(dest_composer.read_text(), '{"draft": "unsent"}')
 
-            with sqlite3.connect(dest / "monocode.db.gpui.sqlite3") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db.gpui.sqlite3")) as conn, conn:
                 sidecar_rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
                 expected_key = f"composer_draft:{new_handle}"
                 self.assertIn(expected_key, sidecar_rows)
@@ -558,7 +585,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             main_src.mkdir()
             init_db(main_src / "monocode.db")
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute(
                     "INSERT INTO sessions (id, cwd, harness, model, runtime_mode, title, created_at, updated_at) "
                     "VALUES ('session-1', '/proj', 'codex', 'gpt-4', 'default', 'Original Title', 10, 20)"
@@ -568,7 +595,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             prev_report = seed.seed_preview(main_src, prev_dir)
             self.assertTrue(prev_report["complete"])
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute(
                     "UPDATE sessions SET title='Updated In Main', updated_at=30 WHERE id='session-1'"
                 )
@@ -579,7 +606,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             self.assertEqual(report["chat_collisions_preserved_under_new_uuid"], 0)
             self.assertEqual(report["preview_only_chats_merged"], 0)
 
-            with sqlite3.connect(dest / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db")) as conn, conn:
                 rows = conn.execute("SELECT id, title, updated_at FROM sessions").fetchall()
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0], ("session-1", "Updated In Main", 30))
@@ -592,24 +619,82 @@ class SeedPreviewDataTests(unittest.TestCase):
             main_src.mkdir()
             init_db(main_src / "monocode.db")
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 conn.execute("INSERT INTO automations (id, name, enabled, cron) VALUES ('a1', 'Daily Check', 1, '0 9 * * *')")
                 conn.execute("INSERT INTO in_flight_sessions (session_id, claimed_at) VALUES ('s1', 1234567)")
 
             dest = root / "dest"
             seed.seed_preview(main_src, dest)
 
-            with sqlite3.connect(dest / "monocode.db") as conn:
+            with closing(sqlite3.connect(dest / "monocode.db")) as conn, conn:
                 auto = conn.execute("SELECT id, enabled FROM automations WHERE id='a1'").fetchone()
                 self.assertEqual(auto, ("a1", 0))
                 in_flight_count = conn.execute("SELECT count(*) FROM in_flight_sessions").fetchone()[0]
                 self.assertEqual(in_flight_count, 0)
 
-            with sqlite3.connect(main_src / "monocode.db") as conn:
+            with closing(sqlite3.connect(main_src / "monocode.db")) as conn, conn:
                 src_auto = conn.execute("SELECT id, enabled FROM automations WHERE id='a1'").fetchone()
                 self.assertEqual(src_auto, ("a1", 1))
                 src_in_flight = conn.execute("SELECT count(*) FROM in_flight_sessions").fetchone()[0]
                 self.assertEqual(src_in_flight, 1)
+
+    def test_mono_schedules_pause_without_losing_definitions_or_desktop_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            main = root / "main"
+            main.mkdir()
+            init_db(main / "monocode.db")
+            init_sidecar(main / "monocode.db.gpui.sqlite3")
+            roster = {"monos": [{"id": "native", "name": "Keep name", "heartbeatMinutes": 30,
+                                  "outbox": [{"text": "Keep queued message"}]}],
+                      "desktop_source": [{"id": "deleted"}], "hidden_sessions": [7]}
+            with closing(sqlite3.connect(main / "monocode.db.gpui.sqlite3")) as connection, connection:
+                connection.execute("INSERT INTO settings VALUES ('mono-roster',?)", (json.dumps(roster),))
+            snapshot = {"version": 1, "values": {"monocode:mono-roster": json.dumps([
+                {"id": "desktop-only", "name": "Desktop identity"}, {"id": "deleted"}])}}
+            (main / "desktop-preferences.snapshot.json").write_text(json.dumps(snapshot))
+            habit = {"id": "daily", "name": "Keep habit", "instructions": "Keep instructions",
+                     "enabled": True, "runRequested": True, "runNowRequestedAt": 123,
+                     "runningSince": 100, "nextRunAt": 999,
+                     "schedule": {"scheduleKind": "daily"}, "runs": [{"at": 90, "outcome": "ok"}]}
+            habits_path = main / "monos/native/habits.json"
+            habits_path.parent.mkdir(parents=True)
+            habits_path.write_text(json.dumps([habit]))
+            original = {p.relative_to(main): p.read_bytes() for p in main.rglob("*.json")}
+            destination = root / "preview"
+            seed.seed_preview(main, destination)
+            with closing(sqlite3.connect(destination / "monocode.db.gpui.sqlite3")) as connection, connection:
+                paused = json.loads(connection.execute("SELECT value FROM settings WHERE key='mono-roster'").fetchone()[0])
+            self.assertEqual({m["id"]: m["heartbeatMinutes"] for m in paused["monos"]},
+                             {"native": 0, "desktop-only": 0})
+            self.assertEqual(paused["monos"][0]["outbox"], roster["monos"][0]["outbox"])
+            self.assertEqual(paused["hidden_sessions"], [7])
+            actual = json.loads((destination / "monos/native/habits.json").read_text())[0]
+            expected = dict(habit, enabled=False, runRequested=False, runningSince=None)
+            expected.pop("runNowRequestedAt")
+            self.assertEqual(actual, expected)
+            for relative, contents in original.items():
+                self.assertEqual((main / relative).read_bytes(), contents)
+            with closing(sqlite3.connect(main / "monocode.db.gpui.sqlite3")) as connection, connection:
+                self.assertEqual(json.loads(connection.execute("SELECT value FROM settings WHERE key='mono-roster'").fetchone()[0]), roster)
+
+    def test_desktop_only_pausing_initializes_sidecar_without_losing_legacy_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            main = root / "main"
+            main.mkdir()
+            init_db(main / "monocode.db")
+            (main / "desktop-preferences.snapshot.json").write_text(json.dumps({
+                "version": 1, "values": {"monocode:mono-roster": '[{"id":"desktop"}]'}}))
+            (main / "monocode.db.gpui.json").write_text(json.dumps({"unrelated": "keep"}))
+            destination = root / "preview"
+            seed.seed_preview(main, destination)
+            with closing(sqlite3.connect(destination / "monocode.db.gpui.sqlite3")) as connection, connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 1)
+                settings = dict(connection.execute("SELECT key,value FROM settings"))
+            self.assertEqual(settings["unrelated"], "keep")
+            self.assertEqual(json.loads(settings["mono-roster"])["monos"], [{"id": "desktop", "heartbeatMinutes": 0}])
+            self.assertFalse((main / "monocode.db.gpui.sqlite3").exists())
 
     def test_usage_ledger_custom_rates_live_receipts_and_namespace_rebasing(self):
         """Usage ledger merges receipts, price_overrides, and rebases namespaces without mutating sources."""
@@ -632,7 +717,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             main_ns = make_ns("openai", main_profile)
             main_receipt_id = f"native:{main_ns}:r1"
 
-            with sqlite3.connect(main_src / "usage-history.sqlite") as conn:
+            with closing(sqlite3.connect(main_src / "usage-history.sqlite")) as conn, conn:
                 conn.execute(
                     "INSERT INTO usage_receipts (id, provider, model, duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at) "
                     "VALUES (?, 'openai', 'gpt-4', 100, 50, 25, 0, 0, 1000)",
@@ -660,7 +745,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             prev_ns = make_ns("anthropic", prev_profile)
             prev_receipt_id = f"native:{prev_ns}:r2"
 
-            with sqlite3.connect(prior_prev / "usage-history.sqlite") as conn:
+            with closing(sqlite3.connect(prior_prev / "usage-history.sqlite")) as conn, conn:
                 conn.execute(
                     "INSERT INTO usage_receipts (id, provider, model, duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at) "
                     "VALUES (?, 'anthropic', 'claude-3', 200, 80, 40, 10, 5, 2000)",
@@ -688,7 +773,7 @@ class SeedPreviewDataTests(unittest.TestCase):
             dest_main_ns = make_ns("openai", dest_main_profile)
             dest_prev_ns = make_ns("anthropic", dest_prev_profile)
 
-            with sqlite3.connect(dest / "usage-history.sqlite") as conn:
+            with closing(sqlite3.connect(dest / "usage-history.sqlite")) as conn, conn:
                 receipt_ids = [r[0] for r in conn.execute("SELECT id FROM usage_receipts ORDER BY id").fetchall()]
                 self.assertIn(f"native:{dest_main_ns}:r1", receipt_ids)
                 self.assertIn(f"native:{dest_prev_ns}:r2", receipt_ids)
@@ -704,10 +789,10 @@ class SeedPreviewDataTests(unittest.TestCase):
                 self.assertEqual(prov_records[0], (f"native:{dest_prev_ns}:r2", f"{dest_prev_ns}:s2", f"native:{dest_prev_ns}:req2"))
 
             # Verify sources unchanged
-            with sqlite3.connect(main_src / "usage-history.sqlite") as conn:
+            with closing(sqlite3.connect(main_src / "usage-history.sqlite")) as conn, conn:
                 src_ids = [r[0] for r in conn.execute("SELECT id FROM usage_receipts").fetchall()]
                 self.assertEqual(src_ids, [main_receipt_id])
-            with sqlite3.connect(prior_prev / "usage-history.sqlite") as conn:
+            with closing(sqlite3.connect(prior_prev / "usage-history.sqlite")) as conn, conn:
                 prev_ids = [r[0] for r in conn.execute("SELECT id FROM usage_receipts").fetchall()]
                 self.assertEqual(prev_ids, [prev_receipt_id])
 

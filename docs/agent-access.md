@@ -25,6 +25,11 @@ can stay visible in history without switching the user's current conversation.
 Retry an uncertain mutation with the same request ID and identical input.
 Unknown fields and invalid options produce errors instead of being ignored.
 
+Ordinary Operator conversations can set `notifyOnComplete: true` on
+`sessions.start` or `sessions.send` to receive that turn's final report through
+their durable message queue. Drafts cannot request completion reports. See
+[Teams and returned results](native/team.md) for controls and recovery behavior.
+
 ## Orchestration workers
 
 Orchestration workers keep their existing scoped `control` workflow and do not receive this app access.

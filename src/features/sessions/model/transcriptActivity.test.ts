@@ -1901,3 +1901,29 @@ describe("subagent model labels", () => {
       expect(subagentModelName(row(model))).toBeUndefined();
   });
 });
+
+describe("webActivitySummary", () => {
+  it("names web search and page reading tools instead of generic tool runs", () => {
+    const search: Block = {
+      id: "search",
+      role: "tool",
+      text: "Web search",
+      tool: {
+        title: "Web search",
+        kind: "web-search",
+      },
+    };
+    const read: Block = {
+      id: "read",
+      role: "tool",
+      text: "Reading a page",
+      tool: {
+        title: "Reading a page",
+      },
+    };
+    expect(workSummaryLine([search], true)).toBe("Searching the web");
+    expect(workSummaryLine([search], false)).toBe("Searched the web");
+    expect(workSummaryLine([read], false)).toBe("Read a page");
+    expect(workSummaryLine([search, read], false)).toBe("Searched the web · Read a page");
+  });
+});

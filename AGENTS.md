@@ -6,9 +6,11 @@ This fork is the user's main Monocode installation at
 provider credentials and the phone's Keychain identity depend on it.
 
 New local builds are **Monocode Preview.app** (`dev.usemono.gpui.preview`).
-For every local Preview package, copy the main setup into a new private
-`Monocode Preview <build>-<timestamp>-<suffix>` data directory and retain
-Preview-only chats from the previous profile. The bundle selects that copy.
+Reuse the installed Preview's existing data directory for local updates so
+Claude Web sign-in, chats and context survive. The user explicitly requested
+no more fresh profiles or repeated sign-in on 11 November 2026.
+Create a fresh private setup only for a first installation or explicitly
+requested isolated testing; retain Preview-only chats when copying a setup.
 Providers, chats, projects, preferences, usage, attachments and mobile identity
 must be available for review; original profiles remain unchanged. Copied
 automation definitions are paused to prevent duplicate runs. Earlier Preview

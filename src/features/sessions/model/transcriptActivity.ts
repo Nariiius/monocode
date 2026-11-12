@@ -1058,6 +1058,44 @@ function currentWorkKind(steps: Block[]): ActivityWorkKind | undefined {
   }
   return undefined;
 }
+function webActivitySummary(steps: Block[], live: boolean): string | undefined {
+  const isWebStep = (b: Block) => {
+    let source: unknown;
+    if (b.tool && typeof b.tool === "object" && "display" in b.tool) {
+      const display = b.tool.display;
+      if (display && typeof display === "object" && "source" in display) {
+        source = display.source;
+      }
+    }
+    const title = b.tool?.title ?? b.text ?? "";
+    return (
+      source === "rendered Claude Web activity" ||
+      b.tool?.kind === "web-search" ||
+      b.tool?.kind === "websearch" ||
+      /^web\s*search$/i.test(title) ||
+      /^reading\s+a\s+page$/i.test(title)
+    );
+  };
+  const toolSteps = steps.filter(isToolBlock);
+  if (toolSteps.length > 0 && toolSteps.every(isWebStep)) {
+    const search = toolSteps.some((b) => {
+      const title = b.tool?.title ?? b.text ?? "";
+      return b.tool?.kind === "web-search" || b.tool?.kind === "websearch" || /^web\s*search$/i.test(title);
+    });
+    const read = toolSteps.some((b) => {
+      const title = b.tool?.title ?? b.text ?? "";
+      return /^reading\s+a\s+page$/i.test(title);
+    });
+    if (search || read) {
+      const labels: string[] = [];
+      if (search) labels.push(live ? "Searching the web" : "Searched the web");
+      if (read) labels.push(live ? "Reading a page" : "Read a page");
+      return labels.join(" · ");
+    }
+  }
+  return undefined;
+}
+
 
 /**
  * What a run of work adds up to, one clause per kind: "Read 3 files · Edited 2
@@ -1069,6 +1107,8 @@ function currentWorkKind(steps: Block[]): ActivityWorkKind | undefined {
 export function workSummaryLine(steps: Block[], live = false): string {
   const appSummary = monoCodeWorkSummary(steps, live);
   if (appSummary) return appSummary;
+  const webSummary = webActivitySummary(steps, live);
+  if (webSummary) return webSummary;
   const tally = tallySteps(steps);
   const notes =
     tally.notes === 1

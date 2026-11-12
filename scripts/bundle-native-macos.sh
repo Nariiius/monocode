@@ -21,7 +21,7 @@ case "$native_role" in
   preview)
     native_name="Monocode Preview"
     native_identifier="dev.usemono.gpui.preview"
-    native_directory="Monocode Preview"
+    native_directory="${MONOCODE_PREVIEW_DIRECTORY:-Monocode Preview}"
     ;;
   distribution)
     native_name="Monocode Native"
@@ -47,14 +47,27 @@ if [ ! -f "$native_binary" ]; then
   exit 1
 fi
 
-# A local Preview is reviewable with the user's real setup, in a fresh copy.
+# Reuse the installed Preview's profile so WebKit sign-in survives updates.
 # Fixtures explicitly opt out; distribution/main packaging never reads profiles.
 native_source="${MONOCODE_PREVIEW_SOURCE:-$HOME/Library/Application Support/Monocode Development}"
+native_existing_directory=""
 if [ "$native_role" = preview ] && [ "$native_data_mode" = dev-data ] && \
-   [ "${MONOCODE_PREVIEW_COPY_SETUP:-1}" != 0 ] && [ -f "$native_source/monocode.db" ]; then
+   [ "${MONOCODE_PREVIEW_COPY_SETUP:-1}" != 0 ] && \
+   [ "${MONOCODE_PREVIEW_FRESH_SETUP:-0}" != 1 ] && [ -z "${MONOCODE_PREVIEW_DIRECTORY:-}" ]; then
+  native_existing_directory="$(PYTHONDONTWRITEBYTECODE=1 python3 scripts/prepare-preview-build.py \
+    --support "$HOME/Library/Application Support" \
+    --reuse-installed "$HOME/Applications/Monocode Preview.app")"
+  if [ -n "$native_existing_directory" ]; then native_directory="$native_existing_directory"; fi
+fi
+if [ "$native_role" = preview ] && [ "$native_data_mode" = dev-data ] && \
+   [ "${MONOCODE_PREVIEW_COPY_SETUP:-1}" != 0 ] && [ -z "$native_existing_directory" ] && \
+   [ -f "$native_source/monocode.db" ]; then
   native_helper="$native_target/examples/migrate_desktop"
+  # Cargo calls its development profile `dev`, but writes it under `debug`.
+  native_cargo_profile="$native_profile"
+  if [ "$native_cargo_profile" = debug ]; then native_cargo_profile=dev; fi
   cargo build --locked --manifest-path crates/monocode-gpui/Cargo.toml \
-    -p monocode-core --example migrate_desktop --profile "$native_profile" \
+    -p monocode-core --example migrate_desktop --profile "$native_cargo_profile" \
     --target-dir "$(dirname "$native_target")" >&2
   native_directory="$(PYTHONDONTWRITEBYTECODE=1 python3 scripts/prepare-preview-build.py \
     --source "$native_source" --support "$HOME/Library/Application Support" \
@@ -72,11 +85,12 @@ cp src-tauri/macos/Assets.car "$native_bundle/Contents/Resources/Assets.car"
 # Add these before signing so the signature covers the notices too.
 native_licenses="$native_bundle/Contents/Resources/licenses"
 mkdir -p "$native_licenses"
-cp LICENSE NOTICE docs/native/LICENSE-GPUI-APACHE docs/native/LICENSE-MERMAID-MIT "$native_licenses/"
+cp LICENSE NOTICE docs/native/LICENSE-GPUI-APACHE docs/native/LICENSE-MERMAID-MIT docs/native/LICENSE-TIKTOKEN-MIT "$native_licenses/"
 cp crates/monocode-gpui/assets/hugeicons.LICENSE \
   crates/monocode-gpui/assets/dark-plus.LICENSE \
   crates/monocode-gpui/assets/native-editor.LICENSE.txt "$native_licenses/"
 cp crates/monocode-gpui/assets/material/LICENSE "$native_licenses/material-icons.LICENSE"
+cp crates/monocode-gpui/src/file_editor/document-assets/LICENSES.txt "$native_licenses/document-engines.LICENSES.txt"
 rm -f "$native_licenses/Geist-OFL.txt"
 # Launch the binary itself: an exec'ing launcher changes the pid version, and macOS
 # then refuses the menu bar item. The app reads MonocodeDataMode from Info.plist.

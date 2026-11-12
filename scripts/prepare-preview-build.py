@@ -9,11 +9,28 @@ import datetime
 import importlib.util
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import subprocess
 import sys
 import uuid
+
+
+def installed_profile(support, bundle):
+    """Retain the exact directory that determines WebKit's signed-in store."""
+    plist = bundle / "Contents/Info.plist"
+    if not plist.is_file():
+        return ""
+    name = plistlib.loads(plist.read_bytes()).get("MonocodeDevelopmentDirectory", "")
+    if not isinstance(name, str) or not re.fullmatch(r"Monocode Preview[A-Za-z0-9 ._-]*", name):
+        raise ValueError("Installed Preview has an invalid private data directory")
+    profile = support / name
+    if (profile / "MIGRATION-INCOMPLETE").exists():
+        raise RuntimeError("Installed Preview setup is incomplete; refusing to reset it")
+    if not (profile / "monocode.db").is_file():
+        raise RuntimeError("Installed Preview database is missing; refusing to reset it")
+    return name
 
 
 def running_preview(support):
@@ -71,11 +88,17 @@ def prepare(source, prior, support, helper, build_label):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--source", type=Path)
     parser.add_argument("--support", type=Path, required=True)
-    parser.add_argument("--helper", type=Path, required=True)
-    parser.add_argument("--label", required=True)
+    parser.add_argument("--helper", type=Path)
+    parser.add_argument("--label")
+    parser.add_argument("--reuse-installed", type=Path)
     args = parser.parse_args()
+    if args.reuse_installed is not None:
+        print(installed_profile(args.support, args.reuse_installed))
+        return
+    if args.source is None or args.helper is None or args.label is None:
+        parser.error("fresh setup requires --source, --helper and --label")
     prior = running_preview(args.support)
     if prior is None:
         registry = args.support / "Monocode Preview Builds/latest.json"
