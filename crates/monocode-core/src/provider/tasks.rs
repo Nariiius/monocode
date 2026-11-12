@@ -566,6 +566,22 @@ impl Protocol {
                     events.push(Event::Tool(tool.clone()));
                 }
             }
+            if subtype == "task_notification" {
+                if let Some(id) = text(&value["task_id"]) {
+                    let status = text(&value["status"]).unwrap_or("completed");
+                    let mut body = format!("Background task {id}: {status}");
+                    if let Some(summary) = text(&value["summary"]) {
+                        body.push('\n');
+                        body.push_str(summary);
+                    }
+                    let severity = matches!(
+                        state(status),
+                        Some(ToolState::Failed | ToolState::Cancelled)
+                    )
+                    .then_some("concern");
+                    self.notice("async-result", body, severity, Some(id), events);
+                }
+            }
             return true;
         }
         false
@@ -1283,7 +1299,11 @@ impl Protocol {
             "response"
                 if value["command"] == "get_state" && value["data"].get("todoPhases").is_some() =>
             {
-                self.omp_todo_update(value, events);
+                // This is a saved-state snapshot, not a model tool call. Text
+                // responders have no task panel and must not appear to use tools.
+                if !self.request.settings.text_only {
+                    self.omp_todo_update(value, events);
+                }
                 // This is also the connection handshake. Preserve the task
                 // snapshot, but let pi_frame configure and start the prompt.
                 false

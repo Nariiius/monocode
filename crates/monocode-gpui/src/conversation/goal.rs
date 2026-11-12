@@ -1,5 +1,6 @@
 use super::*;
 use monocode_core::goal::{self, Binding, Goal, Lease, Status};
+use monocode_core::provider::{NativeGoalAction, NativeGoalUpdate, supports_native_goal};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -10,14 +11,34 @@ pub(super) struct State {
     loaded: bool,
     in_flight: bool,
     expanded: bool,
+    action: Option<NativeGoalAction>,
+    after_stop: Option<NativeGoalAction>,
 }
 impl State {
+    pub(super) fn native(&self) -> bool {
+        self.goal.as_ref().is_some_and(|goal| goal.native)
+    }
     pub(super) fn active(&self) -> bool {
         self.lease.is_some()
     }
 }
 
 impl Conversation {
+    pub(super) fn queue_native_goal_pause(&mut self) {
+        if self.goal.native() && self.goal.in_flight && self.goal.after_stop.is_none() {
+            self.goal.after_stop = Some(NativeGoalAction::Pause);
+        }
+    }
+    pub(super) fn native_goal_needs_control(&self) -> bool {
+        self.goal.goal.as_ref().is_some_and(|goal| {
+            goal.native
+                && goal.status != Status::Completed
+                && !matches!(
+                    goal.native_status.as_deref(),
+                    Some("paused" | "blocked" | "usageLimited" | "budgetLimited")
+                )
+        })
+    }
     fn goal_binding(&self) -> Binding {
         Binding {
             provider: self.summary.provider.clone(),
@@ -41,9 +62,13 @@ impl Conversation {
         let Some(goal) = self.goal.goal.as_ref() else {
             return false;
         };
-        if let Err(error) =
-            locked(&self.store).and_then(|store| goal::save(&store, self.summary.id, goal))
-        {
+        if let Err(error) = locked(&self.store).and_then(|store| {
+            if goal.native {
+                goal::save_native_snapshot(&store, self.summary.id, goal)
+            } else {
+                goal::save(&store, self.summary.id, goal)
+            }
+        }) {
             self.status = format!("Goal paused: could not save progress: {error}");
             self.goal.pending = None;
             self.goal.lease = None;
@@ -67,9 +92,156 @@ impl Conversation {
             self.goal.lease = None;
         }
     }
+    pub(super) fn receive_native_goal(&mut self, update: NativeGoalUpdate, cx: &mut Context<Self>) {
+        let Some(goal) = self.goal.goal.as_mut() else {
+            return;
+        };
+        if goal.binding.provider_id.is_none() {
+            goal.binding.provider_id = self.summary.provider_id.clone();
+        }
+        goal.native = update.native;
+        goal.native_status = Some(update.status.clone());
+        if let Some(objective) = update.objective {
+            goal.objective = objective;
+        }
+        goal.tokens_used = update.tokens_used.or(goal.tokens_used);
+        if update.native {
+            goal.status = match update.status.as_str() {
+                "active" => Status::Running,
+                "complete" | "completed" | "cleared" | "dropped" => Status::Completed,
+                "blocked" => Status::Blocked,
+                _ => Status::Paused,
+            };
+        }
+        goal.revision += 1;
+        self.save_goal(cx);
+    }
+    fn launch_native_goal(&mut self, action: NativeGoalAction, cx: &mut Context<Self>) {
+        let text = match &action {
+            NativeGoalAction::Create { objective, .. } | NativeGoalAction::Resume { objective } => {
+                format!("/goal {objective}")
+            }
+            NativeGoalAction::Get => "/goal status".into(),
+            NativeGoalAction::Pause => "/goal pause".into(),
+            NativeGoalAction::Clear => "/goal clear".into(),
+            NativeGoalAction::Complete => "/goal complete".into(),
+        };
+        let mut message = self.message(text.clone(), Vec::new(), None, cx);
+        message.mode = if self.settings.plan {
+            Some("plan".into())
+        } else if self.settings.orchestrator {
+            Some("orchestrator".into())
+        } else if self.settings.operator {
+            Some("operator".into())
+        } else {
+            None
+        };
+        message.prepared_prompt = Some(text);
+        self.goal.action = Some(action.clone());
+        self.goal.in_flight = true;
+        self.settings.native_goal = Some(action);
+        self.launch_message(message, cx);
+        self.settings.native_goal = None;
+        if !self.busy {
+            self.goal.in_flight = false;
+            self.goal.action = None;
+            self.pause_goal("Native goal operation could not start", cx);
+        }
+    }
     pub(super) fn goal_command(&mut self, request: &str, cx: &mut Context<Self>) {
         self.restore_goal();
-        let command = request.trim();
+        let command = match request.trim() {
+            "stop" | "off" | "reset" | "none" | "cancel" | "drop" => "clear",
+            command => command,
+        };
+        let mut native = self.goal.goal.as_ref().is_some_and(|goal| goal.native);
+        if self.goal.goal.is_none()
+            && matches!(command, "" | "status")
+            && supports_native_goal(Kind::from_id(&self.summary.provider))
+            && self.summary.provider_id.is_some()
+            && !self.busy
+            && !self.stopping
+            && !self.loading
+            && !self.is_remote()
+            && !self.fork_pending
+            && !self.editing_last_turn.pending()
+            && !self.needs_history_restore()
+            && let Ok(mut goal) = Goal::create("Native provider goal status", self.goal_binding())
+        {
+            goal.native = true;
+            goal.status = Status::Paused;
+            self.goal.goal = Some(goal);
+            if !self.save_goal(cx) {
+                return;
+            }
+            native = true;
+        }
+        if native && matches!(command, "pause" | "clear") && self.goal.in_flight {
+            self.goal.after_stop = Some(if command == "clear" {
+                NativeGoalAction::Clear
+            } else {
+                NativeGoalAction::Pause
+            });
+            self.stop(cx);
+            self.status =
+                "Interrupting native goal; its stop control will finish when the stream closes"
+                    .into();
+            self.input.update(cx, |input, cx| {
+                input.take(cx);
+            });
+            cx.notify();
+            return;
+        }
+        if native
+            && !self.busy
+            && !self.stopping
+            && matches!(command, "" | "status" | "pause" | "clear" | "complete")
+        {
+            if self.is_remote()
+                || self.loading
+                || self.fork_pending
+                || self.editing_last_turn.pending()
+                || self.needs_history_restore()
+            {
+                self.status =
+                    "Load this local conversation before controlling its native goal".into();
+                cx.notify();
+                return;
+            }
+            let binding = self.goal_binding();
+            let mut candidate = self.goal.goal.clone().unwrap();
+            if let Err(error) = candidate.resume(&binding) {
+                self.status = error;
+                cx.notify();
+                return;
+            }
+            if command == "complete" && self.summary.provider != "codex" {
+                self.status =
+                    "This provider has no host mark-complete operation; use /goal clear".into();
+                cx.notify();
+                return;
+            }
+            let action = match command {
+                "pause" => NativeGoalAction::Pause,
+                "clear" => NativeGoalAction::Clear,
+                "complete" => NativeGoalAction::Complete,
+                _ => NativeGoalAction::Get,
+            };
+            match locked(&self.store).and_then(|store| Lease::acquire(&store, self.summary.id)) {
+                Ok(lease) => self.goal.lease = Some(lease),
+                Err(error) => {
+                    self.status = error;
+                    cx.notify();
+                    return;
+                }
+            }
+            self.input.update(cx, |input, cx| {
+                input.take(cx);
+            });
+            self.goal.expanded = true;
+            self.launch_native_goal(action, cx);
+            return;
+        }
         if command.is_empty() || command == "status" {
             self.goal.expanded = true;
             self.status = self
@@ -96,7 +268,7 @@ impl Conversation {
             || self.stopping
             || self.loading
             || self.needs_history_restore()
-            || (self.fork_pending || self.editing_last_turn.pending())
+            || self.editing_last_turn.pending()
             || self.is_remote()
             || self.settings.mono.is_some()
             || self.settings.worktree_removed
@@ -105,6 +277,20 @@ impl Conversation {
         {
             self.status="Goal controls require a loaded local conversation without pending work or attachments".into();
             cx.notify();
+            return;
+        }
+        if command == "clear" {
+            if let Some(goal) = self.goal.goal.as_mut() {
+                goal.status = Status::Completed;
+                goal.reason = Some("Monocode goal cleared by you".into());
+                goal.revision += 1;
+                self.save_goal(cx);
+            }
+            self.goal.lease = None;
+            self.goal.pending = None;
+            self.input.update(cx, |input, cx| {
+                input.take(cx);
+            });
             return;
         }
         if command == "complete" {
@@ -156,7 +342,10 @@ impl Conversation {
                 return;
             }
             match Goal::create(command, binding) {
-                Ok(goal) => candidate = Some(goal),
+                Ok(mut goal) => {
+                    goal.native = supports_native_goal(Kind::from_id(&self.summary.provider));
+                    candidate = Some(goal);
+                }
                 Err(error) => {
                     self.status = error;
                     cx.notify();
@@ -180,7 +369,22 @@ impl Conversation {
             input.take(cx);
         });
         self.goal.expanded = true;
-        self.launch_goal_turn(cx);
+        if let Some(goal) = self.goal.goal.as_ref().filter(|goal| goal.native) {
+            let action = if command == "resume" {
+                NativeGoalAction::Resume {
+                    objective: goal.objective.clone(),
+                }
+            } else {
+                NativeGoalAction::Create {
+                    objective: goal.objective.clone(),
+                    fallback_id: goal.id.clone(),
+                    fallback_prompt: goal.prompt(),
+                }
+            };
+            self.launch_native_goal(action, cx);
+        } else {
+            self.launch_goal_turn(cx);
+        }
     }
     fn launch_goal_turn(&mut self, cx: &mut Context<Self>) {
         if self.fork_pending || self.busy || self.stopping || self.goal.lease.is_none() {
@@ -225,6 +429,57 @@ impl Conversation {
             return;
         }
         self.goal.in_flight = false;
+        let action = self.goal.action.take();
+        if self.goal.goal.as_ref().is_some_and(|goal| goal.native) {
+            if let Some(goal) = self.goal.goal.as_mut() {
+                if goal.binding.provider_id.is_none() {
+                    goal.binding.provider_id = self.summary.provider_id.clone();
+                }
+                if action.as_ref().is_some_and(NativeGoalAction::runs) {
+                    goal.total_iterations += 1;
+                }
+                if success && self.summary.provider == "claude" {
+                    match action {
+                        Some(NativeGoalAction::Clear) => {
+                            goal.status = Status::Completed;
+                            goal.native_status = Some("cleared".into());
+                        }
+                        Some(NativeGoalAction::Pause) => {
+                            goal.status = Status::Paused;
+                            goal.native_status = Some("paused".into());
+                        }
+                        _ => {
+                            goal.status = Status::Paused;
+                            goal.reason = Some("Read Claude's native status in the transcript; resume requires an explicit /goal resume".into());
+                        }
+                    }
+                }
+                if !success || goal.status == Status::Running {
+                    goal.pause(if success { "Provider yielded; explicit resume required. Use /goal status to inspect native state" } else { "Native goal stopped or failed; inspect status before retrying" });
+                }
+                goal.revision += 1;
+            }
+            let saved = self.save_goal(cx);
+            self.goal.pending = None;
+            self.goal.lease = None;
+            if let Some(action) = self.goal.after_stop.take()
+                && saved
+            {
+                let lease =
+                    locked(&self.store).and_then(|store| Lease::acquire(&store, self.summary.id));
+                match lease {
+                    Ok(lease) => {
+                        self.goal.lease = Some(lease);
+                        self.launch_native_goal(action, cx);
+                    }
+                    Err(error) => {
+                        self.status = format!("Native goal stopped; final control failed: {error}");
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         let rows = self.transcript.read(cx).source_rows();
         let from = rows
             .iter()
@@ -292,7 +547,7 @@ impl Conversation {
             .max_h(px(180.))
             .overflow_y_scroll()
             .role(Role::Group)
-            .aria_label("Local goal progress")
+            .aria_label("Goal progress")
             .px_4()
             .py_2()
             .flex()
@@ -329,7 +584,14 @@ impl Conversation {
                                 cx.notify();
                             })),
                     )
-                    .child(format!("{status} · {} turns", goal.total_iterations)),
+                    .child(format!(
+                        "{} · {status}",
+                        if goal.native {
+                            "Native provider goal"
+                        } else {
+                            "Monocode goal (fallback)"
+                        }
+                    )),
             );
         if goal.status != Status::Completed {
             bar = bar.child(
@@ -343,13 +605,21 @@ impl Conversation {
                     .cursor_pointer()
                     .child(icon(if active { "queue-pause" } else { "queue-play" }, 12.))
                     .child(if active {
-                        "Pause after current turn"
+                        if goal.native {
+                            "Pause native goal"
+                        } else {
+                            "Pause after current turn"
+                        }
                     } else {
                         "Resume"
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if active {
-                            this.pause_goal("Paused by you; the current turn may finish", cx);
+                            if this.goal.goal.as_ref().is_some_and(|goal| goal.native) {
+                                this.goal_command("pause", cx);
+                            } else {
+                                this.pause_goal("Paused by you; the current turn may finish", cx);
+                            }
                         } else if !this.input.read(cx).content.is_empty() {
                             this.status =
                                 "Your draft is preserved; clear it before resuming the goal".into();
@@ -361,6 +631,23 @@ impl Conversation {
             );
         }
         if self.goal.expanded {
+            bar = bar.child(format!(
+                "{} · {} · {}",
+                goal.binding.provider, goal.binding.account, goal.binding.cwd
+            ));
+            bar = bar.child(format!(
+                "Thread: {}",
+                goal.binding
+                    .provider_id
+                    .as_deref()
+                    .unwrap_or("not yet bound")
+            ));
+            if let Some(status) = &goal.native_status {
+                bar = bar.child(format!("Provider status: {status}"));
+            }
+            if let Some(tokens) = goal.tokens_used {
+                bar = bar.child(format!("Provider goal tokens: {tokens}"));
+            }
             if let Some(reason) = &goal.reason {
                 bar = bar.child(reason.clone());
             }
@@ -389,11 +676,107 @@ mod tests {
     use monocode_core::{store::Store, transcript::Transcript};
     use std::sync::Mutex;
 
+    #[gpui::test]
+    fn native_goal_snapshots_persist_and_finish_without_a_monocode_continuation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let chat = fixture(cx);
+            chat.update(cx, |chat, cx| {
+                chat.summary.provider_id = Some("bound".into());
+                chat.receive_native_goal(
+                    NativeGoalUpdate {
+                        status: "active".into(),
+                        objective: None,
+                        tokens_used: Some(123),
+                        native: true,
+                    },
+                    cx,
+                );
+                chat.receive_native_goal(
+                    NativeGoalUpdate {
+                        status: "active".into(),
+                        objective: Some("Provider-authoritative objective".into()),
+                        tokens_used: Some(456),
+                        native: true,
+                    },
+                    cx,
+                );
+                chat.goal.action = Some(NativeGoalAction::Resume {
+                    objective: "Provider-authoritative objective".into(),
+                });
+                chat.goal_finished(true, cx);
+                assert!(!chat.goal.active());
+                assert!(chat.goal.pending.is_none());
+                assert!(!chat.busy);
+                let goal = goal::load(&locked(&chat.store).unwrap(), chat.summary.id)
+                    .unwrap()
+                    .unwrap();
+                assert!(goal.native);
+                assert_eq!(goal.objective, "Provider-authoritative objective");
+                assert_eq!(goal.tokens_used, Some(456));
+                assert_eq!(goal.status, Status::Paused);
+                assert!(
+                    goal.progress.is_empty(),
+                    "native runs never parse the fallback report contract"
+                );
+                chat.goal = State::default();
+                chat.restore_goal();
+                assert!(!chat.goal.active());
+                assert!(chat.goal.pending.is_none());
+                assert!(chat.native_goal_needs_control());
+                assert!(!chat.busy);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn native_goal_fallback_is_labelled_and_keeps_the_existing_bounded_driver(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let chat = fixture(cx);
+            chat.update(cx, |chat, cx| {
+                chat.receive_native_goal(
+                    NativeGoalUpdate {
+                        status: "Monocode fallback: unsupported".into(),
+                        objective: None,
+                        tokens_used: None,
+                        native: false,
+                    },
+                    cx,
+                );
+                report(chat, "continue", cx);
+                chat.goal_finished(true, cx);
+                assert!(!chat.goal.goal.as_ref().unwrap().native);
+                assert!(chat.goal.pending.is_some());
+                assert!(chat.goal.active());
+                chat.pause_goal("Test fixture finished", cx);
+                assert!(chat.goal.pending.is_none());
+                assert!(!chat.goal.active());
+                assert!(!chat.busy);
+            });
+        });
+    }
+
     fn fixture(cx: &mut gpui::App) -> Entity<Conversation> {
-        let store = Store::open(Path::new(":memory:")).unwrap();
+        // Lease ownership uses the database path, so parallel fixtures need
+        // distinct paths even though each creates its own first session.
+        static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "monocode-goal-fixture-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let store = Store::open(&directory.join("goal.db")).unwrap();
         let session = store.create("omp", "/isolated-goal-fixture").unwrap();
         let database = Arc::new(Mutex::new(store));
         cx.new(|cx| {
+            cx.on_release(move |_, _| {
+                let _ = std::fs::remove_dir_all(directory);
+            })
+            .detach();
             let mut chat = Conversation::new(session, database, cx);
             chat.loaded = true;
             chat.goal.loaded = true;

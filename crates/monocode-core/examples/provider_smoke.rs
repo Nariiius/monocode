@@ -4,7 +4,18 @@ use std::sync::{atomic::AtomicBool, Arc};
 fn main() -> Result<(), String> {
     let name = std::env::args().nth(1).unwrap_or_else(|| "codex".into());
     let kind = Kind::parse(&name).ok_or_else(|| format!("Unknown provider: {name}"))?;
-    let binary = provider::resolve(kind).ok_or("CLI not installed")?;
+    let binary = std::env::var_os("MONOCODE_PROVIDER_BINARY")
+        .map(std::path::PathBuf::from)
+        .or_else(|| provider::resolve(kind))
+        .ok_or("CLI not installed")?;
+    if std::env::args().nth(2).as_deref() == Some("--usage") {
+        let snapshot = monocode_core::usage::fetch(kind).map_err(|error| error.message)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     if std::env::args().nth(2).as_deref() == Some("--models") {
         for model in monocode_core::catalog::models(kind)? {
             println!(
@@ -34,7 +45,10 @@ fn main() -> Result<(), String> {
         let mut text = String::new();
         let mut batches = 0;
         let mut done = false;
-        provider::run(
+        let (tx, rx) = std::sync::mpsc::channel();
+        let confirm_session =
+            kind == Kind::Freebuff && std::env::args().any(|arg| arg == "--confirm-session");
+        provider::run_with_controls(
             Request {
                 kind,
                 binary: binary.clone(),
@@ -45,6 +59,7 @@ fn main() -> Result<(), String> {
                 settings: Default::default(),
             },
             Arc::new(AtomicBool::new(false)),
+            confirm_session.then_some(rx),
             |events| {
                 batches += 1;
                 for event in events {
@@ -54,6 +69,17 @@ fn main() -> Result<(), String> {
                             text.push_str(&delta);
                         }
                         Event::SessionId(value) => id = Some(value),
+                        Event::Approval(approval)
+                            if confirm_session
+                                && approval.title == "Freebuff Session Confirmation" =>
+                        {
+                            println!("SESSION: {}", approval.detail);
+                            tx.send(monocode_core::agent::Control {
+                                id: approval.id,
+                                decision: monocode_core::agent::Decision::Allow,
+                            })
+                            .map_err(|e| e.to_string())?;
+                        }
                         Event::Done => done = true,
                         _ => {}
                     }
@@ -85,6 +111,7 @@ fn inspect(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
     let mut last_text = None;
     let mut done = false;
     let mut messages = 0;
+    let mut reasoning = 0;
     provider::run(Request {
         kind, binary, cwd: std::env::current_dir().map_err(|e| e.to_string())?,
         prompt: "Inspect this repository using git status --short and git diff --stat. Do not change any files. Send one brief progress message before running the tools, then report the current changes in Markdown with two headings, bullets, inline code, and a small fenced Rust example. Keep the final explanation between 150 and 220 words. Use the actual tools; do not ask me to paste output.".into(),
@@ -98,15 +125,26 @@ fn inspect(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
                     first_text.get_or_insert(started.elapsed()); last_text = Some(started.elapsed());
                     print!("{delta}");
                 },
-                Event::Tool(tool) => { if tools.insert(tool.id.clone()) { println!("\n[{:.2}s] TOOL {} {}", started.elapsed().as_secs_f32(), tool.name, tool.input); } },
+                Event::Reasoning(delta) if !delta.is_empty() => { reasoning += 1; println!("\n[{:.2}s] REASONING {} bytes", started.elapsed().as_secs_f32(), delta.len()); },
+                Event::Tool(tool) if tools.insert(tool.id.clone()) => { println!("\n[{:.2}s] TOOL {} {}", started.elapsed().as_secs_f32(), tool.name, tool.input); },
                 Event::Done => done = true,
                 _ => {},
             }
         }
         Ok(())
     })?;
-    println!("\nLIVE: provider={} completed={done} tools={} messages={messages} text_batches={text_batches} first_text={first_text:?} last_text={last_text:?} elapsed={:?}", kind.label(), tools.len(), started.elapsed());
-    if !done || tools.is_empty() || text_batches < 2 || messages < 2 {
+    println!(
+        "\nLIVE: provider={} completed={done} tools={} messages={messages} text_batches={text_batches} first_text={first_text:?} last_text={last_text:?} elapsed={:?}",
+        kind.label(),
+        tools.len(),
+        started.elapsed()
+    );
+    if !done
+        || tools.is_empty()
+        || text_batches < 2
+        || messages < if kind == Kind::Freebuff { 1 } else { 2 }
+        || (kind == Kind::Freebuff && reasoning == 0)
+    {
         return Err(
             "Live repository request did not exercise tools and incremental messages".into(),
         );

@@ -9,6 +9,38 @@ use monocode_core::{
 };
 use serde_json::{Value, json};
 
+fn raw_phases(value: &Value) -> Option<Value> {
+    for key in ["phases", "todoPhases", "todo_phases"] {
+        if let Some(rows) = value.get(key).filter(|v| v.is_array()) {
+            return Some(rows.clone());
+        }
+    }
+    for key in ["data", "details", "payload"] {
+        if let Some(phases) = value.get(key).and_then(raw_phases) {
+            return Some(phases);
+        }
+    }
+    None
+}
+
+fn raw_phases_from_call(call: &ToolCall) -> Option<Value> {
+    call.display
+        .as_ref()
+        .and_then(raw_phases)
+        .or_else(|| {
+            serde_json::from_str::<Value>(&call.output)
+                .ok()
+                .as_ref()
+                .and_then(raw_phases)
+        })
+        .or_else(|| {
+            serde_json::from_str::<Value>(&call.input)
+                .ok()
+                .as_ref()
+                .and_then(raw_phases)
+        })
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct CapturedBinding {
     pub provider: String,
@@ -78,23 +110,31 @@ pub(crate) struct State {
     pub captured_binding: Option<CapturedBinding>,
     pub confirmed_phases: Vec<Value>,
     pub phases: Vec<PhaseEditor>,
+    pub snapshot: Option<TaskList>,
+    pub native_phases: Option<Value>,
+    seen_snapshot: Option<String>,
+    baseline: Option<Value>,
+    newer_snapshot: bool,
 }
 
 impl State {
     pub fn progress_counts(&self) -> (usize, usize) {
-        let mut done = 0;
-        let mut total = 0;
-        for phase in &self.phases {
-            for task in &phase.tasks {
-                if task.status == TaskStatus::Completed {
-                    done += 1;
-                }
-                if !matches!(task.status, TaskStatus::Cancelled | TaskStatus::Abandoned) {
-                    total += 1;
-                }
-            }
-        }
+        let tasks = self.phases.iter().flat_map(|phase| phase.tasks.iter());
+        let done = tasks
+            .clone()
+            .filter(|task| task.status == TaskStatus::Completed)
+            .count();
+        let total = tasks
+            .filter(|task| !matches!(task.status, TaskStatus::Abandoned | TaskStatus::Cancelled))
+            .count();
         (done, total)
+    }
+
+    fn dirty(&self, cx: &gpui::App) -> bool {
+        self.baseline.as_ref().is_some_and(|baseline| {
+            self.serialize_for_save(cx)
+                .map_or(true, |(_, edited)| &edited != baseline)
+        })
     }
 
     pub fn cycle_status(&mut self, p_idx: usize, t_idx: usize) {
@@ -223,6 +263,7 @@ impl State {
                 raw: raw_phase,
             });
         }
+        self.baseline = self.serialize_for_save(cx).ok().map(|(_, edited)| edited);
     }
 
     pub fn serialize_for_save(&self, cx: &gpui::App) -> Result<(Value, Value), String> {
@@ -271,8 +312,8 @@ impl Conversation {
     }
 
     pub(super) fn omp_tasks_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        bar_trigger("omp-tasks-trigger", "list-bullet", "Tasks".into())
-            .aria_label("Edit tasks")
+        workspace_button("omp-tasks-trigger", "list-bullet", "Tasks".into(), true)
+            .aria_label("Conversation tasks")
             .aria_expanded(self.omp_tasks.open)
             .child(self.omp_tasks.anchor.probe())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -290,6 +331,85 @@ impl Conversation {
     }
 
     pub(crate) fn open_omp_tasks(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.monitor.open = false;
+        self.tree.open = false;
+        self.close_inspector(cx);
+        self.omp_tasks.open = true;
+        self.sync_tasks_from_history(cx);
+        if self.needs_history_restore() {
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
+    /// Read this chat's latest structured snapshot, without launching a provider.
+    pub(crate) fn sync_tasks_from_history(&mut self, cx: &mut Context<Self>) {
+        if self.needs_history_restore() || self.omp_tasks.saving {
+            return;
+        }
+        let transcript = self.transcript.read(cx);
+        let snapshot = transcript.latest_tasks();
+        let raw = transcript
+            .history_rows()
+            .iter()
+            .rev()
+            .find_map(|row| {
+                if row.role != "tool" {
+                    return None;
+                }
+                let call = serde_json::from_str::<ToolCall>(&row.text).ok()?;
+                if call.state != monocode_core::tool::ToolState::Completed {
+                    return None;
+                }
+                if !matches!(call.panel(), Some(Panel::Tasks(_))) {
+                    return None;
+                }
+                Some(raw_phases_from_call(&call))
+            })
+            .flatten();
+        let fingerprint = serde_json::to_string(&(&snapshot, &raw)).unwrap_or_default();
+        if self.omp_tasks.seen_snapshot.as_deref() == Some(&fingerprint) {
+            return;
+        }
+        self.omp_tasks.seen_snapshot = Some(fingerprint);
+        self.omp_tasks.snapshot = snapshot;
+        self.omp_tasks.native_phases = raw.clone();
+        if self.omp_tasks.dirty(cx) {
+            self.omp_tasks.newer_snapshot = true;
+        } else {
+            self.install_task_snapshot(raw, cx);
+        }
+        cx.notify();
+    }
+
+    fn install_task_snapshot(&mut self, raw: Option<Value>, cx: &mut Context<Self>) {
+        self.omp_tasks
+            .install_phases(&raw.unwrap_or_else(|| json!([])), cx);
+        self.omp_tasks.newer_snapshot = false;
+        self.omp_tasks.error = None;
+        self.omp_tasks.captured_binding = Some(self.task_binding());
+    }
+
+    fn task_binding(&self) -> CapturedBinding {
+        CapturedBinding {
+            provider: self.summary.provider.clone(),
+            provider_id: self.summary.provider_id.clone(),
+            account_id: self.settings.account.id.clone(),
+            external_session: self
+                .settings
+                .external_session
+                .as_ref()
+                .map(|b| b.session_id.clone()),
+        }
+    }
+
+    fn reload_task_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.install_task_snapshot(self.omp_tasks.native_phases.clone(), cx);
+        cx.notify();
+    }
+
+    fn read_native_tasks(&mut self, cx: &mut Context<Self>) {
         if !self.is_omp() {
             return;
         }
@@ -349,6 +469,10 @@ impl Conversation {
                 this.omp_tasks.loading = false;
                 match result {
                     Ok(phases_val) => {
+                        this.omp_tasks.snapshot =
+                            TaskList::from_value(&json!({"phases": &phases_val}));
+                        this.omp_tasks.native_phases = Some(phases_val.clone());
+                        this.omp_tasks.newer_snapshot = false;
                         this.omp_tasks.install_phases(&phases_val, cx);
                     }
                     Err(err) => {
@@ -368,7 +492,152 @@ impl Conversation {
         cx.notify();
     }
 
+    fn readonly_tasks_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let snapshot = self.omp_tasks.snapshot.as_ref();
+        let mut rows = div()
+            .id("current-task-list")
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2();
+        if let Some(list) = snapshot {
+            if !list.explanation.is_empty() {
+                rows = rows.child(
+                    div()
+                        .text_color(content(0.5))
+                        .child(list.explanation.clone()),
+                );
+            }
+            for (index, task) in list.items.iter().enumerate() {
+                let (glyph, color, label) = status_icon_and_color(task.status);
+                let mut text = div().min_w_0().flex_1().flex().flex_col().gap_1();
+                if let Some(phase) = &task.phase
+                    && (index == 0 || list.items[index - 1].phase.as_ref() != Some(phase))
+                {
+                    text = text.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(content(0.5))
+                            .child(phase.clone()),
+                    );
+                }
+                text = text.child(div().text_color(color).child(task.text.clone()));
+                if let Some(details) = &task.details {
+                    text = text.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(content(0.5))
+                            .child(details.clone()),
+                    );
+                }
+                if let Some(blocker) = &task.blocker {
+                    text = text.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0xfbbf24))
+                            .child(format!("Blocked: {blocker}")),
+                    );
+                }
+                rows = rows.child(
+                    div()
+                        .id(("current-task", index))
+                        .role(Role::Group)
+                        .aria_label(format!("{label}: {}", task.text))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .py_1()
+                        .child(icon(glyph, 14.).text_color(color))
+                        .child(text),
+                );
+            }
+        }
+        if snapshot.is_none_or(|list| list.items.is_empty()) {
+            rows = rows.child(
+                div()
+                    .text_color(content(0.5))
+                    .child("No tasks reported in this chat."),
+            );
+        }
+        let mut body = div()
+            .id("conversation-tasks-readonly")
+            .role(Role::Group)
+            .aria_label("Conversation tasks")
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(12.))
+            .text_color(content(0.85))
+            .child(
+                div()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(content(0.1))
+                    .flex()
+                    .gap_2()
+                    .child(icon("list-bullet", 16.))
+                    .child("Tasks")
+                    .when_some(snapshot.map(TaskList::progress), |d, progress| {
+                        d.child(div().text_color(content(0.5)).child(progress))
+                    }),
+            )
+            .child(rows);
+        if self.omp_tasks.newer_snapshot {
+            body = body.child(
+                div()
+                    .p_3()
+                    .text_color(rgb(0xfbbf24))
+                    .child("Showing current tasks. Your unsaved edits are preserved."),
+            );
+        }
+        if let Some(error) = &self.omp_tasks.error {
+            body = body.child(div().p_3().text_color(rgb(0xf87171)).child(error.clone()));
+        }
+        if self.is_omp() && self.can_duplicate(cx) {
+            body = body.child(
+                div()
+                    .id("read-native-task-state")
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(content(0.1))
+                    .child(if self.omp_tasks.dirty(cx) {
+                        "Discard edits and load OMP tasks"
+                    } else {
+                        "Load native OMP tasks for editing"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.read_native_tasks(cx))),
+            );
+        }
+        popover(
+            "omp-tasks-panel",
+            Anchor::Slot(self.omp_tasks.anchor.clone()),
+        )
+        .side(Side::Top)
+        .width(500.)
+        .height(540.)
+        .on_dismiss(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| this.close_omp_tasks(cx));
+        })
+        .child(body)
+        .into_any_element()
+    }
+
     pub(crate) fn save_omp_tasks(&mut self, cx: &mut Context<Self>) {
+        if !self.is_omp() {
+            self.omp_tasks.error = Some("Task editing is available for native OMP phases".into());
+            return;
+        }
+        if self.omp_tasks.newer_snapshot {
+            self.omp_tasks.error = Some("Tasks changed in this chat. Reload the latest snapshot before saving; your edits are preserved.".into());
+            cx.notify();
+            return;
+        }
         if self.omp_tasks.saving || self.omp_tasks.loading {
             return;
         }
@@ -462,35 +731,44 @@ impl Conversation {
         confirmed_phases: &Value,
         cx: &mut Context<Self>,
     ) {
-        if let Some(list) = TaskList::from_value(&json!({ "phases": confirmed_phases })) {
-            self.transcript.update(cx, |view, cx| {
-                if let Some(idx) = view.history_rows().iter().rposition(|r| {
-                    r.role == "tool"
-                        && serde_json::from_str::<ToolCall>(&r.text)
-                            .ok()
-                            .is_some_and(|call| matches!(call.panel(), Some(Panel::Tasks(_))))
-                }) && let Ok(mut call) =
-                    serde_json::from_str::<ToolCall>(&view.history_rows()[idx].text)
-                {
-                    call.panel = Some(Panel::Tasks(list.clone()));
-                    call.input = serde_json::to_string(&json!({ "phases": confirmed_phases }))
-                        .unwrap_or_default();
-                    if let Ok(serialized) = serde_json::to_string(&call) {
-                        let mut updated_row = view.history_rows()[idx].clone();
-                        updated_row.text = serialized;
-                        view.patch(idx, vec![updated_row.clone()], cx);
-                        if let Ok(mut store) = locked(&self.store) {
-                            let _ = store.write_rows(self.summary.id, idx, &[updated_row]);
-                        }
-                    }
-                }
-            });
+        let Some(list) = TaskList::from_value(&json!({"phases": confirmed_phases})) else {
+            return;
+        };
+        let mut call = ToolCall::new(
+            &format!("app-tasks:{}", monocode_core::mono::new_id()),
+            "todo",
+        );
+        call.input = json!({"phases": confirmed_phases}).to_string();
+        call.panel = Some(Panel::Tasks(list));
+        call.state = monocode_core::tool::ToolState::Completed;
+        let row = monocode_core::transcript::Row {
+            role: "tool".into(),
+            first: true,
+            sent_at: Some(monocode_core::time::now_ms()),
+            text: serde_json::to_string(&call).unwrap_or_default(),
+        };
+        let start = self.transcript.read(cx).source_rows().len();
+        let saved = locked(&self.store).and_then(|mut store| {
+            store.write_rows(self.summary.id, start, std::slice::from_ref(&row))
+        });
+        if let Err(error) = saved {
+            self.omp_tasks.error = Some(format!(
+                "OMP saved tasks, but the local snapshot could not be saved: {error}"
+            ));
+            return;
         }
+        self.transcript
+            .update(cx, |view, cx| view.patch(start, vec![row], cx));
+        self.sync_tasks_from_history(cx);
+        cx.emit(SessionChanged);
     }
 
     pub(super) fn omp_tasks_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.omp_tasks.open {
             return None;
+        }
+        if !self.is_omp() || self.busy || self.omp_tasks.native_phases.is_none() {
+            return Some(self.readonly_tasks_panel(cx));
         }
         let weak = cx.entity().downgrade();
         let panel = popover(
@@ -510,13 +788,17 @@ impl Conversation {
         let progress_label = if total > 0 && done == total {
             "Complete".into()
         } else {
-            format!("{done} of {total}")
+            if total == 0 {
+                "No tasks".into()
+            } else {
+                format!("{done} of {total}")
+            }
         };
 
         let mut body = div()
             .id("omp-tasks-panel-content")
             .role(Role::Group)
-            .aria_label("OMP Tasks")
+            .aria_label("Conversation tasks")
             .size_full()
             .flex()
             .flex_col()
@@ -583,6 +865,24 @@ impl Conversation {
                     .text_size(px(11.))
                     .text_color(rgb(0xf87171))
                     .child(err.clone()),
+            );
+        }
+
+        if self.omp_tasks.newer_snapshot {
+            body = body.child(
+                div()
+                    .id("task-snapshot-conflict")
+                    .p_3()
+                    .text_color(rgb(0xfbbf24))
+                    .child("New task updates arrived. Your edits are preserved.")
+                    .child(
+                        div()
+                            .id("reload-task-snapshot")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .child("Discard edits and reload")
+                            .on_click(cx.listener(|this, _, _, cx| this.reload_task_snapshot(cx))),
+                    ),
             );
         }
 
@@ -905,17 +1205,27 @@ impl Conversation {
                     .bg(accent_color())
                     .text_color(rgb(0xffffff))
                     .hover(|s| s.opacity(0.9))
-                    .when(self.omp_tasks.saving, |d| d.opacity(0.5).cursor_default())
+                    .when(
+                        self.omp_tasks.saving
+                            || self.omp_tasks.newer_snapshot
+                            || !self.can_duplicate(cx),
+                        |d| d.opacity(0.5).cursor_default(),
+                    )
                     .child(if self.omp_tasks.saving {
                         "Saving…"
                     } else {
                         "Save"
                     })
-                    .when(!self.omp_tasks.saving, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| {
-                            this.save_omp_tasks(cx);
-                        }))
-                    }),
+                    .when(
+                        !self.omp_tasks.saving
+                            && !self.omp_tasks.newer_snapshot
+                            && self.can_duplicate(cx),
+                        |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                this.save_omp_tasks(cx);
+                            }))
+                        },
+                    ),
             );
 
         body = body.child(footer);
@@ -929,6 +1239,88 @@ mod tests {
     use super::*;
     use monocode_core::store::Store;
     use std::sync::Mutex;
+
+    fn task_row(status: &str) -> monocode_core::transcript::Row {
+        let phases = if status == "empty" {
+            json!([])
+        } else {
+            json!([{"name":"Work","native_phase_id":42,"tasks":[{"content":"Verify the fix","status":status,"native_task_id":"task-7"}]}])
+        };
+        let mut call = ToolCall::new("todo:snapshot", "todo");
+        call.input = json!({"phases":phases}).to_string();
+        call.panel = TaskList::from_value(&json!({"phases":phases})).map(Panel::Tasks);
+        call.state = monocode_core::tool::ToolState::Completed;
+        monocode_core::transcript::Row {
+            role: "tool".into(),
+            first: true,
+            sent_at: None,
+            text: serde_json::to_string(&call).unwrap(),
+        }
+    }
+
+    #[gpui::test]
+    fn live_tasks_restore_clear_and_preserve_unsaved_edits_per_chat(cx: &mut gpui::TestAppContext) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let first = store.create("omp", "/project").unwrap();
+        let second = store.create("codex", "/other").unwrap();
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.new(|cx| Conversation::new(first, db.clone(), cx));
+        let other = cx.new(|cx| Conversation::new(second, db, cx));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.transcript
+                .update(cx, |view, cx| view.patch(0, vec![task_row("pending")], cx));
+            chat.sync_tasks_from_history(cx);
+            assert_eq!(
+                chat.omp_tasks.snapshot.as_ref().unwrap().items[0].status,
+                TaskStatus::Pending
+            );
+            assert_eq!(chat.omp_tasks.confirmed_phases[0]["native_phase_id"], 42);
+            chat.omp_tasks.phases[0]
+                .name_input
+                .update(cx, |input, cx| input.set_text("My unsaved edit".into(), cx));
+            chat.busy = true;
+            chat.open_omp_tasks(cx);
+            assert!(
+                !chat.fork_pending,
+                "reading Tasks must never reserve or launch a provider"
+            );
+            chat.transcript.update(cx, |view, cx| {
+                view.patch(0, vec![task_row("completed")], cx)
+            });
+            chat.sync_tasks_from_history(cx);
+            assert_eq!(
+                chat.omp_tasks.snapshot.as_ref().unwrap().items[0].status,
+                TaskStatus::Completed
+            );
+            assert_eq!(
+                chat.omp_tasks.phases[0].name_input.read(cx).content,
+                "My unsaved edit"
+            );
+            assert!(chat.omp_tasks.newer_snapshot);
+            chat.busy = false;
+            chat.save_omp_tasks(cx);
+            assert!(chat.omp_tasks.error.as_ref().unwrap().contains("Reload"));
+            chat.reload_task_snapshot(cx);
+            assert!(!chat.omp_tasks.newer_snapshot);
+            assert_eq!(
+                chat.omp_tasks.phases[0].tasks[0].status,
+                TaskStatus::Completed
+            );
+            chat.transcript
+                .update(cx, |view, cx| view.patch(0, vec![task_row("empty")], cx));
+            chat.sync_tasks_from_history(cx);
+            assert!(chat.omp_tasks.phases.is_empty());
+            assert!(chat.omp_tasks.snapshot.as_ref().unwrap().items.is_empty());
+        });
+        other.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.open_omp_tasks(cx);
+            assert!(chat.omp_tasks.open);
+            assert!(chat.omp_tasks.snapshot.is_none());
+            assert!(!chat.fork_pending);
+        });
+    }
 
     #[gpui::test]
     fn omp_tasks_availability_and_busy_guards(cx: &mut gpui::TestAppContext) {
@@ -955,7 +1347,9 @@ mod tests {
                 assert!(!chat.is_omp());
                 assert!(!chat.omp_tasks.open);
                 chat.open_omp_tasks(cx);
-                assert!(!chat.omp_tasks.open);
+                assert!(chat.omp_tasks.open);
+                assert!(!chat.omp_tasks.loading);
+                assert!(!chat.fork_pending);
             })
             .unwrap();
 
@@ -977,13 +1371,15 @@ mod tests {
                 chat.busy = true;
                 assert!(!chat.can_duplicate(cx));
                 chat.open_omp_tasks(cx);
-                assert!(!chat.omp_tasks.open);
-                assert!(chat.status.contains("settled"));
+                assert!(chat.omp_tasks.open);
+                assert!(!chat.omp_tasks.loading);
+                chat.save_omp_tasks(cx);
+                assert!(chat.omp_tasks.error.as_ref().unwrap().contains("busy"));
 
                 chat.busy = false;
                 chat.fork_pending = true;
                 chat.open_omp_tasks(cx);
-                assert!(!chat.omp_tasks.open);
+                assert!(chat.omp_tasks.open);
             })
             .unwrap();
     }

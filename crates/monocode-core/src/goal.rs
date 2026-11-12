@@ -46,6 +46,12 @@ pub struct Goal {
     pub binding: Binding,
     #[serde(default)]
     pub total_iterations: u32,
+    #[serde(default)]
+    pub native: bool,
+    #[serde(default)]
+    pub native_status: Option<String>,
+    #[serde(default)]
+    pub tokens_used: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +104,9 @@ impl Goal {
             reason: None,
             binding,
             total_iterations: 0,
+            native: false,
+            native_status: None,
+            tokens_used: None,
         })
     }
 
@@ -365,6 +374,24 @@ pub fn load(store: &Store, session: i64) -> Result<Option<Goal>, String> {
 }
 
 pub fn save(store: &Store, session: i64, goal: &Goal) -> Result<(), String> {
+    save_checked(store, session, goal, false)
+}
+
+/// Provider-authoritative snapshots may update an objective only in the same
+/// native goal and exact binding. This never starts or resumes provider work.
+pub fn save_native_snapshot(store: &Store, session: i64, goal: &Goal) -> Result<(), String> {
+    if !goal.native {
+        return Err("Expected a native goal snapshot".into());
+    }
+    save_checked(store, session, goal, true)
+}
+
+fn save_checked(
+    store: &Store,
+    session: i64,
+    goal: &Goal,
+    native_snapshot: bool,
+) -> Result<(), String> {
     let _guard = store_mutex()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -374,7 +401,28 @@ pub fn save(store: &Store, session: i64, goal: &Goal) -> Result<(), String> {
             let existing: Goal = serde_json::from_str(&val)
                 .map_err(|e| format!("corrupt existing goal data: {e}"))?;
             if existing.id == goal.id {
-                if existing.status == Status::Running && existing.objective != goal.objective {
+                if native_snapshot
+                    && (existing.binding.provider != goal.binding.provider
+                        || existing.binding.account != goal.binding.account
+                        || existing.binding.cwd != goal.binding.cwd
+                        || (existing.binding.provider_id.is_some()
+                            && existing.binding.provider_id != goal.binding.provider_id))
+                {
+                    return Err("Native goal snapshot binding changed".into());
+                }
+                let same_native_binding = native_snapshot
+                    && existing.native
+                    && goal.native
+                    && existing.binding.provider == goal.binding.provider
+                    && existing.binding.account == goal.binding.account
+                    && existing.binding.cwd == goal.binding.cwd
+                    && goal.binding.provider_id.is_some()
+                    && (existing.binding.provider_id.is_none()
+                        || existing.binding.provider_id == goal.binding.provider_id);
+                if existing.status == Status::Running
+                    && existing.objective != goal.objective
+                    && !same_native_binding
+                {
                     return Err("cannot modify objective of a running goal".to_string());
                 }
                 if goal.revision <= existing.revision {
@@ -431,6 +479,44 @@ impl Drop for Lease {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_goal_snapshots_accept_authoritative_objectives_only_in_the_same_binding() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/isolated-native-goal").unwrap();
+        let mut binding = sample_binding();
+        binding.provider_id = Some("thread".into());
+        let mut goal = Goal::create("Original objective", binding).unwrap();
+        goal.native = true;
+        save_native_snapshot(&store, session.id, &goal).unwrap();
+        goal.objective = "Provider updated objective".into();
+        goal.revision += 1;
+        assert!(save(&store, session.id, &goal).is_err());
+        save_native_snapshot(&store, session.id, &goal).unwrap();
+        assert_eq!(
+            load(&store, session.id).unwrap().unwrap().objective,
+            goal.objective
+        );
+        goal.revision += 1;
+        for field in ["provider", "account", "cwd", "thread"] {
+            let mut foreign = goal.clone();
+            match field {
+                "provider" => foreign.binding.provider = "foreign".into(),
+                "account" => foreign.binding.account = "foreign".into(),
+                "cwd" => foreign.binding.cwd = "foreign".into(),
+                _ => foreign.binding.provider_id = Some("foreign".into()),
+            }
+            assert!(save_native_snapshot(&store, session.id, &foreign).is_err());
+        }
+        assert!(
+            save_native_snapshot(
+                &store,
+                session.id,
+                &load(&store, session.id).unwrap().unwrap()
+            )
+            .is_err(),
+            "stale revisions still fail"
+        );
+    }
     use super::*;
     use std::path::Path;
 

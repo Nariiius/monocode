@@ -14,7 +14,7 @@ use gpui::{
 };
 use monocode_core::tool::{
     ToolCall, ToolState,
-    tasks::{AgentRun, AgentStep, Panel, TaskList, TaskStatus},
+    tasks::{AgentRun, AgentStep, Panel, TaskList},
 };
 use std::{
     cell::RefCell,
@@ -30,174 +30,79 @@ pub(super) fn render(
     width: Option<Pixels>,
     cx: &mut Context<TranscriptView>,
 ) -> Option<AnyElement> {
-    Some(match call.panel()? {
-        Panel::Tasks(list) => task_list(&list, start),
-        Panel::Agent(run) => agent(view, call, &run, start, width, cx),
-    })
-}
-fn task_list(list: &TaskList, start: usize) -> AnyElement {
-    div()
-        .id(("task-progress", start))
-        .role(Role::Group)
-        .aria_label(format!("Task progress: {}", list.progress()))
-        .w_full()
-        .min_w_0()
-        .my_1()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(content(0.1))
-        .bg(content(0.035))
-        .child(
-            div()
-                .px_2p5()
-                .py_2()
-                .border_b_1()
-                .border_color(content(0.1))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon("list-bullet", 16.).text_color(content(0.45)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(12.))
-                                .text_color(content(0.85))
-                                .child("Tasks"),
-                        )
-                        .child(
-                            div()
-                                .rounded_full()
-                                .px_2()
-                                .py_0p5()
-                                .bg(content(0.07))
-                                .text_size(px(10.))
-                                .text_color(content(0.5))
-                                .child(list.progress()),
-                        ),
-                )
-                .when(!list.explanation.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .mt_1()
-                            .text_size(px(12.))
-                            .text_color(content(0.5))
-                            .child(list.explanation.clone()),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .id(("task-items", start))
-                .max_h(px(320.))
-                .overflow_y_scroll()
-                .py_1()
-                .when(list.items.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .text_size(px(12.))
-                            .text_color(content(0.5))
-                            .child("No tasks"),
-                    )
-                })
-                .children(
-                    list.items
-                        .iter()
-                        .take(100)
-                        .enumerate()
-                        .map(|(index, task)| {
-                            let (glyph, color) = match task.status {
-                                TaskStatus::Completed => ("check", rgb(0x6ee7b7).into()),
-                                TaskStatus::InProgress => ("circle-dashed", rgb(0x7dd3fc).into()),
-                                TaskStatus::Cancelled => ("minus", content(0.35)),
-                                TaskStatus::Abandoned => ("minus", content(0.35)),
-                                TaskStatus::Blocked => ("alert-circle", rgb(0xfbbf24).into()),
-                                TaskStatus::Pending => ("context-ring", content(0.35)),
-                            };
-                            div()
-                                .id(("task-item", index))
-                                .role(Role::Label)
-                                .aria_label(format!("{}: {}", task.status.label(), task.text))
-                                .flex()
-                                .items_start()
-                                .gap_2p5()
-                                .px_2p5()
-                                .py_1p5()
-                                .child(
-                                    icon(glyph, 14.)
-                                        .mt(px(2.))
-                                        .text_color(color)
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .text_size(px(13.))
-                                        .line_height(px(18.))
-                                        .text_color(content(match task.status {
-                                            TaskStatus::Completed
-                                            | TaskStatus::Cancelled
-                                            | TaskStatus::Abandoned => 0.4,
-                                            TaskStatus::InProgress => 0.85,
-                                            _ => 0.6,
-                                        }))
-                                        .when(
-                                            matches!(
-                                                task.status,
-                                                TaskStatus::Completed
-                                                    | TaskStatus::Cancelled
-                                                    | TaskStatus::Abandoned
-                                            ),
-                                            |d| d.line_through(),
-                                        )
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .when_some(
-                                            task.phase.clone().filter(|phase| {
-                                                index == 0
-                                                    || list.items[index - 1].phase.as_ref()
-                                                        != Some(phase)
-                                            }),
-                                            |d, phase| {
-                                                d.child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(content(0.45))
-                                                        .child(phase),
-                                                )
-                                            },
-                                        )
-                                        .child(task.text.clone())
-                                        .when_some(task.blocker.clone(), |d, blocker| {
-                                            d.child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(0xfbbf24))
-                                                    .child(format!("Blocked: {blocker}")),
-                                            )
-                                        }),
-                                )
-                        }),
-                )
-                .when(list.items.len() > 100, |d| {
-                    d.child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .text_size(px(11.))
-                            .text_color(content(0.45))
-                            .child(format!("Showing 100 of {} tasks", list.items.len())),
-                    )
-                }),
-        )
-        .into_any_element()
+    match call.panel()? {
+        Panel::Tasks(_) => Some(div().into_any_element()),
+        Panel::Agent(run) => Some(agent(view, call, &run, start, width, cx)),
+    }
 }
 
+pub(crate) fn is_task_call(call: &ToolCall) -> bool {
+    if matches!(call.panel(), Some(Panel::Tasks(_))) {
+        return true;
+    }
+    let name = call.name.to_lowercase().replace([' ', '-', '_'], "");
+    [
+        "todo",
+        "todos",
+        "settodos",
+        "todowrite",
+        "writetodos",
+        "updatetodos",
+        "updateplan",
+        "tasks",
+        "tasklist",
+    ]
+    .iter()
+    .any(|suffix| name == *suffix || name.ends_with(&format!(":{suffix}")))
+}
+
+pub(crate) fn is_task_text(text: &str) -> bool {
+    if let Ok(call) = serde_json::from_str::<ToolCall>(text) {
+        return is_task_call(&call);
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(name) = val.get("name").and_then(|n| n.as_str())
+    {
+        let name = name.to_lowercase().replace([' ', '-', '_'], "");
+        return [
+            "todo",
+            "todos",
+            "settodos",
+            "todowrite",
+            "writetodos",
+            "updatetodos",
+            "updateplan",
+            "tasks",
+            "tasklist",
+        ]
+        .iter()
+        .any(|suffix| name == *suffix || name.ends_with(&format!(":{suffix}")));
+    }
+    false
+}
+
+pub(crate) fn extract_task_list(call: &ToolCall) -> Option<TaskList> {
+    if call.state != ToolState::Completed {
+        return None;
+    }
+    if let Some(Panel::Tasks(list)) = call.panel() {
+        return Some(list);
+    }
+    if let Some(list) = call.display.as_ref().and_then(TaskList::from_value) {
+        return Some(list);
+    }
+    if let Ok(input) = serde_json::from_str::<serde_json::Value>(&call.input)
+        && let Some(list) = TaskList::from_value(&input)
+    {
+        return Some(list);
+    }
+    if let Ok(output) = serde_json::from_str::<serde_json::Value>(&call.output)
+        && let Some(list) = TaskList::from_value(&output)
+    {
+        return Some(list);
+    }
+    None
+}
 /// Disclosure overrides belong to the run/step identity, independently of the
 /// surrounding work fold. Updating a streamed run never resets the reader's choice.
 #[derive(Default)]
@@ -361,7 +266,10 @@ fn panel_width(view: &TranscriptView, start: usize) -> Pixels {
         .map_or(0., |row| {
             (if row.work { 20. } else { 0. }) + if row.in_phase() { 20. } else { 0. }
         });
-    px((f32::from(view.viewport.size.width).min(COLUMN) - 32. - inset).max(1.))
+    px(
+        (f32::from(view.viewport.size.width).min(COLUMN) - 2. * crate::theme::COLUMN_PAD - inset)
+            .max(1.),
+    )
 }
 
 fn disclosure(

@@ -1,15 +1,18 @@
 //! Pi/omp's NDJSON RPC. Kept separate from JSON-RPC: acknowledgements are not
 //! turn completion, and retries/compaction can outlive an individual agent_end.
 use super::*;
+mod errors;
 
 #[derive(Default)]
 pub(super) struct State {
     message: usize,
+    cache_mode_applied: bool,
     window: Option<u64>,
     retrying: bool,
     compacting: bool,
     pub(super) finishing: bool,
     error: Option<String>,
+    account_restricted: bool,
     deadlines: HashMap<&'static str, Instant>,
     cancelling: bool,
     generation: u64,
@@ -20,6 +23,7 @@ pub(super) struct State {
     catalog_poll: Option<Instant>,
     catalog_signature: String,
     catalog_models: HashMap<String, Value>,
+    fast_supported: bool,
     pub(super) provider_owns_continuation: bool,
 }
 
@@ -73,7 +77,7 @@ impl Protocol {
     pub fn is_finishing(&self) -> bool {
         self.pi.finishing
     }
-    fn pi_send(
+    pub(super) fn pi_send(
         &mut self,
         id: &'static str,
         mut request: Value,
@@ -173,6 +177,13 @@ impl Protocol {
         self.done = true;
         Ok(vec![Event::Done])
     }
+    fn pi_error_text(&self, error: &str) -> String {
+        if self.request.kind == Kind::Omp {
+            errors::google_account_restriction(error).unwrap_or_else(|| error.into())
+        } else {
+            error.into()
+        }
+    }
     fn pi_response_failure(
         &mut self,
         id: &str,
@@ -180,11 +191,18 @@ impl Protocol {
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
         match id {
-            "native-commands" if !self.command_probe => Ok(Vec::new()),
-            "native-thinking" => {
-                self.pi_fast(stdin)?;
-                Ok(Vec::new())
+            "native-goal-check" if native_goal::unsupported(&Value::String(error.into())) => {
+                let events = self.goal_fallback()?;
+                self.pi_prompt(stdin)?;
+                Ok(events)
             }
+            "native-commands" if !self.command_probe => Ok(Vec::new()),
+            "native-thinking" => Err(format!(
+                "Thinking setting was rejected; no prompt was sent: {error}"
+            )),
+            "native-fast" if self.request.settings.fast => Err(format!(
+                "Fast mode was rejected; no prompt was sent: {error}"
+            )),
             "native-fast" => {
                 self.pi_prompt(stdin)?;
                 Ok(if self.request.settings.fast {
@@ -195,7 +213,11 @@ impl Protocol {
             }
             // Stats improve the context meter, but cannot fail a completed turn.
             "native-stats" | "native-abort" => self.pi_finish(),
-            _ => Err(format!("{}: {error}", self.request.kind.label())),
+            _ => Err(format!(
+                "{}: {}",
+                self.request.kind.label(),
+                self.pi_error_text(error)
+            )),
         }
     }
     pub(super) fn pi_start(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -234,6 +256,25 @@ impl Protocol {
         self.done = true;
     }
     fn pi_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
+        if self.request.kind == Kind::Omp
+            && !self.pi.cache_mode_applied
+            && !self.request.settings.text_only
+        {
+            if let Some(mode) = self.request.settings.cache_warming.as_deref() {
+                if !matches!(mode, "off" | "streaming" | "idle") {
+                    return Err("Invalid OMP cache warming mode".into());
+                }
+                return self.pi_send(
+                    "native-cache-warming",
+                    json!({"type":"set_cache_warming","mode":mode}),
+                    15,
+                    stdin,
+                );
+            }
+        }
+        if self.omp_goal_start(stdin)? {
+            return Ok(());
+        }
         if self.compact {
             return self.pi_send("native-compact", json!({"type":"compact"}), 30 * 60, stdin);
         }
@@ -243,7 +284,7 @@ impl Protocol {
         )
     }
     fn pi_fast(&mut self, stdin: &mut impl Write) -> Result<(), String> {
-        if self.request.kind == Kind::Omp {
+        if self.request.kind == Kind::Omp && self.pi.fast_supported {
             self.pi_send(
                 "native-fast",
                 json!({"type":"set_fast_mode","enabled":self.request.settings.fast}),
@@ -252,6 +293,16 @@ impl Protocol {
             )
         } else {
             self.pi_prompt(stdin)
+        }
+    }
+    fn pi_model_settings(&mut self, model: &Value) {
+        crate::diagnostics::record_cache_model(&self.request, model);
+        self.pi.fast_supported = false;
+        if let Some(model) =
+            crate::catalog::pi_models(self.request.kind, &json!({"models":[model]})).pop()
+        {
+            self.pi.fast_supported = model.fast;
+            model.constrain_settings(&mut self.request.settings);
         }
     }
     fn pi_thinking(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -295,6 +346,14 @@ impl Protocol {
         stdin: &mut impl Write,
     ) -> Result<Vec<Event>, String> {
         let mut events = Vec::new();
+        // The preceding restriction frame already emitted its diagnostics and
+        // requested abort. Never let a retry/goal continuation clear that error.
+        if self.pi.account_restricted {
+            return self.pi_finish();
+        }
+        if crate::diagnostics::record_cache_frame(&self.request, &v) {
+            return Ok(events);
+        }
         let kind = v["type"].as_str().unwrap_or("");
         if kind == "response" {
             let wire = v["id"].as_str().unwrap_or("");
@@ -303,7 +362,7 @@ impl Protocol {
                 && wire == self.pi.prompt_id
                 && v["success"] == false
             {
-                return Err(v["error"].as_str().unwrap_or("OMP command failed").into());
+                return Err(self.pi_error_text(v["error"].as_str().unwrap_or("OMP command failed")));
             }
             let id = match self.pi.pending.remove(wire) {
                 Some(id) => id,
@@ -324,6 +383,9 @@ impl Protocol {
                 );
             }
             match id {
+                "native-goal-check" | "native-goal-mutate" => {
+                    return self.omp_goal_response(id, &v, stdin);
+                }
                 "native-models" => {
                     if self.request.kind == Kind::Omp {
                         self.catalog_result = Some(v["data"].clone());
@@ -383,6 +445,7 @@ impl Protocol {
                     self.done = true;
                 }
                 "native-state" => {
+                    self.goal.existing_active = v["data"]["goal"]["enabled"] == true;
                     if self.request.settings.local_goal_id.is_some()
                         && v["data"]["goal"]["enabled"] == true
                     {
@@ -411,6 +474,13 @@ impl Protocol {
                     }
                     let model = &v["data"]["model"];
                     self.pi.window = model["contextWindow"].as_u64();
+                    let context = &v["data"]["contextUsage"];
+                    if let Some(used) = context["tokens"].as_u64() {
+                        events.push(Event::Context {
+                            used: Some(used),
+                            window: context["contextWindow"].as_u64().or(self.pi.window),
+                        });
+                    }
                     if let (Some(provider), Some(id)) =
                         (model["provider"].as_str(), model["id"].as_str())
                     {
@@ -437,15 +507,33 @@ impl Protocol {
                             stdin,
                         )?;
                     } else {
+                        self.pi_model_settings(model);
                         self.pi_thinking(stdin)?;
                     }
                 }
                 "native-model" => {
+                    self.pi_model_settings(&v["data"]);
                     self.pi.window = v["data"]["contextWindow"].as_u64().or(self.pi.window);
                     if let Some(model) = &self.request.model {
                         events.push(Event::Model(model.clone()));
                     }
                     self.pi_thinking(stdin)?;
+                }
+                "native-cache-warming" => {
+                    let mode = self
+                        .request
+                        .settings
+                        .cache_warming
+                        .as_deref()
+                        .unwrap_or("off");
+                    if v["data"]["mode"] != mode {
+                        return Err(
+                            "OMP acknowledged a different warming mode; no prompt was sent".into(),
+                        );
+                    }
+                    crate::diagnostics::record_cache_mode(&self.request, mode);
+                    self.pi.cache_mode_applied = true;
+                    self.pi_prompt(stdin)?;
                 }
                 "native-thinking" => self.pi_fast(stdin)?,
                 "native-fast" => self.pi_prompt(stdin)?,
@@ -471,46 +559,47 @@ impl Protocol {
             return Ok(events);
         }
         match kind {
-            "message_start" | "message_end"
-                if self.request.kind == Kind::Omp && v["message"]["role"] == "custom" =>
+            "message_start"
+                if self.request.kind == Kind::Omp
+                    && v["message"]["role"] == "custom"
+                    && v["message"]["display"] == true =>
             {
-                if kind == "message_start" && v["message"]["display"] == true {
-                    let message = &v["message"];
-                    let custom_type = message["customType"]
-                        .as_str()
-                        .filter(|value| !value.trim().is_empty())
-                        .unwrap_or("custom");
-                    let mut text = custom_message_text(&message["content"]);
-                    let mut severity = None;
-                    if custom_type == "advisor" {
-                        let mut notes = Vec::new();
-                        for note in message["details"]["notes"].as_array().into_iter().flatten() {
-                            let Some(body) =
-                                note["note"].as_str().filter(|body| !body.trim().is_empty())
-                            else {
-                                continue;
-                            };
-                            notes.push(body);
-                            match note["severity"].as_str() {
-                                Some("blocker") => severity = Some("blocker".into()),
-                                Some("concern") if severity.as_deref() != Some("blocker") => {
-                                    severity = Some("concern".into())
-                                }
-                                Some("nit") if severity.is_none() => severity = Some("nit".into()),
-                                _ => {}
+                let message = &v["message"];
+                let custom_type = message["customType"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or("custom");
+                let mut text = custom_message_text(&message["content"]);
+                let mut severity: Option<String> = None;
+                if custom_type == "advisor" {
+                    let mut notes = Vec::new();
+                    for note in message["details"]["notes"].as_array().into_iter().flatten() {
+                        let Some(body) =
+                            note["note"].as_str().filter(|body| !body.trim().is_empty())
+                        else {
+                            continue;
+                        };
+                        notes.push(body);
+                        match note["severity"].as_str() {
+                            Some("blocker") => severity = Some("blocker".into()),
+                            Some("concern") if severity.as_deref() != Some("blocker") => {
+                                severity = Some("concern".into())
                             }
-                        }
-                        if !notes.is_empty() {
-                            text = notes.join("\n\n");
+                            Some("nit") if severity.is_none() => severity = Some("nit".into()),
+                            _ => {}
                         }
                     }
-                    events.push(Event::Interjection {
-                        text,
-                        custom_type: custom_type.into(),
-                        severity,
-                    });
-                    self.text_key = None;
+                    if !notes.is_empty() {
+                        text = notes.join("\n\n");
+                    }
                 }
+                self.notice(
+                    custom_type,
+                    text,
+                    severity.as_deref(),
+                    message["id"].as_str(),
+                    &mut events,
+                );
             }
             "message_start" if v["message"]["role"] == "assistant" => self.pi.message += 1,
             "message_update" => {
@@ -532,13 +621,28 @@ impl Protocol {
             }
             "message_end" if v["message"]["role"] == "assistant" => {
                 if v["message"]["stopReason"] == "error" {
-                    self.pi.error = Some(
-                        v["message"]["errorMessage"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Provider turn failed")
-                            .into(),
-                    );
+                    let error = v["message"]["errorMessage"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Provider turn failed");
+                    let restriction = if self.request.kind == Kind::Omp {
+                        errors::google_account_restriction(error)
+                    } else {
+                        None
+                    };
+                    if let Some(summary) = restriction {
+                        self.notice("Provider response", error.into(), None, None, &mut events);
+                        self.pi.error = Some(summary);
+                        self.pi.account_restricted = true;
+                        self.pi.retrying = false;
+                        self.pi.finishing = true;
+                        // Abort the owned OMP turn, including any provider-managed
+                        // retry/goal loop. This is not user cancellation: retain
+                        // the restriction as the final failure instead of Stopped.
+                        self.pi_send("native-abort", json!({"type":"abort"}), 5, stdin)?;
+                        return Ok(events);
+                    }
+                    self.pi.error = Some(error.into());
                 }
                 let text = v["message"]["content"]
                     .as_array()
@@ -553,13 +657,30 @@ impl Protocol {
                 let output = usage["output"].as_u64().unwrap_or(0);
                 let read = usage["cacheRead"].as_u64().unwrap_or(0);
                 let write = usage["cacheWrite"].as_u64().unwrap_or(0);
-                self.metrics.input_tokens += input;
-                self.metrics.output_tokens += output;
-                self.metrics.cache_read_tokens += read;
-                self.metrics.cache_write_tokens += write;
-                let total = self.metrics.input_tokens
-                    + self.metrics.cache_read_tokens
-                    + self.metrics.cache_write_tokens;
+                // Keep live totals consistent with native history. Some OMP
+                // backends report reasoning separately from output, but include
+                // it in totalTokens. Keep that residual out of output/speed.
+                let classified = input
+                    .saturating_add(output)
+                    .saturating_add(read)
+                    .saturating_add(write);
+                let other = if let Some(total) = usage["totalTokens"].as_u64().filter(|n| *n > 0) {
+                    total.saturating_sub(classified)
+                } else {
+                    usage["reasoningTokens"].as_u64().unwrap_or(0)
+                };
+                self.metrics.input_tokens = self.metrics.input_tokens.saturating_add(input);
+                self.metrics.output_tokens = self.metrics.output_tokens.saturating_add(output);
+                self.metrics.cache_read_tokens =
+                    self.metrics.cache_read_tokens.saturating_add(read);
+                self.metrics.cache_write_tokens =
+                    self.metrics.cache_write_tokens.saturating_add(write);
+                self.metrics.other_tokens = self.metrics.other_tokens.saturating_add(other);
+                let total = self
+                    .metrics
+                    .input_tokens
+                    .saturating_add(self.metrics.cache_read_tokens)
+                    .saturating_add(self.metrics.cache_write_tokens);
                 if total > 0
                     && (usage.get("cacheRead").is_some() || usage.get("cacheWrite").is_some())
                 {
@@ -570,7 +691,13 @@ impl Protocol {
                     events.push(Event::Metrics(self.metrics));
                 }
                 events.push(Event::Context {
-                    used: Some(input + output + read + write),
+                    used: Some(
+                        input
+                            .saturating_add(output)
+                            .saturating_add(read)
+                            .saturating_add(write)
+                            .saturating_add(other),
+                    ),
                     window: self.pi.window,
                 });
             }
@@ -717,6 +844,11 @@ impl Protocol {
             }
             "goal_updated" | "goal_state" if self.request.kind == Kind::Omp => {
                 self.pi.provider_owns_continuation = true;
+                let goal = v
+                    .get("goal")
+                    .or_else(|| v["state"].get("goal"))
+                    .ok_or("Malformed OMP goal notification: missing goal")?;
+                events.push(self.goal_update(goal)?);
             }
             "prompt_result"
                 if self.request.kind == Kind::Omp
@@ -726,10 +858,9 @@ impl Protocol {
                 events.extend(self.pi_finish()?)
             }
             "prompt_result" if v["isError"] == true => {
-                return Err(v["error"]
-                    .as_str()
-                    .unwrap_or("Provider prompt failed")
-                    .into());
+                return Err(
+                    self.pi_error_text(v["error"].as_str().unwrap_or("Provider prompt failed"))
+                );
             }
             "extension_error" => events.push(Event::Status(
                 v["error"].as_str().unwrap_or("Extension error").into(),
@@ -764,13 +895,13 @@ impl Protocol {
                     model_settings,
                 });
             }
-            "available_commands_update" if self.request.kind == Kind::Omp => {
-                if v["commands"].is_array() {
-                    events.push(Event::Commands(super::commands::parse_commands(
-                        self.request.kind,
-                        &v["commands"],
-                    )));
-                }
+            "available_commands_update"
+                if self.request.kind == Kind::Omp && v["commands"].is_array() =>
+            {
+                events.push(Event::Commands(super::commands::parse_commands(
+                    self.request.kind,
+                    &v["commands"],
+                )));
             }
             "command_output" if self.request.kind == Kind::Omp => {
                 if let Some(text) = v["text"].as_str().filter(|text| !text.is_empty()) {
@@ -815,6 +946,61 @@ mod tests {
         })
     }
     #[test]
+    fn cache_control_is_acknowledged_before_prompt_and_warm_events_stay_off_transcript() {
+        let mut p = protocol(Kind::Omp);
+        p.request.settings.cache_warming = Some("idle".into());
+        let mut out = Vec::new();
+        p.pi_prompt(&mut out).unwrap();
+        let sent = String::from_utf8(out.clone()).unwrap();
+        assert!(sent.contains("set_cache_warming"));
+        assert!(!sent.contains("\"type\":\"prompt\""));
+        out.clear();
+        p.frame(json!({"type":"response","id":"native-cache-warming","command":"set_cache_warming","success":true,"data":{"mode":"idle"}}),&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("\"type\":\"prompt\""));
+        out.clear();
+        assert!(p
+            .frame(
+                json!({"type":"cache_warming_end","outcome":"hit","usage":{"cacheRead":10}}),
+                &mut out
+            )
+            .unwrap()
+            .is_empty());
+        assert!(out.is_empty());
+        let mut rejected = protocol(Kind::Omp);
+        rejected.request.settings.cache_warming = Some("idle".into());
+        rejected.pi_prompt(&mut out).unwrap();
+        out.clear();
+        assert!(rejected.frame(json!({"type":"response","id":"native-cache-warming","command":"set_cache_warming","success":true,"data":{"mode":"off"}}),&mut out).is_err());
+        assert!(!String::from_utf8_lossy(&out).contains("\"type\":\"prompt\""));
+    }
+    #[test]
+    fn omp_keeps_reported_thinking_text_and_tool_events_distinct() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+        p.frame(
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+            &mut out,
+        )
+        .unwrap();
+        let thinking=p.frame(json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Compare the reported files."}}),&mut out).unwrap();
+        assert_eq!(
+            thinking,
+            vec![Event::Reasoning("Compare the reported files.".into())]
+        );
+        let commentary=p.frame(json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Inspecting the files."}}),&mut out).unwrap();
+        assert!(commentary.contains(&Event::Text("Inspecting the files.".into())));
+        assert!(!commentary
+            .iter()
+            .any(|event| matches!(event, Event::Reasoning(_))));
+        let tools=p.frame(json!({"type":"tool_execution_start","toolCallId":"read","toolName":"Read","args":{"path":"README.md"}}),&mut out).unwrap();
+        assert!(tools
+            .iter()
+            .any(|event| matches!(event,Event::Tool(tool) if tool.id=="read")));
+        assert!(!tools
+            .iter()
+            .any(|event| matches!(event, Event::Reasoning(_) | Event::Text(_))));
+    }
+    #[test]
     fn omp_passes_the_selected_alias_instead_of_silently_using_the_default_model() {
         for selector in ["gpt-6-astra", "google-antigravity/gemini-3.8-flash"] {
             let mut p = protocol(Kind::Omp);
@@ -838,9 +1024,54 @@ mod tests {
         assert!(events.contains(&Event::SessionId("saved".into())));
         assert!(events.iter().any(|event| matches!(event, Event::Tool(_))));
         assert!(
-            String::from_utf8_lossy(&out).contains("set_fast_mode"),
+            String::from_utf8_lossy(&out).contains("\"type\":\"prompt\""),
             "handshake must advance toward the prompt"
         );
+    }
+    #[test]
+    fn text_only_omp_handshake_does_not_emit_a_synthetic_todo_tool() {
+        let mut p = protocol(Kind::Omp);
+        p.request.settings.text_only = true;
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        out.clear();
+        let events=p.frame(json!({"type":"response","command":"get_state","id":"native-state","success":true,"data":{"sessionId":"saved","todoPhases":[],"goal":null,"model":{"provider":"openai","id":"model"}}}),&mut out).unwrap();
+        assert!(!events.iter().any(|event| matches!(event, Event::Tool(_))));
+        assert!(String::from_utf8_lossy(&out).contains("\"type\":\"prompt\""));
+    }
+    #[test]
+    fn unsupported_saved_effort_and_fast_are_not_sent_to_omp() {
+        let mut p = protocol(Kind::Omp);
+        p.request.settings.effort = Some("max".into());
+        p.request.settings.fast = true;
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        out.clear();
+        p.frame(json!({"type":"response","id":"native-state","success":true,"data":{"model":{"provider":"test","id":"limited","reasoning":true,"thinking":{"efforts":["low","high"],"requiresEffort":true}}}}),&mut out).unwrap();
+        let wire = String::from_utf8(out).unwrap();
+        assert!(!wire.contains("set_fast_mode") && !wire.contains("set_thinking_level"));
+        assert!(wire.contains("\"type\":\"prompt\""));
+        assert!(p.request.settings.effort.is_none());
+        assert!(!p.request.settings.fast);
+    }
+    #[test]
+    fn advertised_effort_and_fast_are_applied_before_prompting() {
+        let mut p = protocol(Kind::Omp);
+        p.request.settings.effort = Some("high".into());
+        p.request.settings.fast = true;
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        out.clear();
+        p.frame(json!({"type":"response","id":"native-state","success":true,"data":{"model":{"provider":"test","id":"supported","reasoning":true,"thinking":{"efforts":["low","high"]},"serviceTiers":["priority"]}}}),&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("set_thinking_level"));
+        out.clear();
+        p.frame(
+            json!({"type":"response","id":"native-thinking","success":true}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("set_fast_mode"));
+        assert!(String::from_utf8_lossy(&out).contains("\"enabled\":true"));
     }
     #[test]
     fn goal_resume_rejects_different_or_missing_pi_session_before_prompting() {
@@ -867,6 +1098,19 @@ mod tests {
         assert!(p.frame(json!({"type":"response","command":"get_state","id":"native-state","success":true,"data":{"sessionId":"saved","todoPhases":[],"goal":{"enabled":true}}}),&mut out).is_err());
         assert!(!String::from_utf8_lossy(&out).contains("\"type\":\"prompt\""));
     }
+    #[test]
+    fn resumed_omp_reports_actual_saved_context_before_a_new_response() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        let events = p.frame(json!({"type":"response","id":"native-state","success":true,"data":{"sessionId":"saved","model":{"provider":"openai","id":"model"},"contextUsage":{"tokens":12345,"contextWindow":200000}}}), &mut out).unwrap();
+        assert!(events.contains(&Event::Context {
+            used: Some(12345),
+            window: Some(200000)
+        }));
+        assert!(!p.done);
+    }
+
     #[test]
     fn prompt_acknowledgements_do_not_finish_a_turn_and_retries_are_kept_alive() {
         for kind in [Kind::Pi, Kind::Omp] {
@@ -913,6 +1157,22 @@ mod tests {
         p.frame(json!({"type":"turn_end","message":{"usage":{"input":100,"output":20,"cacheRead":900}}}),&mut out).unwrap();
         assert_eq!(p.metrics.input_tokens, 100);
     }
+
+    #[test]
+    fn omp_live_usage_prefers_recorded_total_without_double_counting_reasoning() {
+        for (total, expected_other) in [(Some(1075), 55), (None, 50)] {
+            let mut p = protocol(Kind::Omp);
+            let mut usage = json!({"input":100,"output":20,"cacheRead":900,"cacheWrite":0,"reasoningTokens":50});
+            if let Some(total) = total {
+                usage["totalTokens"] = json!(total);
+            }
+            p.frame(json!({"type":"message_end","message":{"role":"assistant","content":[],"usage":usage}}),&mut Vec::new()).unwrap();
+            assert_eq!(p.metrics.input_tokens, 100);
+            assert_eq!(p.metrics.cache_read_tokens, 900);
+            assert_eq!(p.metrics.output_tokens, 20);
+            assert_eq!(p.metrics.other_tokens, expected_other);
+        }
+    }
     #[test]
     fn tool_events_merge_input_and_keep_terminal_errors() {
         let mut p = protocol(Kind::Omp);
@@ -932,6 +1192,67 @@ mod tests {
             )
             .unwrap_err()
             .contains("Unauthorized"));
+    }
+    #[test]
+    fn confirmed_google_restriction_preserves_response_and_aborts_without_retrying() {
+        let raw = format!(
+            "Cloud Code Assist API error (403): {}",
+            json!({"error":{
+                "code":403,"status":"PERMISSION_DENIED",
+                "message":"This service has been disabled in this account for violation of Terms of Service.",
+                "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa","metadata":{"appeal_url":"https://forms.gle/hGzM9MEUv2azZsrb9"}}]
+            }})
+        );
+        for next in [
+            json!({"type":"auto_retry_start"}),
+            json!({"type":"agent_end","willRetry":true}),
+            json!({"type":"response","id":"native-abort","success":true}),
+        ] {
+            let mut p = protocol(Kind::Omp);
+            p.request.model = Some("google-antigravity/claude-opus-4-6".into());
+            p.set_provider_owns_continuation(true);
+            let account = p.request.settings.account.clone();
+            let mut out = Vec::new();
+            let events = p.frame(json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":raw}}), &mut out).unwrap();
+            assert!(
+                matches!(&events[..], [Event::Interjection {text,custom_type,..}] if text == &raw && custom_type == "Provider response")
+            );
+            assert!(!p.done);
+            assert!(p.is_finishing());
+            let commands: Vec<Value> = String::from_utf8(out.clone())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0]["type"], "abort");
+            let error = p.frame(next, &mut out).unwrap_err();
+            assert!(error.contains("Google has disabled this account's Antigravity access"));
+            assert!(error.contains("https://forms.gle/hGzM9MEUv2azZsrb9"));
+            assert!(!error.contains("@type"));
+            assert!(crate::usage::Limit::from_error(&error).is_none());
+            assert_eq!(p.request.settings.account, account);
+            assert_eq!(commands[0]["type"], "abort");
+            assert_eq!(
+                String::from_utf8(out).unwrap().lines().count(),
+                1,
+                "the restriction must not trigger another request"
+            );
+        }
+    }
+    #[test]
+    fn ordinary_google_permission_errors_retain_their_diagnostics_and_retry_behavior() {
+        let mut p = protocol(Kind::Omp);
+        let mut out = Vec::new();
+        let raw = "Cloud Code Assist API error (403): permission denied: missing serviceusage.services.use";
+        p.frame(json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":raw}}), &mut out).unwrap();
+        assert!(!p.pi.account_restricted);
+        assert!(out.is_empty());
+        let retry = p
+            .frame(json!({"type":"auto_retry_start"}), &mut out)
+            .unwrap();
+        assert_eq!(retry, vec![Event::Status("Retrying…".into())]);
+        assert!(p.pi.error.is_none());
     }
     #[test]
     fn session_settled_vs_agent_end_and_continuation_ownership() {
