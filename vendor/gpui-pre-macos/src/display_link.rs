@@ -353,6 +353,36 @@ impl WindowFrameSource {
         self.signal.take()
     }
 
+    /// Restart the shared link itself. Unsubscribing this window cannot do
+    /// that while another window on the display remains subscribed, and
+    /// CoreVideo may report a link as running even when callbacks have stopped.
+    pub fn restart(&mut self) -> Result<()> {
+        debug_assert_main_thread();
+        let Some((display_id, _)) = self.registration else {
+            return Ok(());
+        };
+        let mut link = {
+            let registry = lock_registry();
+            let Some(entry) = registry.displays.get(&display_id) else {
+                return Ok(());
+            };
+            entry.link.clone()
+        };
+        // CoreVideo calls must stay outside the registry lock: an in-flight
+        // callback can hold its own internal lock while waiting for ours.
+        unsafe { link.stop().log_err() };
+        let result = unsafe { link.start() };
+        let running = unsafe { link.is_running() };
+        if let Some(entry) = lock_registry().displays.get_mut(&display_id) {
+            entry.running = running;
+        }
+        if running {
+            Ok(())
+        } else {
+            result.and_then(|_| anyhow::bail!("display link for display {display_id} did not restart"))
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some((display_id, subscriber_id)) = self.registration.take() {
             unsubscribe(display_id, subscriber_id);
