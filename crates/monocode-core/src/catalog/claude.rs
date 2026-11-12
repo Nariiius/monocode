@@ -58,19 +58,11 @@ pub(super) fn models(rows: &Value) -> Vec<Model> {
                     .filter(|level| matches!(*level, "low" | "medium" | "high" | "xhigh" | "max"))
                     .map(str::to_owned)
                     .collect();
-                if model.efforts.is_empty() {
-                    model.efforts = ["low", "medium", "high", "max"].map(str::to_owned).to_vec();
-                }
-                model.default_effort = model
-                    .efforts
-                    .iter()
-                    .find(|e| *e == "high")
-                    .or(model.efforts.first())
-                    .cloned();
-                if model.efforts.iter().any(|e| e == "xhigh") {
-                    model.efforts.push("ultracode".into());
-                }
-                model.efforts.push("ultrathink".into());
+                model.default_effort = row["defaultEffortLevel"]
+                    .as_str()
+                    .or_else(|| row["defaultReasoningEffort"].as_str())
+                    .filter(|v| model.efforts.iter().any(|e| e == v))
+                    .map(str::to_owned);
             } else {
                 model.thinking = row["supportsAdaptiveThinking"] == true;
             }
@@ -178,6 +170,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn generic_effort_support_does_not_invent_levels_or_magic_keywords() {
+        let rows = models(&json!([
+            {"value":"unknown-model","supportsEffort":true},
+            {"value":"limited-model","supportedEffortLevels":["low","high"],"defaultEffortLevel":"max"}
+        ]));
+        assert!(rows[0].efforts.is_empty());
+        assert_eq!(rows[1].efforts, ["low", "high"]);
+        assert!(rows[1].default_effort.is_none());
+        assert!(!rows[1].fast && !rows[1].thinking);
+    }
+
+    #[test]
     fn claude_catalog_matches_tauri_names_launch_ids_and_available_rows() {
         let models = models(&json!([
             {"value":"default","resolvedModel":"claude-sonnet-5","displayName":"Default (recommended)"},
@@ -199,10 +203,7 @@ mod tests {
             ["Opus 5.5", "Fable 5.1", "Sonnet 5", "Haiku 4.5"]
         );
         assert_eq!(models[0].alias_target.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(
-            models[0].efforts,
-            ["low", "high", "xhigh", "max", "ultracode", "ultrathink"]
-        );
+        assert_eq!(models[0].efforts, ["low", "high", "xhigh", "max"]);
         assert!(models[0].fast);
         assert!(!models[0].default);
         assert!(models[2].default);
