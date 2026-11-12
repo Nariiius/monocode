@@ -31,13 +31,14 @@ impl Accounts {
         };
         if editor.surface == Surface::Footer {
             let back = cx.listener(|this, _: &(), window, cx| {
-                if !this.working {
-                    if let Some(focus) = this.editor.take().and_then(|e| e.previous_focus) {
-                        window.focus(&focus, cx);
-                    }
-                    this.error = None;
-                    cx.notify();
+                if this.working {
+                    this.cancel_auth(cx);
                 }
+                if let Some(focus) = this.editor.take().and_then(|e| e.previous_focus) {
+                    window.focus(&focus, cx);
+                }
+                this.error = None;
+                cx.notify();
             });
             return div()
                 .child(back_header(
@@ -154,7 +155,7 @@ impl Accounts {
                             .child(editor.input.clone()),
                     )
                     .child(
-                        secondary_button("cancel-account-edit", "Cancel", false, self.working)
+                        secondary_button("cancel-account-edit", "Cancel", false, false)
                             .h_6()
                             .border_0()
                             .px(px(10.))
@@ -164,16 +165,17 @@ impl Accounts {
                             .text_color(content(0.45))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.working {
-                                    if let Some(focus) =
-                                        this.editor.take().and_then(|e| e.previous_focus)
-                                    {
-                                        window.focus(&focus, cx);
-                                    }
-                                    this.error = None;
-                                    this.signin = None;
-                                    cx.notify();
+                                if this.working {
+                                    this.cancel_auth(cx);
                                 }
+                                if let Some(focus) =
+                                    this.editor.take().and_then(|e| e.previous_focus)
+                                {
+                                    window.focus(&focus, cx);
+                                }
+                                this.error = None;
+                                this.signin = None;
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -311,7 +313,9 @@ impl Accounts {
                 let subtitle = identity
                     .and_then(|i| i.email.clone().or(i.name.clone()))
                     .unwrap_or_else(|| {
-                        if account.is_default() {
+                        if kind.is_web() {
+                            "Separate browser login".into()
+                        } else if account.is_default() {
                             "Provider CLI profile".into()
                         } else {
                             "Isolated profile".into()
@@ -324,12 +328,56 @@ impl Accounts {
                     .and_then(|i| i.organization.as_ref().or(i.plan.as_ref()))
                     .cloned();
                 let mut controls = div()
-                    .w(px(96.))
+                    .w(px(if kind.is_web() { 152. } else { 96. }))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap_1();
+                if kind.is_web() {
+                    let open_id = id.clone();
+                    let sign_out_id = id.clone();
+                    controls = controls
+                        .child(
+                            account_button(
+                                SharedString::from(format!("open-{}-{id}", kind.id())),
+                                SharedString::from(format!(
+                                    "Open {} in {}",
+                                    account.label,
+                                    kind.label()
+                                )),
+                                "login-01",
+                            )
+                            .size_7()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.begin_auth(kind, &open_id, AuthAction::SignIn, None, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            account_button(
+                                SharedString::from(format!("sign-out-{}-{id}", kind.id())),
+                                SharedString::from(format!(
+                                    "Sign out of {} in this app",
+                                    account.label
+                                )),
+                                "logout-01",
+                            )
+                            .size_7()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.begin_auth(
+                                        kind,
+                                        &sign_out_id,
+                                        AuthAction::SignOut,
+                                        None,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                }
                 if account.is_default() {
                     controls = controls.child(
                         div()
@@ -1087,6 +1135,16 @@ impl Render for Accounts {
 
 impl Accounts {
     fn close_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_auth(cx);
+        if let Some(focus) = self.previous_focus.take() {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+    /// Abandon a sign-in still waiting on the browser. The CLI cannot tell
+    /// that its browser tab was closed and would otherwise wait 10 minutes,
+    /// leaving every Sign in button disabled until then.
+    pub(crate) fn cancel_auth(&mut self, cx: &mut Context<Self>) {
         if let Some(signin) = self.signin.take() {
             signin.cancel.store(true, Ordering::Relaxed);
             if !signin.complete {
@@ -1101,8 +1159,10 @@ impl Accounts {
                 }
             }
         }
-        if let Some(focus) = self.previous_focus.take() {
-            window.focus(&focus, cx);
+        if let Some(editor) = &self.editor {
+            editor
+                .input
+                .update(cx, |input, _| input.set_read_only(false));
         }
         cx.notify();
     }

@@ -32,7 +32,14 @@ pub fn set_claude_entrypoint(on: bool) {
 pub fn claude_entrypoint() -> bool {
     CLAUDE_ENTRYPOINT.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub const PROVIDERS: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Devin];
+pub const PROVIDERS: [Kind; 6] = [
+    Kind::Claude,
+    Kind::ClaudeWeb,
+    Kind::QwenWeb,
+    Kind::Codex,
+    Kind::Devin,
+    Kind::Kiro,
+];
 fn default_id() -> String {
     DEFAULT.into()
 }
@@ -103,7 +110,7 @@ impl Profile {
             Kind::Codex => ("CODEX_HOME", ".codex"),
             Kind::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
             _ => {
-                return Err("Native transcript transfer is not supported for this provider".into())
+                return Err("Native transcript transfer is not supported for this provider".into());
             }
         };
         std::env::var_os(var)
@@ -113,6 +120,9 @@ impl Profile {
             .ok_or_else(|| format!("Could not find the {} home directory", kind.label()))
     }
     pub fn apply(&self, kind: Kind, command: &mut Command) -> Result<(), String> {
+        if kind.is_web() {
+            return Err("Web accounts use the embedded browser, not a CLI process".into());
+        }
         if kind == Kind::Claude && claude_entrypoint() {
             command.env("CLAUDE_CODE_ENTRYPOINT", "monocode");
         }
@@ -178,7 +188,10 @@ pub fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 pub fn supports_profiles(kind: Kind) -> bool {
-    matches!(kind, Kind::Codex | Kind::Claude)
+    matches!(
+        kind,
+        Kind::Codex | Kind::Claude | Kind::ClaudeWeb | Kind::QwenWeb
+    )
 }
 pub fn supports_accounts(kind: Kind) -> bool {
     PROVIDERS.contains(&kind)

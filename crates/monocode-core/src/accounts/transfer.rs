@@ -78,11 +78,31 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
 /// history live in their own rollouts, so those are carried along, and the
 /// root is copied last for the same reason as Claude's transcript.
 fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
+    let sqlite_home = std::env::var_os("CODEX_SQLITE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| from.to_path_buf());
     let roots = [from.join("sessions"), from.join("archived_sessions")]
         .into_iter()
         .filter(|root| root.is_dir())
         .collect::<Vec<_>>();
     let find = |thread: &str| -> Result<Option<PathBuf>, String> {
+        if let Some(path) = indexed_rollout(&sqlite_home, thread)? {
+            let actual = path
+                .canonicalize()
+                .map_err(|e| format!("Could not read the current Codex history: {e}"))?;
+            if !rollout_matches(&path, thread)
+                || !roots.iter().any(|root| {
+                    root.canonicalize()
+                        .is_ok_and(|root| actual.starts_with(root))
+                })
+            {
+                return Err(
+                    "Current Codex history is outside the source account's session storage".into(),
+                );
+            }
+            return Ok(Some(path));
+        }
         for root in &roots {
             if let Some(path) = find_thread(root, thread)? {
                 return Ok(Some(path));
@@ -91,12 +111,11 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
         Ok(None)
     };
     let root = find(id)?.ok_or("Could not find the Codex conversation to carry over")?;
-    let sqlite_home = std::env::var_os("CODEX_SQLITE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| from.to_path_buf());
-
+    let mut heads = vec![(id.to_owned(), root.clone())];
     let mut files = vec![root];
+    for root in &roots {
+        collect_rollouts(root, id, &mut files)?;
+    }
     let mut index = 0;
     let mut pending: Vec<String> = descendant_threads(&sqlite_home, id)?;
     loop {
@@ -125,7 +144,11 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
         }
         // A spawned agent that never wrote a rollout has nothing to resume.
         if let Some(path) = find(&thread)? {
+            heads.push((thread.clone(), path.clone()));
             files.push(path);
+            for root in &roots {
+                collect_rollouts(root, &thread, &mut files)?;
+            }
         }
     }
 
@@ -133,6 +156,10 @@ fn transfer_codex(from: &Path, to: &Path, id: &str) -> Result<(), String> {
         let dest = rollout_dest(to, path)?;
         copy_durable(path, &dest)
             .map_err(|e| format!("Could not carry the Codex conversation over: {e}"))?;
+    }
+    for (thread, head) in heads {
+        transfer_index(&sqlite_home, to, &thread, &rollout_dest(to, &head)?)?;
+        invalidate_projection(to, &thread)?;
     }
     // Closed agents are recorded only in SQLite. Without them, resuming would
     // treat finished subagents as still open.
@@ -255,6 +282,116 @@ mod tests {
         let fixture = Fixture::new();
         std::fs::create_dir_all(fixture.from().join("projects")).unwrap();
         assert!(transfer_claude(&fixture.from(), &fixture.to(), "missing").is_err());
+    }
+
+    #[test]
+    fn codex_account_round_trip_preserves_the_current_edited_rollout_and_unrelated_threads() {
+        use std::io::Write;
+        let fixture = Fixture::new();
+        let setup = |home: &Path, suffix: &str, marker: &str| {
+            let day = home.join("sessions/2026/11/06");
+            std::fs::create_dir_all(&day).unwrap();
+            let base = day.join("rollout-2026-11-06T10-00-00-root-1.jsonl");
+            std::fs::write(
+                &base,
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"root-1\"}}\n",
+            )
+            .unwrap();
+            let head = day.join(format!("rollout-2026-11-06T11-00-00-root-1_{suffix}.jsonl"));
+            std::fs::write(&head, format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"root-1\",\"history_base\":{{\"thread_id\":\"root-1\"}}}}}}\n{marker}\n")).unwrap();
+            let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,history_mode TEXT NOT NULL); INSERT INTO threads VALUES('unrelated','unchanged','paginated');").unwrap();
+            db.execute(
+                "INSERT INTO threads VALUES('root-1',?1,'paginated')",
+                [head.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let cache = rusqlite::Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+            cache.execute_batch("CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_ordinal INTEGER); INSERT INTO thread_history_projection_state VALUES('root-1',999),('unrelated',42);").unwrap();
+            head
+        };
+        let current_a = setup(&fixture.from(), "edit-a", "latest source context");
+        setup(&fixture.to(), "older-edit", "stale context");
+        transfer_codex(&fixture.from(), &fixture.to(), "root-1").unwrap();
+        let current_b = indexed_rollout(&fixture.to(), "root-1").unwrap().unwrap();
+        assert_eq!(current_b.file_name(), current_a.file_name());
+        assert!(std::fs::read_to_string(&current_b)
+            .unwrap()
+            .contains("latest source context"));
+        assert!(current_b
+            .parent()
+            .unwrap()
+            .join("rollout-2026-11-06T10-00-00-root-1.jsonl")
+            .is_file());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&current_b)
+            .unwrap()
+            .write_all(b"new account progress\n")
+            .unwrap();
+        transfer_codex(&fixture.to(), &fixture.from(), "root-1").unwrap();
+        let returned = indexed_rollout(&fixture.from(), "root-1").unwrap().unwrap();
+        assert!(std::fs::read_to_string(returned)
+            .unwrap()
+            .contains("new account progress"));
+        let db = rusqlite::Connection::open(fixture.to().join("state_5.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT rollout_path FROM threads WHERE id='unrelated'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "unchanged"
+        );
+        let cache =
+            rusqlite::Connection::open(fixture.to().join("thread_history_1.sqlite")).unwrap();
+        assert_eq!(
+            cache
+                .query_row(
+                    "SELECT count(*) FROM thread_history_projection_state WHERE thread_id='root-1'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(cache.query_row("SELECT next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id='unrelated'", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
+
+        // Repeat the real failure trigger on B: editing rotates the head again,
+        // while A still indexes the previous revision. Every subsequent switch
+        // must replace that pointer and preserve progress from both accounts.
+        let edited_b = current_b
+            .parent()
+            .unwrap()
+            .join("rollout-2026-11-06T12-00-00-root-1_edit-b.jsonl");
+        std::fs::write(&edited_b, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"root-1\",\"history_base\":{\"thread_id\":\"root-1\"}}}\nB edited checkpoint\n").unwrap();
+        db.execute(
+            "UPDATE threads SET rollout_path=?1 WHERE id='root-1'",
+            [edited_b.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        for round in 0..5 {
+            transfer_codex(&fixture.to(), &fixture.from(), "root-1").unwrap();
+            let a = indexed_rollout(&fixture.from(), "root-1").unwrap().unwrap();
+            assert_eq!(a.file_name(), edited_b.file_name());
+            assert!(std::fs::read_to_string(&a)
+                .unwrap()
+                .contains("B edited checkpoint"));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&a)
+                .unwrap()
+                .write_all(format!("A progress {round}\n").as_bytes())
+                .unwrap();
+            transfer_codex(&fixture.from(), &fixture.to(), "root-1").unwrap();
+            let b = indexed_rollout(&fixture.to(), "root-1").unwrap().unwrap();
+            let history = std::fs::read_to_string(&b).unwrap();
+            for retained in 0..=round {
+                assert!(history.contains(&format!("A progress {retained}")));
+            }
+            assert!(history.contains("B edited checkpoint"));
+        }
     }
 
     #[test]

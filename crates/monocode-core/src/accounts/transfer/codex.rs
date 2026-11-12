@@ -138,27 +138,190 @@ pub(crate) fn apply_agent_edges(path: &Path, edges: Vec<AgentEdge>) -> Result<()
     tx.commit().map_err(|e| e.to_string())
 }
 
+pub(crate) fn invalidate_projection(home: &Path, id: &str) -> Result<(), String> {
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(home).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(version) = name
+            .strip_prefix("thread_history_")
+            .and_then(|n| n.strip_suffix(".sqlite"))
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            candidates.push((version, entry.path()));
+        }
+    }
+    let Some((_, path)) = candidates.into_iter().max_by_key(|(version, _)| *version) else {
+        return Ok(());
+    };
+    let mut db = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    for table in [
+        "thread_turns",
+        "thread_items",
+        "thread_realtime_items",
+        "thread_history_projection_state",
+    ] {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists {
+            tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub(crate) fn rollout_matches(path: &Path, id: &str) -> bool {
     path.file_name().is_some_and(|name| {
         let name = name.to_string_lossy();
-        name.ends_with(&format!("-{id}.jsonl")) || name.ends_with(&format!("-{id}.jsonl.zst"))
+        let stem = name
+            .strip_suffix(".jsonl.zst")
+            .or_else(|| name.strip_suffix(".jsonl"));
+        stem.and_then(|stem| stem.rsplit_once(&format!("-{id}")))
+            .is_some_and(|(_, suffix)| {
+                suffix.is_empty()
+                    || suffix
+                        .strip_prefix('_')
+                        .is_some_and(|revision| validate_thread_id(revision).is_ok())
+            })
     })
 }
 
-pub(crate) fn find_thread(dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+pub(crate) fn collect_rollouts(
+    dir: &Path,
+    id: &str,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_file() && rollout_matches(&entry.path(), id) {
-            return Ok(Some(entry.path()));
-        }
         if kind.is_dir() {
-            if let Some(path) = find_thread(&entry.path(), id)? {
-                return Ok(Some(path));
-            }
+            collect_rollouts(&entry.path(), id, files)?;
+        } else if kind.is_file()
+            && rollout_matches(&entry.path(), id)
+            && !files.contains(&entry.path())
+        {
+            files.push(entry.path());
         }
     }
-    Ok(None)
+    Ok(())
+}
+
+pub(crate) fn indexed_rollout(home: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+    use rusqlite::OptionalExtension;
+    let Some(path) = state_db(home)? else {
+        return Ok(None);
+    };
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Ok(None);
+    }
+    db.query_row("SELECT rollout_path FROM threads WHERE id=?1", [id], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .map(|path| path.map(PathBuf::from))
+    .map_err(|e| e.to_string())
+}
+
+/// A copied file is insufficient when the destination already has a thread
+/// index. Rebind that index to the current head, preserving unrelated threads.
+pub(crate) fn transfer_index(from: &Path, to: &Path, id: &str, head: &Path) -> Result<(), String> {
+    let (Some(source), Some(dest)) = (state_db(from)?, state_db(to)?) else {
+        return Ok(());
+    };
+    let source =
+        rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+    let mut dest = rusqlite::Connection::open(dest).map_err(|e| e.to_string())?;
+    for db in [&source, &dest] {
+        db.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+    }
+    let columns = |db: &rusqlite::Connection| -> Result<Vec<String>, String> {
+        let mut statement = db
+            .prepare("PRAGMA table_info(threads)")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([], |r| r.get(1))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    };
+    let target_columns = columns(&dest)?;
+    let names: Vec<_> = columns(&source)?
+        .into_iter()
+        .filter(|n| target_columns.contains(n))
+        .collect();
+    if !names.iter().any(|n| n == "rollout_path") {
+        return Ok(());
+    }
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let selection = names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(",");
+    use rusqlite::OptionalExtension;
+    let values = source
+        .query_row(
+            &format!("SELECT {selection} FROM threads WHERE id=?1"),
+            [id],
+            |r| {
+                (0..names.len())
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(mut values) = values else {
+        return Ok(());
+    };
+    for (name, value) in names.iter().zip(&mut values) {
+        if name == "rollout_path" {
+            *value = head.to_string_lossy().into_owned().into();
+        }
+        // Project/section identities belong to the source account's index.
+        if matches!(name.as_str(), "project_id" | "thread_section_id") {
+            *value = rusqlite::types::Value::Null;
+        }
+    }
+    let update = names
+        .iter()
+        .filter(|n| n.as_str() != "id")
+        .map(|n| format!("{}=excluded.{}", quote(n), quote(n)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let placeholders = vec!["?"; names.len()].join(",");
+    let tx = dest.transaction().map_err(|e| e.to_string())?;
+    tx.execute(&format!("INSERT INTO threads ({selection}) VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET {update}"), rusqlite::params_from_iter(values)).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub(crate) fn find_thread(dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+    let mut files = Vec::new();
+    collect_rollouts(dir, id, &mut files)?;
+    // For an unindexed legacy home, ISO-dated names still let us prefer the
+    // newest revision rather than whichever file read_dir happens to return.
+    Ok(files
+        .into_iter()
+        .max_by(|a, b| a.file_name().cmp(&b.file_name())))
 }
 
 pub(crate) fn history_base(path: &Path) -> Result<Option<String>, String> {

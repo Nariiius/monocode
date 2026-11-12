@@ -3,6 +3,7 @@ mod masked;
 pub(crate) mod resets;
 mod signin;
 pub(crate) mod ui;
+mod web;
 use crate::{
     input::{self, Input},
     runtime::{Database, locked},
@@ -81,6 +82,10 @@ impl Key {
         (!self.billing.is_empty()).then(|| format!("{}/", self.billing))
     }
 }
+/// Foreground meters should track ongoing work; idle accounts avoid excess probes.
+pub(crate) const ACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const BACKGROUND_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Clone, Default)]
 pub(crate) struct Cached {
     pub snapshot: Option<Snapshot>,
@@ -91,6 +96,29 @@ pub(crate) struct Cached {
     pub queued: bool,
 }
 impl Cached {
+    pub(crate) fn begin_probe(&mut self, force: bool, interval: Duration, now: Instant) -> bool {
+        if self.fetching {
+            self.queued |= force;
+            return false;
+        }
+        // Unsupported/signed-out sources retry less often. Explicit refresh and
+        // successful authentication still bypass the automatic backoff.
+        let interval = if self.error.as_ref().is_some_and(|e| e.unavailable) {
+            BACKGROUND_REFRESH_INTERVAL
+        } else {
+            interval
+        };
+        if !force
+            && self
+                .attempted
+                .is_some_and(|at| now.saturating_duration_since(at) < interval)
+        {
+            return false;
+        }
+        self.fetching = true;
+        self.attempted = Some(now);
+        true
+    }
     pub(crate) fn complete(&mut self, result: Result<Snapshot, FetchError>) {
         self.fetching = false;
         match result {
@@ -159,6 +187,7 @@ struct SignIn {
     complete: bool,
     error: Option<String>,
     adding: Option<Account>,
+    started: Instant,
 }
 struct Picker {
     kind: Kind,
@@ -367,34 +396,70 @@ impl Accounts {
         }
     }
     pub(crate) fn refresh(&mut self, key: Key, force: bool, cx: &mut Context<Self>) {
+        if key.kind == Kind::ClaudeWeb {
+            self.refresh_web_usage(key, force, BACKGROUND_REFRESH_INTERVAL, cx);
+            return;
+        }
         if cfg!(test) {
             return;
         }
+        self.refresh_with(
+            key,
+            force,
+            BACKGROUND_REFRESH_INTERVAL,
+            |request| usage::fetch_for(request.kind, &request.profile, request.model().as_deref()),
+            cx,
+        );
+    }
+    pub(crate) fn refresh_visible(&mut self, key: Key, force: bool, cx: &mut Context<Self>) {
+        if key.kind == Kind::ClaudeWeb {
+            self.refresh_web_usage(key, force, ACTIVE_REFRESH_INTERVAL, cx);
+            return;
+        }
+        if cfg!(test) {
+            return;
+        }
+        self.refresh_with(
+            key,
+            force,
+            ACTIVE_REFRESH_INTERVAL,
+            |request| usage::fetch_for(request.kind, &request.profile, request.model().as_deref()),
+            cx,
+        );
+    }
+    fn refresh_web_usage(
+        &mut self,
+        key: Key,
+        force: bool,
+        interval: Duration,
+        cx: &mut Context<Self>,
+    ) {
         let state = self.usage.entry(key.clone()).or_default();
-        if state.fetching {
-            state.queued |= force;
+        if !state.begin_probe(force, interval, Instant::now()) {
             return;
         }
-        let reset = state.snapshot.as_ref().is_some_and(|s| {
-            s.windows.iter().any(|w| {
-                w.resets_at
-                    .is_some_and(|at| at > s.updated_at && at <= usage::now_ms())
-            })
-        });
-        if !force
-            && state
-                .attempted
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(if reset { 300 } else { 900 }))
-        {
+        let generation = state.generation;
+        let center = cx.weak_entity();
+        cx.defer(move |cx| crate::claude_web::usage::request(key, generation, force, center, cx));
+        cx.notify();
+    }
+    fn refresh_with(
+        &mut self,
+        key: Key,
+        force: bool,
+        interval: Duration,
+        probe: impl FnOnce(Key) -> Result<Snapshot, FetchError> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.usage.entry(key.clone()).or_default();
+        if !state.begin_probe(force, interval, Instant::now()) {
             return;
         }
-        state.fetching = true;
-        state.attempted = Some(Instant::now());
         let generation = state.generation;
         let request = key.clone();
-        let work = cx.background_executor().spawn(async move {
-            usage::fetch_for(request.kind, &request.profile, request.model().as_deref())
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { probe(request) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -662,6 +727,10 @@ impl Accounts {
         surface: Surface,
         cx: &mut Context<Self>,
     ) {
+        if kind.is_web() {
+            self.start_web_auth(kind, id, action, adding, cx);
+            return;
+        }
         if self.working
             || self
                 .signin
@@ -697,6 +766,7 @@ impl Accounts {
             complete: false,
             error: None,
             adding,
+            started: Instant::now(),
         });
         if self.has_modal_auth() {
             cx.emit(AccountEvent::AuthStarted);
@@ -798,7 +868,25 @@ impl Accounts {
                 cx.emit(AccountEvent::Removing(kind, account.id.clone()));
                 let store = this.store.clone();
                 let saved = book.clone();
+                let web_clear = if kind.is_web() {
+                    let (tx, rx) = async_channel::bounded(1);
+                    let id = account.id.clone();
+                    cx.defer(move |cx| {
+                        crate::web_chat::forget_account(kind, &id, cx, move |result| {
+                            let _ = tx.try_send(result);
+                        });
+                    });
+                    Some(rx)
+                } else {
+                    None
+                };
                 let work = cx.background_executor().spawn(async move {
+                    if let Some(clear) = web_clear {
+                        clear
+                            .recv()
+                            .await
+                            .map_err(|_| "Browser cleanup was cancelled")??;
+                    }
                     accounts::stop_processes(kind, &profile);
                     profile.remove_credentials(kind)?;
                     locked(&store)?.save_provider_accounts(&saved)
@@ -831,6 +919,37 @@ impl Accounts {
         .detach();
     }
 }
+impl Accounts {
+    /// Monocode came back to the front while a browser sign-in is still
+    /// waiting. A finished login reaches the CLI within a second or two, so if
+    /// it is still waiting after a short grace the browser was closed or
+    /// abandoned: reset to Sign in instead of waiting out the CLI's 10 minutes.
+    pub(crate) fn app_reactivated(&mut self, cx: &mut Context<Self>) {
+        let Some(signin) = &self.signin else {
+            return;
+        };
+        if signin.complete
+            || signin.error.is_some()
+            || signin.action != AuthAction::SignIn
+            || signin.started.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        let attempt = signin.cancel.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |this, cx| {
+                let waiting = this.signin.as_ref().is_some_and(|s| {
+                    Arc::ptr_eq(&s.cancel, &attempt) && !s.complete && s.error.is_none()
+                });
+                if waiting {
+                    this.cancel_auth(cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
 impl Drop for Accounts {
     fn drop(&mut self) {
         if let Some(signin) = &self.signin {
@@ -842,6 +961,155 @@ impl Drop for Accounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_probe_cadence_is_bounded_and_manual_refresh_coalesces() {
+        let now = Instant::now();
+        let mut active = Cached::default();
+        assert!(active.begin_probe(false, ACTIVE_REFRESH_INTERVAL, now));
+        assert!(!active.begin_probe(
+            false,
+            ACTIVE_REFRESH_INTERVAL,
+            now + Duration::from_secs(61)
+        ));
+        assert!(!active.queued);
+        assert!(!active.begin_probe(true, ACTIVE_REFRESH_INTERVAL, now));
+        assert!(active.queued);
+        active.complete(Ok(Snapshot::default()));
+        assert!(!active.begin_probe(
+            false,
+            ACTIVE_REFRESH_INTERVAL,
+            now + Duration::from_secs(59)
+        ));
+        assert!(active.begin_probe(
+            false,
+            ACTIVE_REFRESH_INTERVAL,
+            now + Duration::from_secs(60)
+        ));
+        let mut background = Cached {
+            attempted: Some(now),
+            ..Default::default()
+        };
+        assert!(!background.begin_probe(
+            false,
+            BACKGROUND_REFRESH_INTERVAL,
+            now + Duration::from_secs(299)
+        ));
+        assert!(background.begin_probe(
+            false,
+            BACKGROUND_REFRESH_INTERVAL,
+            now + Duration::from_secs(300)
+        ));
+        background.complete(Err(FetchError {
+            message: "Not signed in".into(),
+            unavailable: true,
+        }));
+        assert!(!background.begin_probe(
+            false,
+            ACTIVE_REFRESH_INTERVAL,
+            now + Duration::from_secs(360)
+        ));
+        assert!(background.begin_probe(
+            true,
+            ACTIVE_REFRESH_INTERVAL,
+            now + Duration::from_secs(360)
+        ));
+    }
+
+    #[gpui::test]
+    fn periodic_probes_publish_new_limits_and_reject_stale_account_results(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let center =
+            cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx));
+        let key = Key::new(Kind::Codex, Profile::default(), None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let snapshot = |used| Snapshot {
+            windows: vec![usage::Window {
+                used_percent: used,
+                minutes: 300,
+                resets_at: None,
+            }],
+            ..Default::default()
+        };
+        center.update(cx, |accounts, cx| {
+            let count = calls.clone();
+            let expected = key.clone();
+            accounts.refresh_with(
+                key.clone(),
+                false,
+                ACTIVE_REFRESH_INTERVAL,
+                move |request| {
+                    assert_eq!(request, expected);
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(snapshot(10.))
+                },
+                cx,
+            );
+            accounts.refresh_with(
+                key.clone(),
+                false,
+                ACTIVE_REFRESH_INTERVAL,
+                |_| panic!("a timer must not duplicate an in-flight probe"),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        center.update(cx, |accounts, cx| {
+            assert_eq!(
+                accounts.usage[&key].snapshot.as_ref().unwrap().windows[0].used_percent,
+                10.
+            );
+            accounts.refresh_with(
+                key.clone(),
+                false,
+                ACTIVE_REFRESH_INTERVAL,
+                |_| panic!("fresh selected-account snapshot must be throttled"),
+                cx,
+            );
+            accounts.usage.get_mut(&key).unwrap().attempted =
+                Some(Instant::now() - ACTIVE_REFRESH_INTERVAL);
+            let count = calls.clone();
+            accounts.refresh_with(
+                key.clone(),
+                false,
+                ACTIVE_REFRESH_INTERVAL,
+                move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(snapshot(27.))
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        center.update(cx, |accounts, cx| {
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                accounts.usage[&key].snapshot.as_ref().unwrap().windows[0].used_percent,
+                27.
+            );
+            accounts.refresh_with(
+                key.clone(),
+                true,
+                ACTIVE_REFRESH_INTERVAL,
+                move |_| Ok(snapshot(99.)),
+                cx,
+            );
+            let state = accounts.usage.get_mut(&key).unwrap();
+            state.generation += 1;
+            state.fetching = false; // account credentials changed before reply
+        });
+        cx.run_until_parked();
+        center.read_with(cx, |accounts, _| {
+            assert_eq!(
+                accounts.usage[&key].snapshot.as_ref().unwrap().windows[0].used_percent,
+                27.
+            );
+        });
+    }
     #[test]
     fn usage_cache_preserves_stale_data_on_errors_and_separates_accounts_and_pi_billing() {
         let snapshot = Snapshot {

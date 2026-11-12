@@ -2,6 +2,52 @@ use super::*;
 use crate::{agent::Settings, store::Store};
 
 #[test]
+fn web_accounts_keep_separate_namespaces_and_selections_from_claude_code() {
+    let root = tempfile::tempdir().unwrap();
+    let mut book = Book::default();
+    let personal = book.add(Kind::ClaudeWeb, "Personal web").unwrap();
+    let work = book.add(Kind::ClaudeWeb, "Work web").unwrap();
+    book.select(Kind::ClaudeWeb, "/project", &work.id).unwrap();
+    assert_eq!(book.selected(Kind::ClaudeWeb, "/project"), work.id);
+    assert_eq!(book.selected(Kind::Claude, "/project"), DEFAULT);
+    let personal_profile = Profile::new(&personal.id, root.path());
+    let work_profile = Profile::new(&work.id, root.path());
+    let personal_directory = personal_profile
+        .directory(Kind::ClaudeWeb)
+        .unwrap()
+        .unwrap();
+    let work_directory = work_profile.directory(Kind::ClaudeWeb).unwrap().unwrap();
+    assert_ne!(personal_directory, work_directory);
+    assert_ne!(
+        personal_directory,
+        personal_profile.directory(Kind::Claude).unwrap().unwrap()
+    );
+    assert!(personal_directory.starts_with(root.path().join("provider-accounts/claude-web")));
+    assert!(personal_profile
+        .apply(Kind::ClaudeWeb, &mut Command::new("fixture"))
+        .is_err());
+    assert!(Profile::default()
+        .apply(Kind::ClaudeWeb, &mut Command::new("fixture"))
+        .is_err());
+    std::fs::create_dir_all(&personal_directory).unwrap();
+    std::fs::create_dir_all(&work_directory).unwrap();
+    std::fs::write(work_directory.join("session-marker"), "work").unwrap();
+    personal_profile
+        .remove_credentials(Kind::ClaudeWeb)
+        .unwrap();
+    assert!(!personal_directory.exists());
+    assert_eq!(
+        std::fs::read_to_string(work_directory.join("session-marker")).unwrap(),
+        "work"
+    );
+    let serialized = serde_json::to_string(&book).unwrap();
+    let mut restored: Book = serde_json::from_str(&serialized).unwrap();
+    restored.remove(Kind::ClaudeWeb, &work.id).unwrap();
+    assert_eq!(restored.selected(Kind::ClaudeWeb, "/project"), DEFAULT);
+    assert!(restored.exists(Kind::ClaudeWeb, &personal.id));
+}
+
+#[test]
 fn account_metadata_selection_and_removal_round_trip_without_credentials() {
     let mut book = Book::default();
     let account = book.add(Kind::Codex, "  Work   account  ").unwrap();

@@ -20,7 +20,9 @@ impl Conversation {
     pub(super) fn auth_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = Kind::from_id(&self.summary.provider);
         let action = monocode_core::accounts::AuthAction::SignIn;
-        if self.busy || monocode_core::accounts::login_arguments(kind, action).is_none() {
+        if self.busy
+            || (!kind.is_web() && monocode_core::accounts::login_arguments(kind, action).is_none())
+        {
             return None;
         }
         let status = self.status.to_ascii_lowercase();
@@ -31,6 +33,8 @@ impl Conversation {
             "please log in",
             "please login",
             "no longer signed in",
+            "sign in to claude web",
+            "sign in to qwen web",
         ]
         .iter()
         .any(|s| status.contains(s))
@@ -92,7 +96,17 @@ impl Conversation {
         }
     }
     pub(crate) fn account_model(&self) -> Option<&str> {
-        self.model.as_deref().or(self.resolved_model.as_deref())
+        let selected = self.model.as_deref();
+        if Kind::from_id(&self.summary.provider).is_pi()
+            && selected.is_none_or(|id| !id.contains('/'))
+        {
+            self.resolved_model
+                .as_deref()
+                .filter(|id| id.contains('/'))
+                .or(selected)
+        } else {
+            selected.or(self.resolved_model.as_deref())
+        }
     }
     pub(crate) fn set_blank_account(&mut self, profile: Profile, cx: &mut Context<Self>) {
         if self.busy || self.summary.has_messages {
@@ -292,7 +306,7 @@ impl Conversation {
                                 fast: this.settings.fast,
                                 service_tier: this.settings.service_tier.clone(),
                                 thinking: this.settings.thinking,
-                                skip_outgoing_recap: limited,
+                                skip_outgoing_recap: limited || kind.is_web(),
                                 account: this.settings.account.clone(),
                                 provider_id: this.summary.provider_id.clone(),
                             });
@@ -309,9 +323,13 @@ impl Conversation {
                         .detach();
                     this.settings.handoff = Some(monocode_core::agent::Handoff {
                         from: this.summary.provider.clone(),
-                        brief: monocode_core::response::handoff(
-                            this.transcript.read(cx).source_rows(),
-                        ),
+                        brief: if kind.is_web() {
+                            monocode_core::response::web_handoff(
+                                this.transcript.read(cx).source_rows(),
+                            )
+                        } else {
+                            monocode_core::response::handoff(this.transcript.read(cx).source_rows())
+                        },
                     });
                 } else if let Some(id) = &this.summary.provider_id {
                     monocode_core::provider::forget_session(
@@ -342,6 +360,7 @@ impl Conversation {
         self.follow_ups.requested = None;
         self.save_follow_ups(cx);
         self.catalog_epoch += 1;
+        self.catalog_loading = false;
         self.catalog.clear();
         self.status =
             "This provider account is no longer signed in. Choose another account to continue."
@@ -875,5 +894,101 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(resumed.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod claude_web_handoff_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use monocode_core::{follow_up::Message, store::Store, transcript::Row};
+    use std::sync::Mutex;
+
+    #[gpui::test]
+    fn explicit_web_account_handoff_preserves_draft_outbox_and_local_history(
+        cx: &mut TestAppContext,
+    ) {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("claude-web", "/fixture").unwrap();
+        let old = "account-00000000-0000-4000-8000-000000000001";
+        let next = "account-00000000-0000-4000-8000-000000000002";
+        let binding = monocode_core::provider::claude_web::binding(
+            old,
+            "https://claude.ai/chat/00000000-0000-4000-8000-000000000003",
+        )
+        .unwrap();
+        store.provider_id(summary.id, &binding).unwrap();
+        summary.provider_id = Some(binding);
+        summary.has_messages = true;
+        let rows = vec![
+            Row {
+                role: "user".into(),
+                text: "Earlier task context".into(),
+                first: true,
+                sent_at: None,
+            },
+            Row {
+                role: "assistant".into(),
+                text: "Existing account answer".into(),
+                first: true,
+                sent_at: None,
+            },
+        ];
+        store.write_rows(summary.id, 0, &rows).unwrap();
+        let db = Arc::new(Mutex::new(store));
+        let saved = db.clone();
+        let id = summary.id;
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(summary, db, cx);
+                    view.loaded = true;
+                    view.settings.account = Profile::new(old, Path::new("/private/test-profile"));
+                    view.transcript.update(cx, |v, cx| v.patch(0, rows, cx));
+                    view.input
+                        .update(cx, |i, cx| i.set_text("Keep my unsent draft".into(), cx));
+                    view.follow_ups.state.messages.push(Message {
+                        id: "queued-later".into(),
+                        text: "Continue with the next step".into(),
+                        ..Default::default()
+                    });
+                    view.follow_ups.state.paused = true;
+                    view
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.switch_account(Profile::new(next, Path::new("/private/test-profile")), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .read_with(cx, |view, cx| {
+                assert_eq!(view.settings.account.id, next);
+                assert!(
+                    view.summary.provider_id.is_none(),
+                    "a different account starts its own web thread"
+                );
+                assert_eq!(view.input.read(cx).content.as_ref(), "Keep my unsent draft");
+                assert_eq!(view.follow_ups.state.messages[0].id, "queued-later");
+                assert!(view.follow_ups.state.paused);
+                let handoff = view.settings.handoff.as_ref().unwrap();
+                assert!(
+                    handoff.brief.contains("Earlier task context")
+                        && handoff.brief.contains("Existing account answer")
+                );
+                assert_eq!(view.transcript.read(cx).source_rows().len(), 2);
+                assert_eq!(view.summary.id, id);
+            })
+            .unwrap();
+        assert_eq!(locked(&saved).unwrap().load(id).unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn web_follow_ups_queue_instead_of_claiming_inflight_steering_support() {
+        assert!(!Kind::ClaudeWeb.can_steer());
     }
 }

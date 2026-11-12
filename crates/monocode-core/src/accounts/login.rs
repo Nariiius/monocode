@@ -23,8 +23,8 @@ pub fn arguments(kind: Kind, action: AuthAction) -> Option<&'static [&'static st
     match (kind, action) {
         (Kind::Claude | Kind::Devin, AuthAction::SignIn) => Some(&["auth", "login"]),
         (Kind::Claude | Kind::Devin, AuthAction::SignOut) => Some(&["auth", "logout"]),
-        (Kind::Codex | Kind::Cursor, AuthAction::SignIn) => Some(&["login"]),
-        (Kind::Codex | Kind::Cursor, AuthAction::SignOut) => Some(&["logout"]),
+        (Kind::Codex | Kind::Cursor | Kind::Kiro, AuthAction::SignIn) => Some(&["login"]),
+        (Kind::Codex | Kind::Cursor | Kind::Kiro, AuthAction::SignOut) => Some(&["logout"]),
         (Kind::Grok, AuthAction::SignIn) => Some(&["login", "--oauth"]),
         (Kind::Fx, AuthAction::SignIn) => Some(&["login", "vercel"]),
         _ => None,
@@ -186,6 +186,17 @@ mod tests {
             Some(["login", "--oauth"].as_slice())
         );
         assert!(arguments(Kind::Pi, AuthAction::SignIn).is_none());
+        for action in [AuthAction::SignIn, AuthAction::SignOut] {
+            assert!(arguments(Kind::ClaudeWeb, action).is_none());
+            assert!(authenticate(
+                Kind::ClaudeWeb,
+                &Profile::default(),
+                action,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap_err()
+            .contains("does not offer"));
+        }
         assert_eq!(
             safe_detail("first line\n Complete at https://example.test/?code=private\n"),
             "Complete at sign-in link"
