@@ -818,6 +818,8 @@ pub(super) fn fork_session(request: &Request) -> Result<String, String> {
         park(server, request, source.into());
     }
     Ok(child)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

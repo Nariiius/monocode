@@ -114,6 +114,8 @@ pub fn team_context(rows: &[Row]) -> String {
     }
     parts.reverse();
     parts.join("\n\n")
+}
+
 /// One message's text as reports and `sessions.read` both count it: trimmed,
 /// with `\r\n` and `\r` as `\n`, so character offsets agree between them.
 pub fn normalized(text: &str) -> String {
