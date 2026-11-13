@@ -48,6 +48,8 @@ type Live = {
   cwd: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
+  /** Session mode ids the server advertised in session/new or session/load. */
+  modeIds: string[];
   muteUpdates: boolean;
   cancelled: boolean;
   /** Server state is unknowable after a mid-prompt cancel; recycle before reuse. */
@@ -130,7 +132,7 @@ const pendingSetupByThread = new Map<
 const turnsByThread = new Map<string, Promise<void>>();
 let childSeq = 0;
 
-/** Live Antigravity adapter. Spawns `agy_acp_server.par`, not `agy acp`. */
+/** Live Antigravity adapter. Spawns `agy_acp_server.par` when installed, else `agy acp`. */
 export async function sendAntigravityTurn(input: SendTurnInput): Promise<void> {
   const epoch = cancelEpoch.get(input.sessionId) ?? 0;
   const cancelled = () => (cancelEpoch.get(input.sessionId) ?? 0) !== epoch;
@@ -557,6 +559,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       cwd: input.cwd,
       modelConfigId: extractModelConfigId(configOptions),
       configOptions,
+      modeIds: readModeIds(setup),
       muteUpdates: didLoad,
       cancelled: false,
       stale: false,
@@ -622,6 +625,15 @@ async function applyModelSelection(
   }
 }
 
+function readModeIds(setup: unknown): string[] {
+  const modes = (setup as { modes?: { availableModes?: unknown } } | null)?.modes
+    ?.availableModes;
+  if (!Array.isArray(modes)) return [];
+  return modes.flatMap((mode) =>
+    typeof mode?.id === "string" ? [mode.id] : [],
+  );
+}
+
 async function applyRuntimeMode(
   live: Live,
   runtimeMode: RuntimeMode,
@@ -633,7 +645,7 @@ async function applyRuntimeMode(
       "session/set_mode",
       {
         sessionId: live.acpSessionId,
-        modeId: antigravityModeId(runtimeMode, planning),
+        modeId: antigravityModeId(runtimeMode, planning, live.modeIds),
       },
       CONTROL_TIMEOUT_MS,
     );
