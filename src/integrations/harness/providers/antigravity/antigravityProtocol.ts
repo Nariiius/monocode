@@ -12,7 +12,11 @@ import {
 } from "../../core/preview";
 import { acpAgentInfo } from "../../core/acpSubagents";
 
-export type AntigravityModeId = "default" | "auto_edit" | "yolo";
+export type AntigravityModeId =
+  | "default"
+  | "auto_edit"
+  | "yolo"
+  | "accept-edits";
 
 export type AntigravityPermissionRequest = {
   title: string;
@@ -48,9 +52,18 @@ export function antigravitySpawnCwd(binary: string, fallback: string): string {
 export function antigravityModeId(
   runtimeMode: RuntimeMode,
   planning = false,
+  advertised?: readonly string[],
 ): AntigravityModeId {
   // No native plan mode. Use default and deny non-read permissions on the client.
   if (planning) return "default";
+  // `agy acp` advertises accept-edits instead of auto_edit/yolo. It has no
+  // yolo mode, so full access runs in accept-edits and the client approves
+  // whatever permission requests remain (see autoPermissionOption).
+  if (advertised?.includes("accept-edits") && !advertised.includes("yolo")) {
+    return runtimeMode === "full-access" || runtimeMode === "auto-accept-edits"
+      ? "accept-edits"
+      : "default";
+  }
   if (runtimeMode === "full-access") return "yolo";
   if (runtimeMode === "auto-accept-edits") return "auto_edit";
   return "default";
