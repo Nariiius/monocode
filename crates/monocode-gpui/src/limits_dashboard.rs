@@ -55,13 +55,13 @@ fn local_providers(kind: Kind) -> &'static [&'static str] {
 }
 
 #[derive(Clone, Copy, Default)]
-struct LocalUsage {
-    tokens: u64,
+pub(crate) struct LocalUsage {
+    pub(crate) tokens: u64,
     cost: Option<f64>,
-    requests: u64,
+    pub(crate) requests: u64,
 }
 
-fn local_usage(providers: &[ProviderUsage], kind: Kind) -> LocalUsage {
+pub(crate) fn local_usage(providers: &[ProviderUsage], kind: Kind) -> LocalUsage {
     let names = local_providers(kind);
     let mut local = LocalUsage::default();
     for row in providers

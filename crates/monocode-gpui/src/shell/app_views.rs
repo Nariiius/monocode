@@ -194,6 +194,7 @@ impl Shell {
             AppView::Automations => "Automations",
             AppView::Usage => "Usage",
             AppView::Limits => "Limits",
+            AppView::ProviderLimits => "Provider limits",
             AppView::ComputerUse => "Computer Use",
             AppView::Browser => "Browser",
         })
@@ -448,6 +449,10 @@ impl Shell {
                 .limits_dashboard
                 .clone()
                 .map(IntoElement::into_any_element),
+            AppView::ProviderLimits => self
+                .provider_limits
+                .clone()
+                .map(IntoElement::into_any_element),
             AppView::ComputerUse => self.computer_use.clone().map(IntoElement::into_any_element),
             AppView::Browser => self.browser.clone().map(IntoElement::into_any_element),
         }
@@ -477,6 +482,10 @@ impl Shell {
                 .map(|view| view.focus_handle(cx)),
             Some(AppView::Limits) => self
                 .limits_dashboard
+                .as_ref()
+                .map(|view| view.focus_handle(cx)),
+            Some(AppView::ProviderLimits) => self
+                .provider_limits
                 .as_ref()
                 .map(|view| view.focus_handle(cx)),
             Some(AppView::ComputerUse) => {
@@ -720,6 +729,21 @@ impl Shell {
         self.show_app_view(AppView::Limits, window, cx);
     }
 
+    /// The footer's provider limits, in a tab. Reopening it moves the tab to the
+    /// provider of the footer that asked.
+    pub(super) fn open_provider_limits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        let origin = self.usage_footer.read(cx).limits_origin();
+        match &self.provider_limits {
+            Some(view) => view.update(cx, |view, cx| view.set_origin(origin, cx)),
+            None => {
+                self.provider_limits =
+                    Some(cx.new(|cx| crate::usage_footer::ProviderLimitsView::new(origin, cx)));
+            }
+        }
+        self.show_app_view(AppView::ProviderLimits, window, cx);
+    }
+
     fn note_to_chat(
         &mut self,
         note: monocode_core::notes::Note,
@@ -860,6 +884,32 @@ impl Shell {
 #[cfg(test)]
 mod tool_navigation_tests {
     use super::*;
+    #[gpui::test]
+    fn footer_limits_button_opens_a_tab_and_reuses_it(cx: &mut gpui::TestAppContext) {
+        let (window, _, active) = crate::shell::tests::window(cx);
+        let footer = window
+            .update(cx, |shell, _, _| shell.usage_footer.clone())
+            .unwrap();
+        footer.update(cx, |_, cx| cx.emit(crate::usage_footer::OpenProviderLimits));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert_eq!(shell.active_app_view, Some(AppView::ProviderLimits));
+                assert!(
+                    shell
+                        .workspace
+                        .title_order
+                        .contains(&TitleTab::App(AppView::ProviderLimits))
+                );
+                assert!(shell.body_for_app_view(AppView::ProviderLimits).is_some());
+                let first = shell.provider_limits.clone().unwrap();
+                shell.open_provider_limits(window, cx);
+                assert_eq!(shell.provider_limits.clone().unwrap(), first);
+                shell.close_app_view(window, cx);
+                assert_eq!(shell.workspace.active, Some(active));
+            })
+            .unwrap();
+    }
     #[gpui::test]
     fn browser_and_computer_use_follow_title_navigation_without_replacing_chats(
         cx: &mut gpui::TestAppContext,

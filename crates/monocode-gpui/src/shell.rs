@@ -745,6 +745,7 @@ pub(crate) struct Shell {
     automations: Option<Entity<crate::automations::Automations>>,
     pub(crate) usage_dashboard: Option<Entity<crate::usage_dashboard::UsageDashboardView>>,
     pub(crate) limits_dashboard: Option<Entity<crate::limits_dashboard::LimitsDashboardView>>,
+    pub(crate) provider_limits: Option<Entity<crate::usage_footer::ProviderLimitsView>>,
     computer_use: Option<Entity<crate::computer_use::ComputerUse>>,
     browser: Option<Entity<crate::browser::Browser>>,
     active_app_view: Option<app_views::AppView>,
@@ -1152,6 +1153,7 @@ impl Shell {
             automations: None,
             usage_dashboard: None,
             limits_dashboard: None,
+            provider_limits: None,
             computer_use: None,
             browser: None,
             active_app_view: None,
@@ -1298,6 +1300,17 @@ impl Shell {
                 cx.spawn(async move |this, cx| {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.open_usage(window, cx);
+                    });
+                })
+                .detach();
+            },
+        ));
+        this.observations.push(cx.subscribe(
+            &usage_footer_entity,
+            |_, _, _: &crate::usage_footer::OpenProviderLimits, cx| {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.open_provider_limits(window, cx);
                     });
                 })
                 .detach();

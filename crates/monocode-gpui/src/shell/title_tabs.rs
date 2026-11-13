@@ -194,6 +194,7 @@ impl Shell {
                 app_views::AppView::Automations => self.open_automations(window, cx),
                 app_views::AppView::Usage => self.open_usage(window, cx),
                 app_views::AppView::Limits => self.open_limits(window, cx),
+                app_views::AppView::ProviderLimits => self.open_provider_limits(window, cx),
                 app_views::AppView::ComputerUse => self.open_computer_use(window, cx),
                 app_views::AppView::Browser => self.open_browser(window, cx),
             },

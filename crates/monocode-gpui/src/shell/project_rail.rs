@@ -873,6 +873,7 @@ impl Shell {
                             workspace::AppView::Automations => "rail-automations",
                             workspace::AppView::Usage => "rail-usage",
                             workspace::AppView::Limits => "rail-limits",
+                            workspace::AppView::ProviderLimits => "rail-provider-limits",
                             workspace::AppView::ComputerUse => "rail-computer-use",
                             workspace::AppView::Browser => "rail-browser",
                         },
@@ -903,6 +904,9 @@ impl Shell {
                                 workspace::AppView::Automations => this.open_automations(w, cx),
                                 workspace::AppView::Usage => this.open_usage(w, cx),
                                 workspace::AppView::Limits => this.open_limits(w, cx),
+                                workspace::AppView::ProviderLimits => {
+                                    this.open_provider_limits(w, cx)
+                                }
                                 workspace::AppView::ComputerUse => this.open_computer_use(w, cx),
                                 workspace::AppView::Browser => this.open_browser(w, cx),
                             }

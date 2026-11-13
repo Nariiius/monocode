@@ -1,82 +1,162 @@
+//! Provider usage limits as a title tab, like the usage dashboard. It lists only
+//! providers the user has signed in to or has recorded usage for.
 use super::*;
+use crate::limits_dashboard::local_usage;
+use monocode_core::usage_history::{Ledger, ProviderUsage, UsageFilter, UsagePeriod};
 
-struct LimitsWindow {
-    footer: gpui::Entity<UsageFooter>,
-    _observation: gpui::Subscription,
-    origin: (
-        Kind,
-        monocode_core::accounts::Profile,
-        Option<String>,
-        usage::Source,
-        Option<i64>,
-    ),
+/// Asks the shell to open the provider limits tab for this footer's provider.
+pub(crate) struct OpenProviderLimits;
+
+impl gpui::EventEmitter<OpenProviderLimits> for UsageFooter {}
+
+/// The provider, account and model the tab starts on.
+#[derive(Clone)]
+pub(crate) struct Origin {
+    kind: Kind,
+    profile: monocode_core::accounts::Profile,
+    model: Option<String>,
+    source: usage::Source,
+    project: String,
+    session: Option<i64>,
+    history: Option<std::path::PathBuf>,
+    snapshot: CachedUsage,
 }
 
 impl UsageFooter {
-    pub(super) fn open_limits_window(&self, cx: &mut Context<Self>) {
-        let kind = self.kind;
-        let profile = self.key.profile.clone();
-        let model = self.model.clone();
-        let source = self.source.clone();
-        let location = (self.project.clone(), self.session);
-        let history = self.history_path.clone();
-        let snapshot = self.cache[index(kind)].clone();
-        let bounds = gpui::Bounds::centered(None, gpui::size(px(620.), px(720.)), cx);
-        let result = cx.open_window(
-            gpui::WindowOptions {
-                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Provider usage limits".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |_, cx| {
-                cx.new(|cx| {
-                    let origin = (
-                        kind,
-                        profile.clone(),
-                        model.clone(),
-                        source.clone(),
-                        location.1,
-                    );
-                    let footer = cx.new(|cx| {
-                        let mut footer = UsageFooter::new(kind, cx);
-                        footer.context_with_source(
-                            kind,
-                            profile,
-                            model.as_deref(),
-                            source.clone(),
-                            location,
-                            cx,
-                        );
-                        footer.model = model;
-                        footer.source = source;
-                        footer.history_path = history;
-                        footer.cache[index(kind)] = snapshot;
-                        footer.open = true;
-                        footer.refresh_history(cx);
-                        footer
-                    });
-                    let observation = cx.observe(&footer, |_, _, cx| cx.notify());
-                    LimitsWindow {
-                        footer,
-                        _observation: observation,
-                        origin,
-                    }
-                })
-            },
-        );
-        if let Err(error) = result {
-            eprintln!("Could not open provider usage limits: {error}");
+    pub(crate) fn limits_origin(&self) -> Origin {
+        Origin {
+            kind: self.kind,
+            profile: self.key.profile.clone(),
+            model: self.model.clone(),
+            source: self.source.clone(),
+            project: self.project.clone(),
+            session: self.session,
+            history: self.history_path.clone(),
+            snapshot: self.cache[index(self.kind)].clone(),
         }
     }
 }
 
-impl Render for LimitsWindow {
+pub(crate) struct ProviderLimitsView {
+    footer: gpui::Entity<UsageFooter>,
+    focus: FocusHandle,
+    origin: Origin,
+    ledger: Vec<ProviderUsage>,
+    generation: u64,
+    _footer_observation: gpui::Subscription,
+    _accounts_observation: Option<gpui::Subscription>,
+}
+
+impl gpui::Focusable for ProviderLimitsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn build_footer(origin: &Origin, cx: &mut Context<UsageFooter>) -> UsageFooter {
+    let mut footer = UsageFooter::new(origin.kind, cx);
+    footer.context_with_source(
+        origin.kind,
+        origin.profile.clone(),
+        origin.model.as_deref(),
+        origin.source.clone(),
+        (origin.project.clone(), origin.session),
+        cx,
+    );
+    footer.model = origin.model.clone();
+    footer.source = origin.source.clone();
+    footer.history_path = origin.history.clone();
+    footer.cache[index(origin.kind)] = origin.snapshot.clone();
+    footer.open = true;
+    footer.refresh_history(cx);
+    footer
+}
+
+impl ProviderLimitsView {
+    pub(crate) fn new(origin: Origin, cx: &mut Context<Self>) -> Self {
+        let footer = cx.new(|cx| build_footer(&origin, cx));
+        let observation = cx.observe(&footer, |_, _, cx| cx.notify());
+        let accounts =
+            crate::accounts::get(cx).map(|center| cx.observe(&center, |_, _, cx| cx.notify()));
+        let mut this = Self {
+            footer,
+            focus: cx.focus_handle(),
+            origin,
+            ledger: Vec::new(),
+            generation: 0,
+            _footer_observation: observation,
+            _accounts_observation: accounts,
+        };
+        this.load_ledger(cx);
+        this
+    }
+
+    /// Reopening from another chat keeps the tab and moves it to that provider.
+    pub(crate) fn set_origin(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        self.footer = cx.new(|cx| build_footer(&origin, cx));
+        self._footer_observation = cx.observe(&self.footer, |_, _, cx| cx.notify());
+        self.origin = origin;
+        self.load_ledger(cx);
+        cx.notify();
+    }
+
+    fn load_ledger(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.origin.history.clone() else {
+            self.ledger.clear();
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let work = cx.background_executor().spawn(async move {
+            Ledger::open(path)
+                .ok()?
+                .query_providers(&UsageFilter::new().period(UsagePeriod::AllTime))
+                .ok()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.ledger = result.unwrap_or_default();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Providers with a connected account, a reported quota or recorded usage.
+    /// The provider being shown always stays listed.
+    fn used(&self, selected: Kind, cx: &App) -> Vec<Kind> {
+        let center = crate::accounts::get(cx);
+        let center = center.as_ref().map(|center| center.read(cx));
+        Kind::ALL
+            .into_iter()
+            .filter(|&kind| {
+                if kind == selected || kind == self.origin.kind {
+                    return true;
+                }
+                let local = local_usage(&self.ledger, kind);
+                local.requests > 0
+                    || local.tokens > 0
+                    || center.is_some_and(|center| {
+                        !center.book.list(kind).is_empty()
+                            || center.identities.keys().any(|(known, _)| *known == kind)
+                            || center
+                                .usage
+                                .iter()
+                                .any(|(key, cached)| key.kind == kind && cached.snapshot.is_some())
+                    })
+            })
+            .collect()
+    }
+}
+
+impl Render for ProviderLimitsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.footer.read(cx).kind;
-        let providers = Kind::ALL
+        let providers = self
+            .used(selected, cx)
             .into_iter()
             .map(|kind| {
                 div()
@@ -96,8 +176,8 @@ impl Render for LimitsWindow {
                             let profile = crate::accounts::get(cx)
                                 .map(|center| center.read(cx).selected(kind, &footer.project))
                                 .unwrap_or_default();
-                            let (profile, model, source, session) = if kind == origin.0 {
-                                (origin.1, origin.2, origin.3, origin.4)
+                            let (profile, model, source, session) = if kind == origin.kind {
+                                (origin.profile, origin.model, origin.source, origin.session)
                             } else {
                                 (profile, None, usage::Source::default(), None)
                             };
@@ -118,12 +198,15 @@ impl Render for LimitsWindow {
             .collect::<Vec<_>>();
         let details = self.footer.update(cx, |footer, cx| footer.details(cx));
         div()
+            .id("provider-limits-view")
+            .key_context("ProviderLimits")
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
             .gap_3()
             .p_4()
-            .bg(crate::theme::pane_fill())
+            .bg(background_base())
             .text_color(content(1.))
             .text_size(px(12.))
             .child(div().flex().flex_wrap().gap_2().children(providers))
@@ -139,6 +222,7 @@ impl Render for LimitsWindow {
                             footer.refresh(true, cx);
                             footer.refresh_history(cx);
                         });
+                        this.load_ledger(cx);
                     })),
             )
             .child(
@@ -157,7 +241,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn standalone_limits_keep_account_context_and_switch_without_changing_chat(
+    fn limits_tab_lists_only_used_providers_and_switches_without_changing_chat(
         cx: &mut gpui::TestAppContext,
     ) {
         let parent = cx.update(|cx| {
@@ -166,26 +250,41 @@ mod tests {
             })
             .unwrap()
         });
-        parent
-            .update(cx, |footer, _, cx| {
+        let origin = parent
+            .update(cx, |footer, _, _| {
                 footer.model = Some("claude-haiku-4.5".into());
-                footer.open_limits_window(cx);
+                footer.limits_origin()
             })
             .unwrap();
         let limits = cx.update(|cx| {
-            cx.windows()
-                .into_iter()
-                .find_map(|window| window.downcast::<LimitsWindow>())
-                .unwrap()
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| ProviderLimitsView::new(origin, cx))
+            })
+            .unwrap()
         });
         limits
             .update(cx, |view, _, cx| {
                 let footer = view.footer.read(cx);
                 assert_eq!(footer.kind, Kind::Kiro);
                 assert_eq!(footer.model.as_deref(), Some("claude-haiku-4.5"));
+                assert_eq!(view.used(Kind::Kiro, cx), vec![Kind::Kiro]);
             })
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(limits.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("limits-kiro").is_some());
+        assert!(visual.debug_bounds("limits-codex").is_none());
+        limits
+            .update(visual, |view, _, cx| {
+                view.ledger = vec![ProviderUsage {
+                    provider: "codex".into(),
+                    total_tokens: 5,
+                    receipt_count: 1,
+                    ..Default::default()
+                }];
+                cx.notify();
+            })
+            .unwrap();
         visual.refresh().unwrap();
         let target = visual.debug_bounds("limits-codex").unwrap();
         visual.simulate_click(target.center(), gpui::Modifiers::none());

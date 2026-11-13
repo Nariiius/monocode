@@ -14,6 +14,7 @@ use monocode_core::{provider::Kind, usage};
 use std::time::{Duration, Instant};
 mod history;
 mod limits_window;
+pub(crate) use limits_window::{OpenProviderLimits, ProviderLimitsView};
 mod native;
 mod resets;
 
@@ -1656,11 +1657,14 @@ impl Render for UsageFooter {
             )
             .child(
                 hover_surface("footer-usage-limits", window, cx)
-                    .aria_label("Open provider usage limits window")
+                    .aria_label("Open provider usage limits in a tab")
                     .cursor_pointer()
                     .px(px(6.))
                     .child(icon("external-link", 12.))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_limits_window(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss(window, cx);
+                        cx.emit(OpenProviderLimits);
+                    })),
             )
             .child(
                 hover_surface("footer-usage-dashboard", window, cx)

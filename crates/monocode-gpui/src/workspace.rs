@@ -13,6 +13,7 @@ pub(crate) enum AppView {
     Automations,
     Usage,
     Limits,
+    ProviderLimits,
     ComputerUse,
     Browser,
 }
@@ -24,6 +25,7 @@ impl AppView {
             Self::Automations => "Automations",
             Self::Usage => "Usage",
             Self::Limits => "Limits",
+            Self::ProviderLimits => "Provider limits",
             Self::ComputerUse => "Computer Use",
             Self::Browser => "Browser",
         }
@@ -35,6 +37,7 @@ impl AppView {
             Self::Automations => "zap",
             Self::Usage => "chart-square",
             Self::Limits => "gauge",
+            Self::ProviderLimits => "gauge",
             Self::ComputerUse => "computer",
             Self::Browser => "globe",
         }
