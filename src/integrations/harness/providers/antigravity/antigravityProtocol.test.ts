@@ -15,6 +15,14 @@ describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, mode
     for (const runtimeMode of RUNTIME_MODES) expect(mode(runtimeMode, true)).toBe(plan);
   });
 
+  it("uses agy acp's own mode ids and never asks for yolo", () => {
+    const agy = ["default", "accept-edits", "auto", "plan"];
+    expect(RUNTIME_MODES.map((runtimeMode) => mode(runtimeMode, false, agy))).toEqual([
+      "default", "accept-edits", "default", "accept-edits",
+    ]);
+    for (const runtimeMode of RUNTIME_MODES) expect(mode(runtimeMode, true, agy)).toBe("default");
+  });
+
   it("delivers image-only prompts and leaves attachments enabled", () => {
     const image = {
       id: "image", name: "image.png", kind: "image", mimeType: "image/png",
