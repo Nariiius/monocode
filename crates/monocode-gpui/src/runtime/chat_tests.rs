@@ -157,13 +157,16 @@ for line in sys.stdin:
  if method=='initialize':send({'id':v['id'],'result':{}})
  elif method=='thread/start':send({'id':v['id'],'result':{'thread':{'id':'context-source'}}})
  elif method=='turn/start':
-  Path('received.txt').write_text(''.join(p.get('text','') for p in v['params']['input']))
-  if os.environ.get('MONOCODE_TASK_ENDPOINT'):
+  received=''.join(p.get('text','') for p in v['params']['input'])
+  Path('received.txt').write_text(received)
+  # Only a turn that announced the task board may use it; an ambient capability from the caller's shell must not leak in.
+  if '<monocode_tasks>' in received and os.environ.get('MONOCODE_TASK_ENDPOINT'):
    host,port=os.environ['MONOCODE_TASK_ENDPOINT'].rsplit(':',1)
    with socket.create_connection((host,int(port)),timeout=3) as task:
     request={'token':os.environ['MONOCODE_TASK_TOKEN'],'session':int(os.environ['MONOCODE_TASK_SESSION']),'action':'update','input':{'revision':0,'items':[{'text':'Task capability reached the transcript','status':'completed'}]}}
     task.sendall((json.dumps(request)+'\n').encode())
-    assert json.loads(task.makefile('rb').readline())['ok'] is True
+    reply=json.loads(task.makefile('rb').readline())
+    assert reply['ok'] is True, reply
   send({'id':v['id'],'result':{'turn':{'id':'context-turn'}}})
   send({'method':'item/agentMessage/delta','params':{'itemId':'answer','delta':'ok'}})
   send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})

@@ -1330,7 +1330,8 @@ mod tests {
         });
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary_claude = store.create("claude", "/project").unwrap();
-        let summary_omp = store.create("omp", "/project").unwrap();
+        let mut summary_omp = store.create("omp", "/project").unwrap();
+        summary_omp.has_messages = true;
         let db = Arc::new(Mutex::new(store));
 
         let window = cx.update(|cx| {
@@ -1508,7 +1509,8 @@ mod tests {
             crate::popover::bind(cx);
         });
         let store = Store::open(Path::new(":memory:")).unwrap();
-        let summary = store.create("omp", "/project").unwrap();
+        let mut summary = store.create("omp", "/project").unwrap();
+        summary.has_messages = true;
         let db = Arc::new(Mutex::new(store));
 
         let window = cx.update(|cx| {

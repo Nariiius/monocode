@@ -288,10 +288,18 @@ mod tests {
                     );
                 } else {
                     assert!(view.summary.provider_id.is_none());
-                    let pending = view.settings.pending_provider_switch.as_ref().unwrap();
-                    assert_eq!(pending.skip_outgoing_recap, limited);
-                    assert_eq!(pending.provider_id.as_deref(), Some("saved-thread"));
-                    assert_ne!(pending.account.id, target);
+                    if limited {
+                        // The limit resumes the session at once. That turn stops at
+                        // preflight, and a failed turn keeps the carried packet as
+                        // the ready handoff instead of a pending provider switch.
+                        assert!(view.settings.pending_provider_switch.is_none());
+                        assert!(view.settings.handoff.is_some());
+                    } else {
+                        let pending = view.settings.pending_provider_switch.as_ref().unwrap();
+                        assert!(!pending.skip_outgoing_recap);
+                        assert_eq!(pending.provider_id.as_deref(), Some("saved-thread"));
+                        assert_ne!(pending.account.id, target);
+                    }
                 }
             })
             .unwrap();
