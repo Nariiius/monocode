@@ -4,7 +4,7 @@ import { Alert, Linking, StyleSheet, Switch, Text, View } from "react-native";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
 import { MONOS_ENABLED } from "@/features/connection/selection";
-import { useNotificationsBlocked } from "@/features/notifications/SessionNotifications";
+import { useNotificationsBlocked } from "@/features/notifications/useNotificationsBlocked";
 import { useAppearancePreference } from "@/features/settings/appearance";
 import { accessMode } from "@/features/models/access";
 import {
