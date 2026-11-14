@@ -32,7 +32,7 @@ impl Conversation {
     pub(super) fn native_goal_needs_control(&self) -> bool {
         self.goal.goal.as_ref().is_some_and(|goal| {
             goal.native
-                && goal.status != Status::Completed
+                && !matches!(goal.status, Status::Completed | Status::Cancelled)
                 && !matches!(
                     goal.native_status.as_deref(),
                     Some("paused" | "blocked" | "usageLimited" | "budgetLimited")
@@ -108,7 +108,8 @@ impl Conversation {
         if update.native {
             goal.status = match update.status.as_str() {
                 "active" => Status::Running,
-                "complete" | "completed" | "cleared" | "dropped" => Status::Completed,
+                "complete" | "completed" => Status::Completed,
+                "cleared" | "dropped" => Status::Cancelled,
                 "blocked" => Status::Blocked,
                 _ => Status::Paused,
             };
@@ -148,6 +149,30 @@ impl Conversation {
             self.pause_goal("Native goal operation could not start", cx);
         }
     }
+    fn cancel_goal(&mut self, cx: &mut Context<Self>) {
+        if self.goal.native() {
+            // Control requests must not consume a user's unsent work.
+            let draft = self.input.read(cx).content.to_string();
+            let attachments = std::mem::take(&mut self.attachments);
+            self.goal_command("clear", cx);
+            self.input.update(cx, |input, cx| input.set_text(draft, cx));
+            self.attachments = attachments;
+            return;
+        }
+        self.pause_goal("Cancelling goal", cx);
+        if self.goal.in_flight && self.busy {
+            self.stop(cx);
+        }
+        if let Some(goal) = self.goal.goal.as_mut() {
+            goal.cancel();
+        }
+        self.goal.pending = None;
+        if !self.goal.in_flight {
+            self.goal.lease = None;
+        }
+        self.save_goal(cx);
+    }
+
     pub(super) fn goal_command(&mut self, request: &str, cx: &mut Context<Self>) {
         self.restore_goal();
         let command = match request.trim() {
@@ -155,6 +180,13 @@ impl Conversation {
             command => command,
         };
         let mut native = self.goal.goal.as_ref().is_some_and(|goal| goal.native);
+        if command == "clear" && !native {
+            self.cancel_goal(cx);
+            self.input.update(cx, |input, cx| {
+                input.take(cx);
+            });
+            return;
+        }
         if self.goal.goal.is_none()
             && matches!(command, "" | "status")
             && supports_native_goal(Kind::from_id(&self.summary.provider))
@@ -281,9 +313,7 @@ impl Conversation {
         }
         if command == "clear" {
             if let Some(goal) = self.goal.goal.as_mut() {
-                goal.status = Status::Completed;
-                goal.reason = Some("Monocode goal cleared by you".into());
-                goal.revision += 1;
+                goal.cancel();
                 self.save_goal(cx);
             }
             self.goal.lease = None;
@@ -368,7 +398,7 @@ impl Conversation {
         self.input.update(cx, |input, cx| {
             input.take(cx);
         });
-        self.goal.expanded = true;
+        self.goal.expanded = false;
         if let Some(goal) = self.goal.goal.as_ref().filter(|goal| goal.native) {
             let action = if command == "resume" {
                 NativeGoalAction::Resume {
@@ -441,7 +471,7 @@ impl Conversation {
                 if success && self.summary.provider == "claude" {
                     match action {
                         Some(NativeGoalAction::Clear) => {
-                            goal.status = Status::Completed;
+                            goal.cancel();
                             goal.native_status = Some("cleared".into());
                         }
                         Some(NativeGoalAction::Pause) => {
@@ -454,7 +484,8 @@ impl Conversation {
                         }
                     }
                 }
-                if !success || goal.status == Status::Running {
+                if goal.status != Status::Cancelled && (!success || goal.status == Status::Running)
+                {
                     goal.pause(if success { "Provider yielded; explicit resume required. Use /goal status to inspect native state" } else { "Native goal stopped or failed; inspect status before retrying" });
                 }
                 goal.revision += 1;
@@ -485,22 +516,26 @@ impl Conversation {
             .iter()
             .rposition(|row| row.first && row.role == "user")
             .unwrap_or(0);
-        let answer: String = rows[from..]
-            .iter()
-            .filter(|row| row.role == "assistant")
-            .map(|row| row.text.as_str())
-            .collect::<Vec<_>>()
-            .join("");
+        let mut answer = String::new();
+        for row in rows[from..].iter().filter(|row| row.role == "assistant") {
+            if row.first && !answer.is_empty() {
+                answer.push('\n');
+            }
+            answer.push_str(&row.text);
+        }
         let Some(goal) = self.goal.goal.as_mut() else {
             return;
         };
+        let cancelled = goal.status == Status::Cancelled;
         let paused = goal.status != Status::Running;
         let reason = goal.reason.clone();
         if goal.binding.provider_id.is_none() {
             goal.binding.provider_id = self.summary.provider_id.clone();
         }
         goal.settled(&answer, success);
-        if paused {
+        if cancelled {
+            goal.cancel();
+        } else if paused {
             goal.pause(reason.as_deref().unwrap_or("Paused by you"));
         }
         if !self.save_goal(cx) {
@@ -535,87 +570,101 @@ impl Conversation {
     }
     pub(super) fn goal_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let goal = self.goal.goal.as_ref()?;
+        if goal.status == Status::Cancelled {
+            return None;
+        }
         let active = goal.status == Status::Running && self.goal.lease.is_some();
-        let status = if goal.status == Status::Running && !active {
-            "Resume after restart".into()
-        } else {
-            format!("{:?}", goal.status)
+        let status = match goal.status {
+            Status::Running if active => "Working",
+            Status::Running => "Ready to resume",
+            Status::Paused => "Paused",
+            Status::Completed => "Complete",
+            Status::Cancelled => "Cancelled",
+            Status::Blocked => "Needs attention",
         };
-        let mut bar = div()
-            .id("local-goal-progress")
-            .debug_selector(|| "local-goal-progress".into())
-            .max_h(px(180.))
-            .overflow_y_scroll()
-            .role(Role::Group)
-            .aria_label("Goal progress")
-            .px_4()
-            .py_2()
+        let expanded = self.goal.expanded;
+        let tint = if active {
+            accent_color().opacity(0.8)
+        } else {
+            content(0.5)
+        };
+        let mut header = div()
+            .id("goal-card-header")
             .flex()
-            .flex_col()
-            .gap_1()
-            .border_t_1()
-            .border_color(content(0.08))
-            .text_size(px(12.))
-            .text_color(content(0.7))
+            .items_center()
+            .gap_2()
             .child(
                 div()
+                    .size(px(24.))
+                    .rounded_md()
+                    .bg(content(0.04))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(icon(
-                        if goal.status == Status::Completed {
-                            "check-circle"
-                        } else {
-                            "queue-list"
-                        },
-                        14.,
-                    ))
-                    .child(
-                        div()
-                            .id("expand-local-goal")
-                            .role(Role::Button)
-                            .aria_label("Show goal progress")
-                            .cursor_pointer()
-                            .flex_1()
-                            .truncate()
-                            .child(goal.objective.clone())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.goal.expanded = !this.goal.expanded;
-                                cx.notify();
-                            })),
-                    )
-                    .child(format!(
-                        "{} · {status}",
-                        if goal.native {
-                            "Native provider goal"
-                        } else {
-                            "Monocode goal (fallback)"
-                        }
-                    )),
+                    .justify_center()
+                    .child(if active {
+                        crate::session_mark::spinner("goal-activity", crate::pulse::Rate::Half)
+                            .into_any_element()
+                    } else {
+                        icon(
+                            if goal.status == Status::Completed {
+                                "check-circle"
+                            } else if goal.status == Status::Blocked {
+                                "alert-circle"
+                            } else {
+                                "queue-pause"
+                            },
+                            13.,
+                        )
+                        .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(content(0.8))
+                    .child("Goal"),
+            )
+            .child(div().text_size(px(10.)).text_color(tint).child(status))
+            .child(div().flex_1());
+        if !matches!(goal.status, Status::Completed | Status::Cancelled) {
+            header = header.child(
+                div()
+                    .id("cancel-local-goal")
+                    .debug_selector(|| "cancel-local-goal".into())
+                    .role(Role::Button)
+                    .aria_label("Cancel goal")
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_size(px(10.))
+                    .text_color(content(0.5))
+                    .hover(|style| style.bg(content(0.07)).text_color(content(0.85)))
+                    .child("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_goal(cx))),
             );
-        if goal.status != Status::Completed {
-            bar = bar.child(
+            header = header.child(
                 div()
                     .id("toggle-local-goal")
                     .role(Role::Button)
                     .aria_label(if active { "Pause goal" } else { "Resume goal" })
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .cursor_pointer()
-                    .child(icon(if active { "queue-pause" } else { "queue-play" }, 12.))
-                    .child(if active {
-                        if goal.native {
-                            "Pause native goal"
-                        } else {
-                            "Pause after current turn"
-                        }
-                    } else {
-                        "Resume"
-                    })
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(content(0.04))
+                    .hover(|style| style.bg(content(0.09)))
+                    .text_size(px(10.))
+                    .text_color(content(0.65))
+                    .child(icon(if active { "queue-pause" } else { "queue-play" }, 11.))
+                    .child(if active { "Pause" } else { "Resume" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if active {
-                            if this.goal.goal.as_ref().is_some_and(|goal| goal.native) {
+                            if this.goal.native() {
                                 this.goal_command("pause", cx);
                             } else {
                                 this.pause_goal("Paused by you; the current turn may finish", cx);
@@ -630,41 +679,152 @@ impl Conversation {
                     })),
             );
         }
-        if self.goal.expanded {
-            bar = bar.child(format!(
-                "{} · {} · {}",
-                goal.binding.provider, goal.binding.account, goal.binding.cwd
-            ));
-            bar = bar.child(format!(
-                "Thread: {}",
-                goal.binding
-                    .provider_id
-                    .as_deref()
-                    .unwrap_or("not yet bound")
-            ));
-            if let Some(status) = &goal.native_status {
-                bar = bar.child(format!("Provider status: {status}"));
-            }
-            if let Some(tokens) = goal.tokens_used {
-                bar = bar.child(format!("Provider goal tokens: {tokens}"));
-            }
+        header = header.child(
+            div()
+                .id("expand-local-goal")
+                .role(Role::Button)
+                .aria_label(if expanded {
+                    "Hide goal progress"
+                } else {
+                    "Show goal progress"
+                })
+                .aria_expanded(expanded)
+                .cursor_pointer()
+                .p_1()
+                .rounded_md()
+                .hover(|style| style.bg(content(0.07)))
+                .child(icon(
+                    if expanded {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    },
+                    12.,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.goal.expanded = !this.goal.expanded;
+                    cx.notify();
+                })),
+        );
+        let summary = goal
+            .progress
+            .last()
+            .map(|progress| progress.text.clone())
+            .or_else(|| goal.reason.clone())
+            .unwrap_or_else(|| {
+                if active {
+                    "Working toward your goal"
+                } else {
+                    "Progress is saved. Resume when you’re ready."
+                }
+                .into()
+            });
+        let mut bar = div()
+            .id("local-goal-progress")
+            .debug_selector(|| "local-goal-progress".into())
+            .role(Role::Group)
+            .aria_label("Goal progress")
+            .mx_3()
+            .my_2()
+            .p_3()
+            .min_w_0()
+            .max_h(px(180.))
+            .overflow_y_scroll()
+            .rounded_lg()
+            .border_1()
+            .border_color(content(0.08))
+            .bg(content(0.025))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(px(12.))
+            .text_color(content(0.7))
+            .child(header)
+            .child(
+                div()
+                    .id("goal-objective")
+                    .role(Role::Label)
+                    .aria_label(goal.objective.clone())
+                    .min_w_0()
+                    .when(!expanded, |row| row.truncate())
+                    .text_color(content(0.9))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(goal.objective.clone()),
+            )
+            .when(!expanded, |bar| {
+                bar.child(
+                    div()
+                        .id("goal-summary")
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(content(0.45))
+                        .child(summary),
+                )
+            });
+        if expanded {
             if let Some(reason) = &goal.reason {
-                bar = bar.child(reason.clone());
-            }
-            for progress in goal.progress.iter().rev().take(5).rev() {
                 bar = bar.child(
                     div()
+                        .text_size(px(11.))
                         .text_color(content(0.55))
-                        .child(progress.text.chars().take(400).collect::<String>()),
+                        .child(reason.clone()),
                 );
-                for evidence in progress.evidence.iter().take(3) {
-                    bar = bar.child(
-                        div()
-                            .text_color(content(0.45))
-                            .child(evidence.chars().take(300).collect::<String>()),
-                    );
-                }
             }
+            if goal.progress.is_empty() {
+                bar = bar.child(div().text_size(px(11.)).text_color(content(0.45)).child(
+                    if active {
+                        "Updates will appear here as work progresses."
+                    } else {
+                        "No progress updates yet."
+                    },
+                ));
+            }
+            for progress in goal.progress.iter().rev().take(3).rev() {
+                bar = bar.child(
+                    div()
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(content(0.12))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(content(0.65))
+                                .child(progress.text.chars().take(400).collect::<String>()),
+                        )
+                        .children(progress.evidence.iter().take(2).map(|evidence| {
+                            div()
+                                .text_size(px(10.))
+                                .text_color(content(0.4))
+                                .child(evidence.chars().take(300).collect::<String>())
+                        })),
+                );
+            }
+        }
+        let driver = if goal.native {
+            Kind::from_id(&goal.binding.provider).label().to_owned()
+        } else {
+            format!("Monocode · turn {}/{}", goal.iterations, goal.limit)
+        };
+        if expanded {
+            bar = bar.child(
+                div()
+                    .id("goal-card-footer")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(10.))
+                    .text_color(content(0.35))
+                    .child(driver)
+                    .when_some(goal.tokens_used, |bar, tokens| {
+                        bar.child(format!(
+                            "· {} tokens",
+                            monocode_core::context::format_tokens(tokens)
+                        ))
+                    }),
+            );
         }
         Some(bar.into_any_element())
     }
@@ -675,6 +835,208 @@ mod tests {
     use super::*;
     use monocode_core::{store::Store, transcript::Transcript};
     use std::sync::Mutex;
+
+    #[cfg(target_os = "macos")]
+    struct GoalPreview(Entity<Conversation>);
+    #[cfg(target_os = "macos")]
+    impl Render for GoalPreview {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w_full()
+                .h_full()
+                .bg(background_base())
+                .font_family(crate::fonts::UI)
+                .children(self.0.update(cx, |chat, cx| chat.goal_bar(cx)))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opt-in offscreen Metal snapshots"]
+    fn capture_goal_layouts() {
+        for (width, expanded, name) in [
+            (1100., false, "goal-wide"),
+            (480., false, "goal-narrow"),
+            (480., true, "goal-expanded"),
+        ] {
+            let mut cx = crate::ui_test::context();
+            let window = cx
+                .open_window(gpui::size(px(width), px(240.)), |_, cx| {
+                    let chat = fixture(cx);
+                    chat.update(cx, |chat, cx| {
+                        chat.summary.has_messages = true;
+                        chat.goal.expanded = expanded;
+                        let goal = chat.goal.goal.as_mut().unwrap();
+                        goal.objective =
+                            "Improve goal mode and the provider limits experience".into();
+                        goal.progress.push(goal::Progress {
+                            text: "Refining the layout and checking narrow windows".into(),
+                            evidence: vec!["Layout checks passed at 480px and 1100px".into()],
+                            timestamp: 1,
+                        });
+                        cx.notify();
+                    });
+                    cx.new(|_| GoalPreview(chat))
+                })
+                .unwrap();
+            crate::ui_test::capture(&mut cx, window.into(), name);
+            if width == 480. && !expanded {
+                cx.update(|cx| cx.set_reduce_motion(false));
+                crate::ui_test::capture(&mut cx, window.into(), "goal-animation-start");
+                let before = cx.capture_screenshot(window.into()).unwrap();
+                cx.advance_clock(Duration::from_millis(400));
+                crate::ui_test::capture(&mut cx, window.into(), "goal-animation-next");
+                let after = cx.capture_screenshot(window.into()).unwrap();
+                assert_ne!(
+                    before.as_raw(),
+                    after.as_raw(),
+                    "The active goal should animate"
+                );
+                cx.update(|cx| cx.set_reduce_motion(true));
+                crate::ui_test::capture(&mut cx, window.into(), "goal-reduced-motion");
+                let resting = cx.capture_screenshot(window.into()).unwrap();
+                cx.advance_clock(Duration::from_millis(400));
+                crate::ui_test::capture(&mut cx, window.into(), "goal-reduced-motion-next");
+                assert_eq!(
+                    resting.as_raw(),
+                    cx.capture_screenshot(window.into()).unwrap().as_raw(),
+                    "Reduced motion should keep the goal indicator still"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn cancelled_goals_stay_hidden_after_native_settlement_and_reopening(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let chat = fixture(cx);
+            chat.update(cx, |chat, cx| {
+                chat.receive_native_goal(
+                    NativeGoalUpdate {
+                        status: "cleared".into(),
+                        native: true,
+                        objective: None,
+                        tokens_used: None,
+                    },
+                    cx,
+                );
+                assert!(chat.goal_bar(cx).is_none());
+                // Transport closure after a confirmed clear must not turn it into a paused card.
+                chat.goal_finished(false, cx);
+                assert_eq!(chat.goal.goal.as_ref().unwrap().status, Status::Cancelled);
+                assert!(chat.goal_bar(cx).is_none());
+                chat.goal = State::default();
+                chat.restore_goal();
+                assert_eq!(chat.goal.goal.as_ref().unwrap().status, Status::Cancelled);
+                assert!(chat.goal_bar(cx).is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn cancelling_a_host_goal_preserves_draft_and_never_schedules_again(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let chat = fixture(cx);
+            chat.update(cx, |chat, cx| {
+                chat.goal.in_flight = false;
+                chat.input
+                    .update(cx, |input, cx| input.set_text("Keep my draft".into(), cx));
+                chat.attachments = vec!["/fixture/image.png".into()];
+                chat.cancel_goal(cx);
+                assert_eq!(chat.input.read(cx).content, "Keep my draft");
+                assert_eq!(chat.attachments.len(), 1);
+                assert_eq!(chat.goal.goal.as_ref().unwrap().status, Status::Cancelled);
+                assert!(!chat.goal.active());
+                assert!(chat.goal.pending.is_none());
+                assert!(chat.goal_bar(cx).is_none());
+                assert_eq!(
+                    goal::load(&locked(&chat.store).unwrap(), chat.summary.id)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    Status::Cancelled
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    #[ignore = "requires hermetic goal-smoke-provider"]
+    fn provider_without_native_goal_is_driven_until_complete(cx: &mut gpui::TestAppContext) {
+        let binary = std::env::var_os("MONOCODE_PI_BINARY")
+            .map(std::path::PathBuf::from)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == "goal-smoke-provider")
+            })
+            .expect("Requires hermetic goal provider, never a real CLI");
+        let root = binary.parent().unwrap();
+        let store = Store::open_monocode(&root.join("app.db")).unwrap();
+        let summary = store.create("pi", root.to_str().unwrap()).unwrap();
+        let id = summary.id;
+        let database = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, database.clone(), cx))
+            })
+            .unwrap()
+        });
+        window.update(cx, |chat, _, cx| chat.load(cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, _, cx| {
+                chat.input.update(cx, |input, cx| {
+                    input.set_text("/goal Finish the hermetic objective".into(), cx)
+                });
+                assert!(chat.handle_local_command(cx));
+                assert!(!chat.goal.native());
+            })
+            .unwrap();
+        // Background UI timers are virtual in GPUI tests; no additional user Send.
+        for _ in 0..5 {
+            cx.run_until_parked();
+            if window
+                .update(cx, |chat, _, _| {
+                    chat.goal
+                        .goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.status == Status::Completed)
+                })
+                .unwrap()
+            {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(800));
+        }
+        cx.run_until_parked();
+        window
+            .update(cx, |chat, _, cx| {
+                let goal = goal::load(&locked(&database).unwrap(), id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(goal.status, Status::Completed, "{}", chat.status);
+                assert!(!goal.native);
+                assert_eq!(goal.total_iterations, 3);
+                assert_eq!(goal.progress.len(), 3);
+                assert_eq!(
+                    goal.binding.provider_id.as_deref(),
+                    Some("host-goal-session")
+                );
+                assert!(!chat.goal.active());
+                assert!(chat.goal.pending.is_none());
+                assert!(!chat.busy);
+                assert_eq!(
+                    std::fs::read_to_string(root.join("turn-count")).unwrap(),
+                    "3"
+                );
+                assert!(chat.input.read(cx).content.is_empty());
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn native_goal_snapshots_persist_and_finish_without_a_monocode_continuation(
