@@ -232,20 +232,4 @@ export function SessionNotifications() {
   return null;
 }
 
-/** Whether notifications are turned off for the app; checked again each
- *  time the app comes back from system settings. */
-export function useNotificationsBlocked() {
-  const [blocked, setBlocked] = useState(false);
-  useEffect(() => {
-    const check = () =>
-      void Notifications.getPermissionsAsync().then((settings) =>
-        setBlocked(settings.status === "denied" && !settings.canAskAgain),
-      );
-    check();
-    const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") check();
-    });
-    return () => subscription.remove();
-  }, []);
-  return blocked;
-}
+export { useNotificationsBlocked } from "./useNotificationsBlocked";
