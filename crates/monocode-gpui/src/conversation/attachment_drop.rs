@@ -50,15 +50,79 @@ impl Conversation {
                     );
                     cx.notify();
                 } else {
-                    this.add_attachments(paths.paths().to_vec(), cx);
+                    this.add_dropped_paths(paths.paths().to_vec(), window, cx);
                 }
                 window.focus(&this.input.focus_handle(cx), cx);
             }))
             .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
                 this.set_file_drag(false, cx);
-                this.add_attachments(vec![file.0.clone()], cx);
+                this.add_dropped_paths(vec![file.0.clone()], window, cx);
                 window.focus(&this.input.focus_handle(cx), cx);
             }))
+    }
+
+    pub(crate) fn drop_session_context(
+        &mut self,
+        id: i64,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.completion.read(cx).composer_contains(position) {
+            return false;
+        }
+        self.insert_context_mention(&format!("@session/{id}"), window, cx);
+        true
+    }
+
+    fn insert_context_mention(
+        &mut self,
+        mention: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |input, cx| {
+            let end = input.content.len();
+            let text = format!(
+                "{}{} ",
+                if end > 0 && !input.content.ends_with(char::is_whitespace) {
+                    " "
+                } else {
+                    ""
+                },
+                mention
+            );
+            input.replace_completion(end..end, &text, window, cx);
+        });
+        window.focus(&self.input.focus_handle(cx), cx);
+    }
+
+    fn add_dropped_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut files = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                let path = path.canonicalize().unwrap_or(path);
+                let relative = path.strip_prefix(self.execution_cwd()).unwrap_or(&path);
+                let relative = if relative.as_os_str().is_empty() {
+                    std::path::Path::new(".")
+                } else {
+                    relative
+                };
+                let mention =
+                    monocode_core::composer::mention_text(&format!("{}/", relative.display()));
+                self.insert_context_mention(&mention, window, cx);
+            } else {
+                files.push(path);
+            }
+        }
+        if !files.is_empty() {
+            self.add_attachments(files, cx);
+        }
     }
 
     fn set_file_drag(&mut self, over: bool, cx: &mut Context<Self>) {
@@ -80,8 +144,52 @@ impl Conversation {
                 .justify_center()
                 .text_size(px(12.))
                 .text_color(content(0.7))
-                .child("Drop files to attach")
+                .child("Drop files or folders to add context")
                 .into_any_element()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[gpui::test]
+    fn dropped_folders_preserve_the_draft_and_reference_the_project_root(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-folder-drop-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::create_dir(root.as_path().join("my folder")).unwrap();
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store
+            .create("codex", root.as_path().to_str().unwrap())
+            .unwrap();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, Arc::new(std::sync::Mutex::new(store)), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |chat, window, cx| {
+                chat.input
+                    .update(cx, |input, cx| input.set_text("Inspect".into(), cx));
+                chat.add_dropped_paths(
+                    vec![
+                        root.as_path().to_path_buf(),
+                        root.as_path().join("my folder"),
+                    ],
+                    window,
+                    cx,
+                );
+                assert_eq!(chat.input.read(cx).content, "Inspect @./ @\"my folder/\" ");
+                assert!(chat.attachments.is_empty());
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
