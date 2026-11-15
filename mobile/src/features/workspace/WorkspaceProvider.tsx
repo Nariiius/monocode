@@ -62,7 +62,12 @@ type Workspace = {
     choice?: StartChoice,
     attachments?: Attachment[],
   ) => Promise<string>;
-  sendMessage: (conversationId: string, text: string, attachments?: Attachment[]) => Promise<void>;
+  sendMessage: (
+    conversationId: string,
+    text: string,
+    attachments?: Attachment[],
+    delivery?: "steer" | "queue",
+  ) => Promise<void>;
   stop: (conversationId: string) => Promise<void>;
   recoverUsage: (conversationId: string, state: UsageLimitState, automatic?: boolean) => Promise<void>;
   /** Answers, or skips, the question an agent waits on, as the desktop's card does. */
@@ -467,7 +472,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
   // The message shows at once, as its own turn, until the desktop's transcript
   // has one more user message than when it was sent.
-  const sendMessage = useCallback(async (conversationId: string, text: string, attachments: Attachment[] = []) => {
+  const sendMessage = useCallback(async (
+    conversationId: string,
+    text: string,
+    attachments: Attachment[] = [],
+    delivery?: "steer" | "queue",
+  ) => {
     const at = Date.now();
     const id = `pending:${at}`;
     const userCount = hasNativeTranscript
@@ -497,6 +507,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         conversationId,
         text,
         ...(attachments.length ? { attachments: toWire(attachments) } : {}),
+        // The desktop decides whether a busy chat steers or queues; the phone
+        // says which one the person asked for.
+        ...(delivery ? { delivery } : {}),
       });
     } catch (reason) {
       setPending((previous) => withoutKey(previous, conversationId));
