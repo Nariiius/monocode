@@ -88,6 +88,7 @@ pub(super) struct State {
     retry_at: Option<Instant>,
     /// Whether this turn already streamed text, reasoning or a tool call.
     turn_output: bool,
+    agy_usage: serde_json::Map<String, Value>,
     /// The pending retry continues a turn that already showed output, so it
     /// sends a short follow-up instead of replaying the original prompt.
     continue_turn: bool,
@@ -100,7 +101,9 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
             command.args(["acp", "--agent-engine=v3", "--auth-method=cli"]);
         }
         Kind::Antigravity => {
-            if cfg!(target_os = "linux") {
+            if super::is_agy_cli(&request.binary) {
+                command.arg("acp");
+            } else if cfg!(target_os = "linux") {
                 command.arg("--uid=");
             }
         }
@@ -300,6 +303,7 @@ impl Protocol {
         self.acp.retries = 0;
         self.acp.retry_at = None;
         self.acp.turn_output = false;
+        self.acp.agy_usage.clear();
         self.acp.continue_turn = false;
         self.acp.options.clear();
         self.acp.settings_applied = false;
@@ -415,11 +419,16 @@ impl Protocol {
         let planning = settings.plan || settings.access == AccessMode::ReadOnly;
         let mode = match kind {
             Kind::Antigravity => {
+                // `agy acp` has no yolo mode. Full access runs in accept-edits and
+                // the permission handler below allows every request it still raises.
+                let agy = super::is_agy_cli(&self.request.binary);
                 if planning {
                     "default"
                 } else {
                     match settings.access {
+                        AccessMode::FullAccess if agy => "accept-edits",
                         AccessMode::FullAccess => "yolo",
+                        AccessMode::AutoAcceptEdits if agy => "accept-edits",
                         AccessMode::AutoAcceptEdits => "auto_edit",
                         _ => "default",
                     }
@@ -1025,10 +1034,21 @@ impl Protocol {
                 self.acp_next(stdin)?;
             }
             Stage::Prompt => {
-                if matches!(self.request.kind, Kind::Antigravity | Kind::Devin)
-                    && result["stopReason"]
-                        .as_str()
-                        .is_some_and(|reason| !matches!(reason, "end_turn" | "cancelled"))
+                if self.request.kind == Kind::Antigravity {
+                    self.acp_agy_usage(result, &mut events);
+                }
+                if self.request.kind == Kind::Kiro
+                    && result["stopReason"] == "cancelled"
+                    && !self.acp.cancelling
+                {
+                    return Err("Kiro cancelled the turn; pending messages remain queued".into());
+                }
+                if matches!(
+                    self.request.kind,
+                    Kind::Antigravity | Kind::Devin | Kind::Kiro
+                ) && result["stopReason"]
+                    .as_str()
+                    .is_some_and(|reason| !matches!(reason, "end_turn" | "cancelled"))
                 {
                     return Err(format!(
                         "{} ended the turn ({}).",
@@ -1060,6 +1080,50 @@ impl Protocol {
         events.append(&mut self.acp.notices);
         Ok(events)
     }
+    fn acp_agy_usage(&mut self, update: &Value, events: &mut Vec<Event>) {
+        let usage = update
+            .get("usage")
+            .or_else(|| update.get("tokenUsage"))
+            .or_else(|| update.get("token_usage"))
+            .unwrap_or(update);
+        let mut changed = false;
+        for (field, aliases) in [
+            ("inputTokens", &["inputTokens", "input_tokens"][..]),
+            ("outputTokens", &["outputTokens", "output_tokens"][..]),
+            (
+                "cacheReadTokens",
+                &["cacheReadTokens", "cache_read_input_tokens"][..],
+            ),
+            (
+                "cacheWriteTokens",
+                &["cacheWriteTokens", "cache_creation_input_tokens"][..],
+            ),
+            (
+                "used",
+                &["used", "totalTokens", "usedTokens", "used_tokens"][..],
+            ),
+            (
+                "window",
+                &[
+                    "window",
+                    "size",
+                    "contextWindow",
+                    "context_window",
+                    "maxTokens",
+                    "max_tokens",
+                ][..],
+            ),
+        ] {
+            if let Some(value) = aliases.iter().find_map(|name| usage[*name].as_u64()) {
+                self.acp.agy_usage.insert(field.into(), value.into());
+                changed = true;
+            }
+        }
+        if changed {
+            usage_events(&Value::Object(self.acp.agy_usage.clone()), events);
+        }
+    }
+
     fn acp_update(&mut self, update: &Value, events: &mut Vec<Event>) {
         if self.request.kind == Kind::Hermes {
             if let Some(dispatch) = background_dispatch(update) {
@@ -1073,6 +1137,12 @@ impl Protocol {
             .or_else(|| update["session_update"].as_str())
             .or_else(|| update["type"].as_str())
             .unwrap_or("");
+        // AGY attaches usage to ordinary content/status updates as well as
+        // dedicated usage_update notifications. Keep metrics on those frames.
+        if self.request.kind == Kind::Antigravity && kind != "usage_update" {
+            self.acp_agy_usage(update, events);
+        }
+
         if self.acp.stage == Stage::Prompt
             && matches!(
                 kind,
@@ -1174,7 +1244,11 @@ impl Protocol {
                 }
             }
             "usage_update" => {
-                usage_events(update, events);
+                if self.request.kind == Kind::Antigravity {
+                    self.acp_agy_usage(update, events);
+                } else {
+                    usage_events(update, events);
+                }
             }
             "current_model_update" => {
                 if let Some(model) = update["currentModelId"].as_str() {
@@ -1455,8 +1529,13 @@ fn usage_events(update: &Value, events: &mut Vec<Event>) {
         .as_u64()
         .or_else(|| number(&["cacheReadTokens", "cache_read_input_tokens"]));
     let write = number(&["cacheWriteTokens", "cache_creation_input_tokens"]);
-    let used = number(&["totalTokens", "used", "usedTokens", "used_tokens"])
-        .or_else(|| input.zip(output).map(|(i, o)| i + o));
+    let used = number(&["totalTokens", "used", "usedTokens", "used_tokens"]).or_else(|| {
+        if input.is_some() || output.is_some() {
+            Some(input.unwrap_or(0).saturating_add(output.unwrap_or(0)))
+        } else {
+            None
+        }
+    });
     let window = number(&[
         "window",
         "size",
@@ -1577,6 +1656,52 @@ mod tests {
         let text = String::from_utf8(std::mem::take(out)).unwrap();
         serde_json::from_str(text.lines().last().unwrap()).unwrap()
     }
+    #[test]
+    fn agy_usage_on_message_updates_and_prompt_results_is_retained() {
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.stage = Stage::Prompt;
+        p.acp.sequence = 3;
+        let update = p
+            .frame(
+                json!({"method":"session/update","params":{"update":{
+                    "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"},
+                    "usage":{"inputTokens":125,"outputTokens":20,"contextWindow":200000}
+                }}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(update.iter().any(|event| matches!(event, Event::Metrics(m) if m.input_tokens == 125 && m.output_tokens == 20)));
+        let result = p
+            .frame(
+                json!({"id":3,"result":{"stopReason":"end_turn","usage":{"outputTokens":24}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(result.iter().any(|event| matches!(event, Event::Metrics(m) if m.output_tokens == 24 && m.input_tokens == 125)));
+        assert!(result.contains(&Event::Context {
+            used: Some(149),
+            window: Some(200000)
+        }));
+    }
+
+    #[test]
+    fn kiro_only_releases_the_queue_after_a_normal_turn_completion() {
+        for reason in ["end_turn", "max_tokens", "refusal", "cancelled"] {
+            let mut p = protocol(Kind::Kiro);
+            p.acp.stage = Stage::Prompt;
+            p.acp.sequence = 3;
+            let result = p.frame(
+                json!({"id":3,"result":{"stopReason":reason}}),
+                &mut Vec::new(),
+            );
+            if reason == "end_turn" {
+                assert!(result.unwrap().contains(&Event::Done));
+            } else {
+                assert!(result.is_err(), "{reason} must pause the outbox");
+            }
+        }
+    }
+
     #[test]
     fn kiro_named_model_uses_v3_config_before_the_model_option_is_advertised() {
         let mut p = protocol(Kind::Kiro);
@@ -1888,6 +2013,58 @@ mod tests {
         assert!(choices
             .iter()
             .any(|p| p["configId"] == "fast" && p["type"].is_null() && p["value"] == "false"));
+    }
+    #[test]
+    fn antigravity_cli_launches_through_the_acp_subcommand() {
+        for (binary, expected) in [
+            ("/home/u/.local/bin/agy", vec!["acp"]),
+            (
+                "/home/u/.local/bin/agy_acp_server.par",
+                if cfg!(target_os = "linux") {
+                    vec!["--uid="]
+                } else {
+                    vec![]
+                },
+            ),
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.binary = binary.into();
+            let mut command = Command::new("unused");
+            configure(&mut command, &p.request).unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, expected, "{binary}");
+        }
+    }
+    #[test]
+    fn antigravity_modes_follow_the_binary_that_serves_them() {
+        for (binary, access, plan, expected) in [
+            ("/b/agy", AccessMode::FullAccess, false, "accept-edits"),
+            ("/b/agy", AccessMode::AutoAcceptEdits, false, "accept-edits"),
+            ("/b/agy", AccessMode::Supervised, false, "default"),
+            ("/b/agy", AccessMode::FullAccess, true, "default"),
+            (
+                "/b/agy_acp_server.par",
+                AccessMode::FullAccess,
+                false,
+                "yolo",
+            ),
+            (
+                "/b/agy_acp_server.par",
+                AccessMode::AutoAcceptEdits,
+                false,
+                "auto_edit",
+            ),
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.binary = binary.into();
+            p.request.settings.access = access;
+            p.request.settings.plan = plan;
+            p.acp_options(&json!({})).unwrap();
+            assert_eq!(p.acp.mode, Some(expected), "{binary} {access:?} {plan}");
+        }
     }
     #[test]
     fn cursor_planning_denies_execution_without_requiring_a_session_mode() {
