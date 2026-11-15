@@ -9,9 +9,9 @@ import { SegmentedSwitch } from "@/ui/SegmentedSwitch";
 import { PROJECT_VIEWS, projectSegments, type ProjectView } from "./projectHeader";
 
 /**
- * A project screen's pages, a new session then the project's sessions,
- * reached by the header switch or a swipe left. `key` is the project; another
- * starts back on the first page. Not `active` on a screen without them.
+ * A project screen's pages, its sessions home then its files, reached by the
+ * header switch or a swipe left. `key` is the project; another starts back on
+ * the first page. Not `active` on a screen without them.
  */
 export function useProjectPages(key: string, active = true) {
   const [viewFor, setViewFor] = useState<{ key: string; view: ProjectView } | null>(null);
@@ -49,24 +49,24 @@ export function ProjectSwitch({ pages }: { pages: ProjectPagesState }) {
 export function ProjectPages({
   pages,
   chat,
-  sessions,
+  files,
 }: {
   pages: ProjectPagesState;
-  /** The first page. */
+  /** The first page: the sessions home. */
   chat: ReactNode;
-  /** The second. */
-  sessions: ReactNode;
+  /** The second: the working copy's files. */
+  files: ReactNode;
 }) {
   const width = useContentWidth();
   return (
     <Animated.View
       style={[styles.pages, { width: width * PROJECT_VIEWS.length }, pages.slide]}
     >
-      {/* The sessions come first in the view order, but laid out on the
-          right: iOS blurs under the native header the scroll view it finds
-          down each view's first child, and the list is what scrolls there. */}
-      <View style={{ width }}>{sessions}</View>
+      {/* The sessions home comes first, on the left: iOS blurs under the
+          native header the scroll view it finds down each view's first child,
+          and the home's list is what scrolls there. */}
       <View style={{ width }}>{chat}</View>
+      <View style={{ width }}>{files}</View>
     </Animated.View>
   );
 }
@@ -74,7 +74,7 @@ export function ProjectPages({
 const styles = StyleSheet.create({
   pages: {
     flex: 1,
-    flexDirection: "row-reverse",
+    flexDirection: "row",
     alignSelf: "flex-start",
   },
 });
