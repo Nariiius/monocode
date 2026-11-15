@@ -181,6 +181,15 @@ vi.mock("@/features/connection/ConnectionNotice", () => ({
   PulsingDot: () => <i data-testid="pulsing-dot" />,
 }));
 vi.mock("@/features/files/FileTypeIcon", () => ({ FileTypeIcon: () => null }));
+// The completion list draws with its own styles and asks the desktop; the
+// composer's own tests are about layout, not suggestions.
+vi.mock("@/features/sessions/completions/CompletionList", () => ({
+  CompletionList: () => null,
+}));
+vi.mock("@/features/connection/ConnectionProvider", () => ({
+  useConnection: () => ({}),
+  useCapability: () => false,
+}));
 vi.mock("@/features/sessions/SessionScreen", () => ({
   COMPOSER_INPUT_ID: "composer",
 }));
@@ -299,7 +308,7 @@ it("excludes the hidden model from Android touches, then permits only its contro
   act(() => button("Model: GPT").click());
   expect(model).toHaveBeenCalledOnce();
   await act(async () => button("Send").click());
-  expect(send).toHaveBeenCalledWith("Hello", []);
+  expect(send).toHaveBeenCalledWith("Hello", [], undefined);
   expect(modelTouches()).toBe("none");
 });
 
@@ -392,7 +401,7 @@ it("keeps the field open while the desktop is away and holds the message until i
   expect(button("Send").disabled).toBe(false);
   expect(container.querySelector('[data-testid="pulsing-dot"]')).toBeNull();
   await act(async () => button("Send").click());
-  expect(send).toHaveBeenCalledWith("Written on the train", []);
+  expect(send).toHaveBeenCalledWith("Written on the train", [], undefined);
 });
 
 it("can't stop a turn while the desktop is away, but dictation still works", () => {
@@ -438,7 +447,7 @@ it("offers to paste a copied image and holds it as a picked photo", async () => 
   // The same strip as a picked photo, and sent with the message.
   expect(button("Remove Pasted image.png")).toBeTruthy();
   await act(async () => button("Send").click());
-  expect(send).toHaveBeenCalledWith("", [pasted]);
+  expect(send).toHaveBeenCalledWith("", [pasted], undefined);
 
   act(() => runtime.clipboard!(false));
   await act(async () => button("Add photos or files").click());
@@ -507,7 +516,7 @@ it("keeps a failed send's images alongside one pasted while it was sending", asy
   type("Look at this");
   const fail = pendingSend();
   await act(async () => button("Send").click());
-  expect(send).toHaveBeenCalledWith("Look at this", [chip("A.png")]);
+  expect(send).toHaveBeenCalledWith("Look at this", [chip("A.png")], undefined);
   expect(held()).toEqual([]);
   await choose("Paste Image");
   expect(held()).toEqual(["B.png"]);
@@ -519,7 +528,7 @@ it("keeps a failed send's images alongside one pasted while it was sending", asy
   // Both go with the retry.
   send.mockResolvedValueOnce(undefined);
   await act(async () => button("Send").click());
-  expect(send).toHaveBeenLastCalledWith("Look at this", [chip("A.png"), chip("B.png")]);
+  expect(send).toHaveBeenLastCalledWith("Look at this", [chip("A.png"), chip("B.png")], undefined);
 });
 
 it("keeps a failed send's full set and says which image pasted meanwhile didn't fit", async () => {
@@ -555,4 +564,26 @@ it("drops an image pasted meanwhile that would take the restored message past th
   await act(async () => fail(new Error("Desktop went away")));
   expect(held()).toEqual(["One.png", "Two.png"]);
   expect(Alert.alert).toHaveBeenCalledWith("Message not sent", expect.stringContaining("Three.png"));
+});
+
+it("uses the desktop default, offers the supported alternate and resets after sending", async () => {
+  const delivery = { label: "Steer", alternate: "Queue", canSteer: true };
+  render(true, { delivery });
+  type("First follow-up");
+  await act(async () => button("Steer: send as steer").click());
+  await act(async () => button("Send").click());
+  expect(send).toHaveBeenLastCalledWith("First follow-up", [], "queue");
+  type("Second follow-up");
+  expect(button("Steer: send as steer")).not.toBeNull();
+  await act(async () => button("Send").click());
+  expect(send).toHaveBeenLastCalledWith("Second follow-up", [], "steer");
+});
+it("drops a stale steer selection when the desktop only permits queueing", async () => {
+  render(true, { delivery: { label: "Queue", alternate: "Steer", canSteer: true } });
+  type("Follow-up");
+  await act(async () => button("Queue: send as queue").click());
+  render(true, { delivery: { label: "Queue", alternate: "Steer", canSteer: false } });
+  expect(button("Queue: send as queue").disabled).toBe(true);
+  await act(async () => button("Send").click());
+  expect(send).toHaveBeenLastCalledWith("Follow-up", [], "queue");
 });
