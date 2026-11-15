@@ -1,5 +1,6 @@
 //! Subscription usage, ported from rateLimits.ts and src-tauri/rate_limits.rs.
 //! Blocking probes belong on a worker. Credentials are read only, never rotated.
+mod antigravity;
 pub(crate) mod claude;
 mod cursor;
 mod devin;
@@ -202,6 +203,14 @@ pub fn fetch_for_source(
     }
     if kind == Kind::Kiro {
         return kiro::fetch(profile);
+    }
+    if kind == Kind::Antigravity {
+        if source.remote {
+            return Err(FetchError::unavailable(
+                "Account quota is unavailable for this remote CLI session.",
+            ));
+        }
+        return antigravity::fetch();
     }
     if kind == Kind::Cursor {
         return cursor::fetch();
