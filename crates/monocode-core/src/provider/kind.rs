@@ -128,6 +128,7 @@ impl Kind {
                 | Self::Kiro
                 | Self::Cursor
                 | Self::Freebuff
+                | Self::Antigravity
         )
     }
     /// The name shown when the binary is missing, matching the React harness map.
@@ -140,7 +141,7 @@ impl Kind {
             Self::Cursor => "Cursor CLI",
             Self::Grok => "Grok Build CLI",
             Self::OpenCode => "OpenCode CLI",
-            Self::Antigravity => "Antigravity ACP server (agy_acp_server.par)",
+            Self::Antigravity => "Antigravity CLI (agy)",
             Self::Pi => "Pi CLI",
             Self::Omp => "omp CLI",
             Self::Fx => "fx CLI",
@@ -222,7 +223,7 @@ mod tests {
     fn unavailable_hint_matches_the_react_copy() {
         assert_eq!(
             Kind::Antigravity.unavailable_hint(),
-            "Antigravity ACP server (agy_acp_server.par) not found. Install it, or restart MonoCode if it is already installed."
+            "Antigravity CLI (agy) not found. Install it, or restart MonoCode if it is already installed."
         );
         assert_eq!(
             Kind::Pi.unavailable_hint(),
