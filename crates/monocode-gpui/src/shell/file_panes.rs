@@ -3,6 +3,32 @@
 use super::*;
 
 impl Shell {
+    /// Open a resolved file link in a review tab and move to its line.
+    pub(super) fn open_file_link(
+        &mut self,
+        cwd: String,
+        path: String,
+        location: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_review(crate::review::ReviewTab::File { cwd, path }, window, cx);
+        // Monos render above the session pane tree. Give its file an
+        // independent visible tab using the normal navigation path, which
+        // retains the Mono tab and live conversation.
+        if self.mono_active(cx)
+            && let Some(owner) = self.workspace.active
+            && let Some(pane) = self.independent_file_pane(owner, cx)
+        {
+            self.open_file_pane(pane, window, cx);
+        }
+        if let Some((line, column)) = location
+            && let Some(pane) = self.active_review(cx)
+        {
+            pane.update(cx, |pane, cx| pane.navigate_file(line, column, cx));
+        }
+    }
+
     pub(super) fn independent_file_pane(&mut self, id: i64, cx: &mut Context<Self>) -> Option<i64> {
         let pane = self.take_review_pane(id, cx)?;
         self.workspace.open(pane);
