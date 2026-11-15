@@ -450,7 +450,7 @@ impl Shell {
                 .clone()
                 .map(IntoElement::into_any_element),
             AppView::ProviderLimits => self
-                .provider_limits
+                .limits_dashboard
                 .clone()
                 .map(IntoElement::into_any_element),
             AppView::ComputerUse => self.computer_use.clone().map(IntoElement::into_any_element),
@@ -485,7 +485,7 @@ impl Shell {
                 .as_ref()
                 .map(|view| view.focus_handle(cx)),
             Some(AppView::ProviderLimits) => self
-                .provider_limits
+                .limits_dashboard
                 .as_ref()
                 .map(|view| view.focus_handle(cx)),
             Some(AppView::ComputerUse) => {
@@ -729,19 +729,9 @@ impl Shell {
         self.show_app_view(AppView::Limits, window, cx);
     }
 
-    /// The footer's provider limits, in a tab. Reopening it moves the tab to the
-    /// provider of the footer that asked.
+    /// Every limits entry point opens the board of providers and accounts.
     pub(super) fn open_provider_limits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prepare_app_view(window, cx);
-        let origin = self.usage_footer.read(cx).limits_origin();
-        match &self.provider_limits {
-            Some(view) => view.update(cx, |view, cx| view.set_origin(origin, cx)),
-            None => {
-                self.provider_limits =
-                    Some(cx.new(|cx| crate::usage_footer::ProviderLimitsView::new(origin, cx)));
-            }
-        }
-        self.show_app_view(AppView::ProviderLimits, window, cx);
+        self.open_limits(window, cx);
     }
 
     fn note_to_chat(
@@ -894,17 +884,17 @@ mod tool_navigation_tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, window, cx| {
-                assert_eq!(shell.active_app_view, Some(AppView::ProviderLimits));
+                assert_eq!(shell.active_app_view, Some(AppView::Limits));
                 assert!(
                     shell
                         .workspace
                         .title_order
-                        .contains(&TitleTab::App(AppView::ProviderLimits))
+                        .contains(&TitleTab::App(AppView::Limits))
                 );
-                assert!(shell.body_for_app_view(AppView::ProviderLimits).is_some());
-                let first = shell.provider_limits.clone().unwrap();
+                assert!(shell.body_for_app_view(AppView::Limits).is_some());
+                let first = shell.limits_dashboard.clone().unwrap();
                 shell.open_provider_limits(window, cx);
-                assert_eq!(shell.provider_limits.clone().unwrap(), first);
+                assert_eq!(shell.limits_dashboard.clone().unwrap(), first);
                 shell.close_app_view(window, cx);
                 assert_eq!(shell.workspace.active, Some(active));
             })
