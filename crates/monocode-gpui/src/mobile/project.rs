@@ -171,6 +171,229 @@ fn read_text(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8.".into())
 }
 
+// ---------------------------------------------------------------------------
+// Previews
+
+/// Largest file the phone may preview at all, matching the desktop's reader.
+pub(crate) const PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Raw bytes per `project.fileChunk`; base64 of this stays well under 8 MB.
+pub(crate) const PREVIEW_CHUNK_BYTES: u64 = 3 * 1024 * 1024;
+
+/// The preview category for a file, as FORMAT-SUPPORT.md lists them. Unknown
+/// extensions fall through to `text` or `binary` by their first bytes.
+pub(crate) fn preview_kind(path: &Path, head: &[u8]) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "md" | "mdx" | "markdown" => "markdown",
+        "svg" => "svg",
+        "pdf" => "pdf",
+        "csv" => "csv",
+        "tsv" => "tsv",
+        "ipynb" => "notebook",
+        "htm" | "html" => "html",
+        "mmd" | "mermaid" => "mermaid",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" => "image",
+        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "flac" => "audio",
+        _ if files::document::is_video_path(path) => "video",
+        _ => {
+            if head.contains(&0) {
+                "binary"
+            } else {
+                "text"
+            }
+        }
+    }
+}
+
+pub(crate) fn mime_for(kind: &str, path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match kind {
+        "markdown" => "text/markdown",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "notebook" => "application/x-ipynb+json",
+        "html" => "text/html",
+        "mermaid" => "text/vnd.mermaid",
+        "image" => match extension.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "avif" => "image/avif",
+            "bmp" => "image/bmp",
+            "ico" => "image/x-icon",
+            _ => "application/octet-stream",
+        },
+        "audio" => match extension.as_str() {
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "ogg" => "audio/ogg",
+            "flac" => "audio/flac",
+            _ => "application/octet-stream",
+        },
+        "video" => match extension.as_str() {
+            "mp4" => "video/mp4",
+            "m4v" => "video/x-m4v",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            _ => "application/octet-stream",
+        },
+        "text" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether a relative path names repository internals the phone must never see.
+fn names_git(relative: &str) -> bool {
+    Path::new(relative)
+        .components()
+        .any(|part| part.as_os_str() == ".git")
+}
+
+fn preview_file(root: &Path, relative: &str) -> Result<(PathBuf, std::fs::Metadata), String> {
+    if names_git(relative) {
+        return Err("That is outside the project".into());
+    }
+    let path = inside_root(root, relative)?;
+    let meta = std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err("Not a file".into());
+    }
+    Ok((path, meta))
+}
+
+/// The size and modification time a chunk read is checked against.
+fn etag(meta: &std::fs::Metadata) -> String {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |span| span.as_millis());
+    format!("{}-{}", meta.len(), modified)
+}
+
+/// A file's preview metadata, without its content. Mermaid is rendered here so
+/// the phone needs no diagram engine; a diagram that will not render still
+/// opens, on its source.
+pub(crate) fn preview(root: &Path, relative: &str) -> Result<Value, String> {
+    let (path, meta) = preview_file(root, relative)?;
+    let size = meta.len();
+    let mut head = Vec::new();
+    if size > 0 {
+        use std::io::Read;
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(8192).read_to_end(&mut head))
+            .map_err(|error| error.to_string())?;
+    }
+    let kind = preview_kind(&path, &head);
+    let (mut supported, mut reason) = (
+        size <= PREVIEW_MAX_BYTES,
+        (size > PREVIEW_MAX_BYTES).then(|| {
+            format!(
+                "File is larger than the {} MiB preview limit",
+                PREVIEW_MAX_BYTES / 1024 / 1024
+            )
+        }),
+    );
+    if supported && kind == "binary" {
+        supported = false;
+        reason = Some("Binary file".into());
+    }
+    let mut reply = json!({
+        "path": relative,
+        "name": path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| relative.into()),
+        "size": size,
+        "modifiedAt": meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |span| span.as_millis() as u64),
+        "etag": etag(&meta),
+        "kind": kind,
+        "mime": mime_for(kind, &path),
+        "supported": supported,
+        "reason": reason,
+        "width": Value::Null,
+        "height": Value::Null,
+        "chunkBytes": PREVIEW_CHUNK_BYTES,
+        "maxPreviewBytes": PREVIEW_MAX_BYTES,
+    });
+    if kind == "image" && supported && size <= 8 * 1024 * 1024 {
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        if let Ok(reader) =
+            image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
+            && let Ok((width, height)) = reader.into_dimensions()
+        {
+            reply["width"] = json!(width);
+            reply["height"] = json!(height);
+        }
+    }
+    if kind == "mermaid" && supported {
+        let source = String::from_utf8_lossy(&head).into_owned();
+        match crate::markdown::mermaid::diagram_svg(&source, true) {
+            Ok((svg, _, _)) if svg.len() <= 4 * 1024 * 1024 => {
+                reply["rendered"] = json!({ "svg": svg });
+            }
+            _ => {
+                reply["rendered"] = Value::Null;
+                reply["reason"] = json!("Diagram could not be rendered");
+            }
+        }
+    }
+    Ok(reply)
+}
+
+/// One bounded slice of a file, base64 encoded. Every chunk is checked against
+/// the project root again and against the etag the phone was given, so a file
+/// that changed underneath a preview is reported rather than stitched together.
+pub(crate) fn file_chunk(
+    root: &Path,
+    relative: &str,
+    offset: u64,
+    length: u64,
+    expected: &str,
+) -> Result<Value, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (path, meta) = preview_file(root, relative)?;
+    let size = meta.len();
+    if size > PREVIEW_MAX_BYTES {
+        return Err("too_large: File is larger than the 32 MiB preview limit".into());
+    }
+    if !expected.is_empty() && etag(&meta) != expected {
+        return Err("conflict: File changed while previewing".into());
+    }
+    if offset > size {
+        return Err("invalid: Offset is past the end of the file".into());
+    }
+    let length = length.clamp(1, PREVIEW_CHUNK_BYTES).min(size - offset);
+    let mut file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| error.to_string())?;
+    let mut bytes = vec![0; length as usize];
+    let read = file.read(&mut bytes).map_err(|error| error.to_string())?;
+    bytes.truncate(read);
+    let after = file.metadata().map_err(|error| error.to_string())?;
+    if etag(&after) != etag(&meta) || after.len() != size {
+        return Err("conflict: File changed while previewing".into());
+    }
+    use base64::Engine;
+    Ok(json!({
+        "offset": offset,
+        "length": bytes.len(),
+        "total": size,
+        "etag": etag(&meta),
+        "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    }))
+}
+
 /// resolveOpenablePath, minimally: a reference as a transcript writes it,
 /// without its `:line[:col]` or `#L` suffix, matched exactly, then by a unique
 /// suffix, then by file name against the project index. Relative to `root`.
@@ -840,6 +1063,95 @@ mod tests {
             .map(|(text, _)| text.as_str())
             .collect::<String>()
             == line
+    }
+
+    #[test]
+    fn preview_classifies_every_category_and_refuses_binaries() {
+        let dir = Temp::new("preview-kind");
+        let project = dir.0.join("project");
+        std::fs::create_dir_all(project.join("docs")).unwrap();
+        for (name, body) in [
+            ("a.md", "# Title"),
+            ("a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            ("a.csv", "a,b\n1,2"),
+            ("a.tsv", "a\tb"),
+            ("a.ipynb", "{\"cells\":[]}"),
+            ("a.html", "<p>hi</p>"),
+            ("a.mmd", "graph TD; A-->B"),
+            ("a.wav", "RIFF....WAVE"),
+            ("a.mp4", "....ftyp"),
+            ("a.rs", "fn main() {}"),
+            ("docs/a.pdf", "%PDF-1.4"),
+        ] {
+            std::fs::write(project.join(name), body).unwrap();
+        }
+        std::fs::write(project.join("blob"), [0u8, 1, 2, 0]).unwrap();
+        let kind = |path: &str| preview(&project, path).unwrap()["kind"].clone();
+        assert_eq!(kind("a.md"), "markdown");
+        assert_eq!(kind("a.svg"), "svg");
+        assert_eq!(kind("a.csv"), "csv");
+        assert_eq!(kind("a.tsv"), "tsv");
+        assert_eq!(kind("a.ipynb"), "notebook");
+        assert_eq!(kind("a.html"), "html");
+        assert_eq!(kind("a.mmd"), "mermaid");
+        assert_eq!(kind("a.wav"), "audio");
+        assert_eq!(kind("a.mp4"), "video");
+        assert_eq!(kind("a.rs"), "text");
+        assert_eq!(kind("docs/a.pdf"), "pdf");
+        let binary = preview(&project, "blob").unwrap();
+        assert_eq!(binary["kind"], "binary");
+        assert_eq!(binary["supported"], false);
+        assert_eq!(binary["reason"], "Binary file");
+        let svg = preview(&project, "a.svg").unwrap();
+        assert_eq!(svg["mime"], "image/svg+xml");
+        assert_eq!(svg["chunkBytes"], PREVIEW_CHUNK_BYTES);
+        assert_eq!(svg["maxPreviewBytes"], PREVIEW_MAX_BYTES);
+        assert!(svg["etag"].as_str().unwrap().contains('-'));
+    }
+
+    #[test]
+    fn preview_refuses_git_traversal_and_folders() {
+        let dir = Temp::new("preview-refuse");
+        let project = dir.0.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(project.join(".git/config"), "secret").unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+        assert!(preview(&project, "../secret").is_err());
+        assert!(preview(&project, "/etc/passwd").is_err());
+        assert!(preview(&project, ".git/config").is_err());
+        assert!(preview(&project, "src").is_err());
+        assert!(file_chunk(&project, "../secret", 0, 10, "").is_err());
+    }
+
+    #[test]
+    fn chunks_are_bounded_checked_against_the_etag_and_short_at_the_end() {
+        let dir = Temp::new("preview-chunk");
+        let project = dir.0.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("data.bin");
+        std::fs::write(&path, vec![7u8; 10]).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let tag = etag(&meta);
+        let first = file_chunk(&project, "data.bin", 0, 4, &tag).unwrap();
+        assert_eq!(first["length"], 4);
+        assert_eq!(first["total"], 10);
+        assert_eq!(first["etag"], tag);
+        let tail = file_chunk(&project, "data.bin", 8, PREVIEW_CHUNK_BYTES, &tag).unwrap();
+        assert_eq!(tail["length"], 2, "the last chunk is short, not padded");
+        assert!(file_chunk(&project, "data.bin", 11, 4, &tag).is_err());
+        assert!(
+            file_chunk(&project, "data.bin", 0, 4, "1-2")
+                .unwrap_err()
+                .starts_with("conflict:")
+        );
+        std::fs::write(&path, vec![8u8; 12]).unwrap();
+        assert!(
+            file_chunk(&project, "data.bin", 0, 4, &tag)
+                .unwrap_err()
+                .starts_with("conflict:"),
+            "a file that changed mid-preview is reported, not stitched"
+        );
     }
 
     #[test]
