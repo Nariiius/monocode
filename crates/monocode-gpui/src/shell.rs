@@ -15,6 +15,7 @@ mod image_lightbox_tests;
 mod layout;
 mod live_agents;
 mod mobile_host;
+mod mobile_usage;
 mod mono_panes;
 pub(crate) mod monos;
 mod new_chat_choice;
@@ -745,7 +746,6 @@ pub(crate) struct Shell {
     automations: Option<Entity<crate::automations::Automations>>,
     pub(crate) usage_dashboard: Option<Entity<crate::usage_dashboard::UsageDashboardView>>,
     pub(crate) limits_dashboard: Option<Entity<crate::limits_dashboard::LimitsDashboardView>>,
-    pub(crate) provider_limits: Option<Entity<crate::usage_footer::ProviderLimitsView>>,
     computer_use: Option<Entity<crate::computer_use::ComputerUse>>,
     browser: Option<Entity<crate::browser::Browser>>,
     active_app_view: Option<app_views::AppView>,
@@ -1153,7 +1153,6 @@ impl Shell {
             automations: None,
             usage_dashboard: None,
             limits_dashboard: None,
-            provider_limits: None,
             computer_use: None,
             browser: None,
             active_app_view: None,
@@ -1622,7 +1621,36 @@ impl Shell {
         self.observations.push(cx.subscribe(
             &view,
             |this, _, event: &crate::conversation::session_fork::ForkCreated, cx| {
-                this.pending_session_fork = Some(event.clone());
+                if let Some((result, editing)) = this.mobile.forks.remove(&event.source) {
+                    let child = this.mobile_session_id(event.session.id);
+                    let source = this.mobile_session_id(event.source);
+                    this.groups
+                        .insert(event.session.cwd.clone(), event.groups.clone());
+                    this.fork_of.insert(event.session.id, event.source);
+                    this.add(event.session.clone(), cx);
+                    if let Some(view) = this.ensure_session(event.session.id, cx) {
+                        view.update(cx, |view, cx| {
+                            view.install_fork_draft(
+                                event.draft.clone(),
+                                event.attachments.clone(),
+                                event.portable,
+                                cx,
+                            );
+                            view.load(cx);
+                        });
+                    }
+                    this.publish_mobile_catalog(cx);
+                    if let Ok(mut result) = result.lock() {
+                        *result = Some(Ok(serde_json::json!({
+                            "sessionId": child,
+                            "sourceSessionId": source,
+                            "portable": event.portable,
+                            "result": if editing { "branched" } else { "forked" },
+                        })));
+                    }
+                } else {
+                    this.pending_session_fork = Some(event.clone());
+                }
                 cx.notify();
             },
         ));
@@ -4163,6 +4191,18 @@ impl Shell {
         if let Some(target) = self.sidebar_drop.take() {
             self.apply_sidebar_drop(drag.source.session(), target, window, cx);
             return;
+        }
+        if let DragSource::Session(id) | DragSource::Tab(id) = drag.source {
+            for target in self.active_leaves() {
+                if let Some(chat) = self.sessions.get(&target.id).cloned()
+                    && chat.update(cx, |chat, cx| {
+                        chat.drop_session_context(id, drag.position, window, cx)
+                    })
+                {
+                    self.skip_session_click = true;
+                    return;
+                }
+            }
         }
         let mono = match drag.source {
             DragSource::Pane(pane) => self.workspace.mono_panes.get(&pane).cloned(),
@@ -9063,21 +9103,25 @@ impl Render for Shell {
                 cx.listener(|this, event: &crate::file_editor::OpenPath, window, cx| {
                     let cwd = this.git.read(cx).project().to_owned();
                     let (path, location) = crate::file_editor::file_location(&event.0, &cwd);
-                    this.open_review(crate::review::ReviewTab::File { cwd, path }, window, cx);
-                    // Monos render above the session pane tree. Give its file
-                    // an independent visible tab using the normal navigation
-                    // path, which retains the Mono tab and live conversation.
-                    if this.mono_active(cx)
-                        && let Some(owner) = this.workspace.active
-                        && let Some(pane) = this.independent_file_pane(owner, cx)
-                    {
-                        this.open_file_pane(pane, window, cx);
+                    if std::path::Path::new(&path).exists() {
+                        this.open_file_link(cwd, path, location, window, cx);
+                        return;
                     }
-                    if let Some((line, column)) = location
-                        && let Some(pane) = this.active_review(cx)
-                    {
-                        pane.update(cx, |pane, cx| pane.navigate_file(line, column, cx));
-                    }
+                    // A link that names the wrong directory (a bare file name,
+                    // a path relative to another folder) points nowhere. Look
+                    // for the one project file it means before opening, off
+                    // the UI thread because the lookup may walk the tree.
+                    let (lookup_cwd, missing) = (cwd.clone(), path.clone());
+                    let lookup = cx.background_executor().spawn(async move {
+                        monocode_core::files::locate_missing_file(&lookup_cwd, &missing, None)
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let path = lookup.await.unwrap_or(path);
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.open_file_link(cwd, path, location, window, cx)
+                        });
+                    })
+                    .detach();
                 }),
             )
             .on_action(

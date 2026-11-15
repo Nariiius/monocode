@@ -100,6 +100,8 @@ mod theme;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
 mod transcript;
+#[cfg(all(test, target_os = "macos"))]
+mod ui_test;
 mod usage_dashboard;
 mod usage_footer;
 mod visuals;
