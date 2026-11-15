@@ -50,6 +50,33 @@ const APP_METHODS: &[&str] = &[
     "mono.create",
     "mono.file",
     "mono.saveFile",
+    "usage.report",
+    "limits.list",
+    "project.preview",
+    "project.fileChunk",
+    "composer.completions",
+    "session.activity",
+    "session.queue.remove",
+    "session.queue.pause",
+    "session.queue.resume",
+    "session.queue.edit",
+    "session.queue.reorder",
+    "session.queue.sendNext",
+    "session.actions",
+    "session.fork",
+    "session.retry",
+    "session.edit",
+];
+/// What this desktop answers beyond the older phone's expectations. Only list a
+/// capability once its methods are in `APP_METHODS` and dispatched.
+const APP_CAPABILITIES: &[&str] = &[
+    "usage.v1",
+    "limits.v1",
+    "files.preview.v1",
+    "composer.completions.v1",
+    "session.activity.v1",
+    "session.queue.v1",
+    "session.actions.v1",
 ];
 /// Under the phone's own wait, so it hears why rather than timing out.
 const REPLY_WAIT: Duration = Duration::from_secs(25);
@@ -671,6 +698,7 @@ impl MobileHost {
                     let mut catalog = inner.catalog.clone();
                     catalog["sessions"] = json!(recent_sessions(&catalog["sessions"]));
                     catalog["addresses"] = json!(addresses(&inner));
+                    catalog["capabilities"] = json!(APP_CAPABILITIES);
                     return Ok(catalog);
                 }
                 "sessions.list" => return Ok(session_page(&inner.catalog["sessions"], &params)),
@@ -1011,6 +1039,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redesign_commands_reach_the_app_with_identity_and_revision_guards() {
+        let methods = [
+            "session.actions",
+            "session.edit",
+            "session.retry",
+            "session.fork",
+            "session.activity",
+            "session.queue.edit",
+            "session.queue.reorder",
+            "composer.completions",
+            "project.preview",
+            "project.fileChunk",
+        ];
+        let (host, events, peer) = paired();
+        let answering = tokio::spawn(async move {
+            for method in methods {
+                let Ok(Event::Request(request)) = events.recv().await else {
+                    panic!("expected request");
+                };
+                assert_eq!(request.method, method);
+                assert!(request.command_id.ends_with(method));
+                assert_eq!(request.params["expectedRevision"], "revision");
+                assert_eq!(request.params["hash"], "content");
+                request.reply(Ok(json!({ "accepted": true })));
+            }
+        });
+        for method in methods {
+            let reply = host.handle(&peer, json!({"version": VERSION, "id": method, "method": method,
+                "params": {"conversationId": "s", "expectedRevision": "revision", "hash": "content"}})).await.unwrap();
+            assert_eq!(reply["accepted"], true);
+        }
+        answering.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn requests_reach_the_app_scoped_to_the_device_and_return_its_answer() {
         let (host, events, peer) = paired();
         let answering = tokio::spawn(async move {
@@ -1060,6 +1123,11 @@ mod tests {
             .unwrap();
         assert_eq!(catalog["sessions"][0]["id"], "s");
         assert!(catalog["addresses"].is_array());
+        let capabilities = catalog["capabilities"].as_array().unwrap();
+        assert_eq!(capabilities.len(), APP_CAPABILITIES.len());
+        for capability in APP_CAPABILITIES {
+            assert!(capabilities.iter().any(|value| value == capability));
+        }
         assert!(host.publish(json!({"projects":[]})).is_err());
         std::fs::remove_dir_all(host.path.parent().unwrap()).unwrap();
     }
