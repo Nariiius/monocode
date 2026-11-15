@@ -579,17 +579,8 @@ fn kiro_models(value: &Value) -> Vec<Model> {
                 }
                 let mut setup = value.clone();
                 if let Some(options) = setup["configOptions"].as_array_mut() {
-                    // A session's singleton model option must not hide CLI models;
-                    // its effort control applies only to that current model.
-                    options.retain(|o| {
-                        o["id"] != "model"
-                            && o["category"] != "model"
-                            && o["category"] != "thought_level"
-                            && !matches!(
-                                o["id"].as_str(),
-                                Some("effort" | "effortLevel" | "reasoning" | "reasoning_effort")
-                            )
-                    });
+                    // A session's singleton model option must not hide CLI models.
+                    options.retain(|o| o["id"] != "model" && o["category"] != "model");
                 }
                 setup["models"] = json!({"currentModelId":id,"availableModels":[
                     {"modelId":id,"name":row["model_name"].as_str().unwrap_or(id)}
@@ -597,6 +588,47 @@ fn kiro_models(value: &Value) -> Vec<Model> {
                 let mut model = acp_models(&setup).into_iter().next()?;
                 model.default = value["default_model"].as_str() == Some(id);
                 model.controls.retain(|c| c.id != "autopilot"); // Owned by access mode.
+
+                let row_levels: Vec<String> = row["supported_effort_levels"]
+                    .as_array()
+                    .or_else(|| row["supportedEffortLevels"].as_array())
+                    .or_else(|| row["efforts"].as_array())
+                    .or_else(|| row["effort_levels"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !row_levels.is_empty() {
+                    model.efforts = row_levels;
+                    model.default_effort = row["default_effort_level"]
+                        .as_str()
+                        .or_else(|| row["defaultEffortLevel"].as_str())
+                        .or_else(|| row["default_effort"].as_str())
+                        .or_else(|| row["defaultEffort"].as_str())
+                        .map(str::to_owned);
+                } else if model.efforts.is_empty()
+                    && row["supports_effort"].as_bool() != Some(false)
+                    && row["supportsEffort"].as_bool() != Some(false)
+                {
+                    model.efforts = vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                        "max".into(),
+                    ];
+                }
+                if row["supports_thinking"].as_bool() == Some(true)
+                    || row["supportsThinking"].as_bool() == Some(true)
+                    || row["thinking"].as_bool() == Some(true)
+                    || (row["supports_thinking"].as_bool() != Some(false)
+                        && row["supportsThinking"].as_bool() != Some(false)
+                        && row["thinking"].as_bool() != Some(false))
+                {
+                    model.thinking = true;
+                }
                 model.metadata = Some(insights::ModelMetadata {
                     credit_multiplier: row["rate_multiplier"]
                         .as_f64()
@@ -616,15 +648,27 @@ fn kiro_models(value: &Value) -> Vec<Model> {
             .collect();
     }
     // Older CLIs may only provide an ACP catalog. Keep compatibility explicit.
-    let models = acp_models(value);
-    if !models.is_empty() {
-        return models;
+    let mut models = acp_models(value);
+    if models.is_empty() {
+        let mut setup = value.clone();
+        setup["models"] = json!({"currentModelId":"default", "availableModels":[
+            {"modelId":"default", "name":"Kiro default"}
+        ]});
+        models = acp_models(&setup);
     }
-    let mut setup = value.clone();
-    setup["models"] = json!({"currentModelId":"default", "availableModels":[
-        {"modelId":"default", "name":"Kiro default"}
-    ]});
-    acp_models(&setup)
+    for m in &mut models {
+        if m.efforts.is_empty() {
+            m.efforts = vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+            ];
+        }
+        m.thinking = true;
+    }
+    models
 }
 fn acp_models(value: &Value) -> Vec<Model> {
     let configs: Vec<_> = value["configOptions"]
@@ -743,6 +787,12 @@ fn acp_models(value: &Value) -> Vec<Model> {
             model.fast = options
                 .iter()
                 .any(|o| o["id"] == "fast" || o["category"] == "fast");
+            model.thinking = options.iter().any(|o| {
+                (o["id"] == "thinking" || o["category"] == "thought_level")
+                    && o["type"] == "boolean"
+            }) || row["supports_thinking"] == true
+                || row["supportsThinking"] == true
+                || row["thinking"] == true;
             model.controls = options
                 .iter()
                 .filter_map(|option| {
@@ -1280,6 +1330,34 @@ mod tests {
         let rows = kiro_models(&json!({"models":{"currentModelId":"a",
             "availableModels":[{"modelId":"a","name":"Model A"}]}}));
         assert_eq!(rows[0].id, "a");
+    }
+    #[test]
+    fn kiro_models_surface_effort_choices_and_thinking_support() {
+        // Standard CLI models get Kiro's effort tiers and thinking enabled
+        let rows = kiro_models(&json!({"default_model":"auto","models":[
+            {"model_id":"auto","model_name":"Auto"}
+        ]}));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert!(rows[0].thinking);
+
+        // Advertised thought_level options from ACP config are preserved
+        let rows = kiro_models(&json!({"default_model":"claude-3-7-sonnet","models":[
+            {"model_id":"claude-3-7-sonnet","model_name":"Claude 3.7 Sonnet"}
+        ],"configOptions":[
+            {"id":"thought_level","category":"thought_level","currentValue":"high",
+             "options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}
+        ]}));
+        assert_eq!(rows[0].efforts, vec!["low", "medium", "high"]);
+        assert_eq!(rows[0].default_effort.as_deref(), Some("high"));
+        assert!(rows[0].thinking);
+
+        // Model-specific effort levels take precedence if provided
+        let rows = kiro_models(&json!({"models":[
+            {"model_id":"custom","model_name":"Custom","supportedEffortLevels":["low","high"],"defaultEffortLevel":"high"}
+        ]}));
+        assert_eq!(rows[0].efforts, vec!["low", "high"]);
+        assert_eq!(rows[0].default_effort.as_deref(), Some("high"));
     }
     #[test]
     fn acp_catalogs_accept_grouped_options_and_legacy_models() {
