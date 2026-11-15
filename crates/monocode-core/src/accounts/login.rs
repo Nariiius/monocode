@@ -129,6 +129,16 @@ fn safe_detail(value: &str) -> String {
 pub(crate) fn cli_output(kind: Kind, args: &[&str], profile: &Profile) -> Result<String, String> {
     let binary =
         provider::resolve(kind).ok_or_else(|| format!("{} CLI not found", kind.label()))?;
+    cli_output_at(binary, kind, args, profile)
+}
+
+/// Like `cli_output`, for callers that must run one specific executable.
+pub(crate) fn cli_output_at(
+    binary: std::path::PathBuf,
+    kind: Kind,
+    args: &[&str],
+    profile: &Profile,
+) -> Result<String, String> {
     let mut command = Command::new(binary);
     crate::scm::shell::apply_gui_env(&mut command);
     profile.apply(kind, &mut command)?;
