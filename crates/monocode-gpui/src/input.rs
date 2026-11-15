@@ -1792,10 +1792,15 @@ impl Element for InputElement {
                                     );
                                 }
                             }
-                            MentionIcon::Note => {
+                            MentionIcon::Note | MentionIcon::Folder | MentionIcon::Session => {
                                 let _ = w.paint_svg(
                                     icon_bounds,
-                                    "note".into(),
+                                    match icon {
+                                        MentionIcon::Folder => "folder",
+                                        MentionIcon::Session => "message-square",
+                                        _ => "note",
+                                    }
+                                    .into(),
                                     None,
                                     Default::default(),
                                     crate::theme::accent_color(),
@@ -1955,11 +1960,15 @@ mod tests {
         let asset = |token| match MentionIcon::of(token) {
             Some(MentionIcon::File(asset)) => asset.to_string(),
             Some(MentionIcon::Note) => "note".into(),
+            Some(MentionIcon::Folder) => "folder".into(),
+            Some(MentionIcon::Session) => "session".into(),
             None => String::new(),
         };
         assert_eq!(asset("@src/main.rs"), "mi/rust.svg");
         assert_eq!(asset("@\"docs/My Notes.md\""), "mi/markdown.svg");
         assert_eq!(asset("@note/todo"), "note");
+        assert_eq!(asset("@src/"), "folder");
+        assert_eq!(asset("@session/42"), "session");
         assert_eq!(asset("/plan"), "");
     }
     #[::core::prelude::v1::test]

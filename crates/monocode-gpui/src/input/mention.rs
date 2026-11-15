@@ -15,6 +15,8 @@ pub(super) const ICON_LEN: usize = '\u{2003}'.len_utf8();
 pub(super) enum MentionIcon {
     File(SharedString),
     Note,
+    Folder,
+    Session,
 }
 impl MentionIcon {
     /// `@path`, `@"spaced path"`, or `@note/slug`.
@@ -23,10 +25,16 @@ impl MentionIcon {
         if path.starts_with("note/") {
             return Some(Self::Note);
         }
+        if path.starts_with("session/") {
+            return Some(Self::Session);
+        }
         let path = path
             .strip_prefix('"')
             .and_then(|p| p.strip_suffix('"'))
             .map_or_else(|| path.to_owned(), |p| p.replace("\\\"", "\""));
+        if path.ends_with('/') {
+            return Some(Self::Folder);
+        }
         let name = path.rsplit('/').next().unwrap_or(&path);
         Some(Self::File(
             format!("mi/{}.svg", crate::file_icons::file_icon_name(name)).into(),
