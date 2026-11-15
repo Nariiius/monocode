@@ -6,6 +6,7 @@ import { ProjectScreen } from "@/features/workspace/ProjectScreen";
 import MonoScreen from "@/app/mono/[monoId]";
 import type { UsageLimitState, Project } from "@/features/workspace/types";
 import type { Workspace } from "@/features/workspace/WorkspaceMenu";
+import { PROJECT_VIEWS, projectSegments } from "@/features/workspace/projectHeader";
 import { GlassBlurTarget } from "@/ui/LiquidView";
 
 const desktop = vi.hoisted(() => ({
@@ -13,6 +14,8 @@ const desktop = vi.hoisted(() => ({
   sendMessage: vi.fn(),
   offline: false,
   page: "chat",
+  pagerKey: "",
+  sessionWorktree: undefined as string | undefined,
   focused: true,
   os: "ios",
   usageLimit: undefined as UsageLimitState | undefined,
@@ -28,6 +31,7 @@ const desktop = vi.hoisted(() => ({
     headerBackVisible?: boolean;
   },
   existing: { path: "/repo/.worktrees/mobile", name: "feature/mobile" },
+  push: vi.fn(),
 }));
 
 vi.mock("@/features/sessions/UsageLimitCard", () => ({
@@ -42,6 +46,7 @@ vi.mock("@/ui/useNativeHeaderHeight", () => ({ useNativeHeaderHeight: () => 0 })
 vi.mock("@/features/settings/monoOnly", () => ({ useMonoOnlyLayout: () => [false] }));
 vi.mock("@/features/connection/ConnectionProvider", () => ({
   useConnection: () => ({}),
+  useCapability: () => false,
   useMonoTools: () => false,
 }));
 vi.mock("@/features/models/useMonoModel", () => ({ useMonoModel: () => ({}) }));
@@ -114,7 +119,7 @@ vi.mock("react-native-reanimated", () => ({
 }));
 vi.mock("react-native-worklets", () => ({ scheduleOnRN: vi.fn() }));
 vi.mock("expo-router", () => ({
-  router: { push: vi.fn() },
+  router: { push: desktop.push },
   Redirect: () => null,
   useLocalSearchParams: () => ({ monoId: desktop.monoId }),
   Stack: {
@@ -164,7 +169,7 @@ vi.mock("@/features/mascots/ProjectMascot", () => ({
 }));
 vi.mock("@/features/models/sessionChoice", () => ({
   useSessionChoice: (_project: Project, sessionId?: string) => ({
-    session: sessionId ? { id: sessionId, branch: "main" } : undefined,
+    session: sessionId ? { id: sessionId, branch: "main", worktreePath: desktop.sessionWorktree } : undefined,
     accounts: {},
   }),
   useForgetChoiceOnLeave: () => {},
@@ -228,11 +233,12 @@ vi.mock("@/features/sessions/SessionScreen", () => ({
     </>
   ),
 }));
-vi.mock("@/features/sessions/SessionsPage", () => ({
-  SessionsPage: () => null,
+vi.mock("@/features/sessions/SessionsHome", () => ({
+  SessionsHome: () => null,
 }));
+vi.mock("@/features/files/FilesView", () => ({ FilesView: ({ active, worktreePath }: { active: boolean; worktreePath?: string }) => <output data-files data-active={String(active)} data-worktree={worktreePath} /> }));
 vi.mock("@/features/sessions/SessionToolbar", () => ({
-  SessionTitle: () => null,
+  SessionTitle: ({ title }: { title: string }) => <output data-session-title>{title}</output>,
   SessionToolbar: () => null,
 }));
 vi.mock("@/features/sessions/Transcript", () => ({
@@ -240,8 +246,8 @@ vi.mock("@/features/sessions/Transcript", () => ({
   TranscriptLoading: () => null,
 }));
 vi.mock("@/features/workspace/ProjectPages", () => ({
-  useProjectPages: () => ({ progress: { get: () => 0 }, view: desktop.page }),
-  ProjectPages: () => null,
+  useProjectPages: (key: string) => { desktop.pagerKey = key; return { progress: { get: () => 0 }, view: desktop.page }; },
+  ProjectPages: ({ chat, files }: { chat: ReactNode; files: ReactNode }) => <>{chat}{files}</>,
   ProjectSwitch: () => null,
 }));
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
@@ -391,6 +397,7 @@ describe("new session composer workspace", () => {
     desktop.sendMessage.mockReset().mockResolvedValue(undefined);
     desktop.offline = false;
     desktop.page = "chat";
+    desktop.sessionWorktree = undefined;
     desktop.focused = true;
     desktop.os = "ios";
     desktop.usageLimit = undefined;
@@ -400,6 +407,33 @@ describe("new session composer workspace", () => {
     root = createRoot(container);
   });
   afterEach(() => act(() => root.unmount()));
+
+  it("lets a conversation page to its own working copy without remounting its composer", () => {
+    desktop.sessionWorktree = "/repo/session-worktree";
+    render("existing-session");
+    const composer = container.querySelector("[data-composer]");
+    expect(composer?.getAttribute("data-active")).toBe("true");
+    desktop.page = "files";
+    render("existing-session");
+    expect(container.querySelector("[data-files]")?.getAttribute("data-worktree")).toBe("/repo/session-worktree");
+    expect(container.querySelector("[data-files]")?.getAttribute("data-active")).toBe("true");
+    expect(container.querySelector("[data-session-title]")?.textContent).toBe("Files");
+    expect(container.querySelector("[data-composer]")).toBe(composer);
+    expect(composer?.getAttribute("data-active")).toBe("false");
+    desktop.page = "chat";
+    render("existing-session");
+    expect(container.querySelector("[data-composer]")).toBe(composer);
+    expect(composer?.getAttribute("data-active")).toBe("true");
+    expect(desktop.header.headerBackVisible).toBe(true);
+  });
+  it("gives each conversation its own page state", () => {
+    render("first");
+    expect(desktop.pagerKey).toBe("project\nfirst");
+    render("second");
+    expect(desktop.pagerKey).toBe("project\nsecond");
+    render();
+    expect(desktop.pagerKey).toBe("project\n");
+  });
 
   const usageLimit: UsageLimitState = { token: "paused", canResume: true, canAutoResume: false, resumeAtReset: false,
     resetLabel: "Reset time unknown", limitation: "Keep desktop running" };
@@ -430,9 +464,12 @@ describe("new session composer workspace", () => {
     const active = () => container.querySelector("[data-composer]")!.getAttribute("data-active");
     render();
     expect(active()).toBe("true");
-    desktop.page = "sessions";
+    desktop.page = "files";
     render();
     expect(active()).toBe("false");
+    render("existing-session");
+    expect(active()).toBe("false");
+    desktop.page = "chat";
     render("existing-session");
     expect(active()).toBe("true");
     desktop.focused = false;
@@ -440,11 +477,11 @@ describe("new session composer workspace", () => {
     expect(active()).toBe("false");
   });
 
-  it("keeps circular Android project/settings controls after switching projects", () => {
+  it("keeps circular Android project/usage controls after switching projects", () => {
     desktop.os = "android";
     render();
     // The drawer's button, where the project switcher was.
-    for (const label of ["Projects and monos", "Settings"]) {
+    for (const label of ["Projects and monos", "Usage"]) {
       expect(button(label).style.borderRadius).toBe("22px");
       expect(button(label).hasAttribute("data-glass")).toBe(true);
     }
@@ -457,8 +494,26 @@ describe("new session composer workspace", () => {
       ),
     );
     expect(button("Projects and monos").style.borderRadius).toBe("22px");
-    expect(button("Settings").hasAttribute("data-glass")).toBe(true);
+    expect(button("Usage").hasAttribute("data-glass")).toBe(true);
     expect(desktop.header.headerTitleAlign).toBe("center");
+  });
+
+  it("offers a new session then the files in the header switch", () => {
+    expect(PROJECT_VIEWS).toEqual(["chat", "files"]);
+    expect(projectSegments().map((segment) => [segment.value, segment.label])).toEqual([
+      ["chat", "New"],
+      ["files", "Files"],
+    ]);
+  });
+
+  it("opens the project's usage from the header, where settings used to be", () => {
+    desktop.os = "android";
+    render();
+    click("Usage");
+    expect(desktop.push).toHaveBeenLastCalledWith({
+      pathname: "/usage",
+      params: { projectId: project.id },
+    });
   });
 
   it("carries the page blur target into header callbacks rendered outside the screen", () => {
@@ -558,7 +613,12 @@ describe("new session composer workspace", () => {
       "existing-session",
       "Build the app",
       [],
+      undefined,
     );
     expect(desktop.startSession).not.toHaveBeenCalled();
   });
 });
+
+vi.mock("@/features/sessions/SessionMessageActions", () => ({
+  SessionMessageActions: ({ children }: { children: ReactNode }) => <>{children}</>,
+}));
