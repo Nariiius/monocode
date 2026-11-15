@@ -104,7 +104,7 @@ impl Conversation {
         true
     }
 
-    fn retry_last_turn(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn retry_last_turn(&mut self, cx: &mut Context<Self>) {
         if !self.can_prepare_edit(cx) || self.in_room() || !self.attachments.is_empty() {
             self.status =
                 "Retry requires an idle conversation with no pending work or attachments.".into();
@@ -121,14 +121,7 @@ impl Conversation {
             cx.notify();
             return;
         }
-        self.launch_prompt("Continue the last user request from where it failed. Check the current state before repeating any actions that may already have completed.".into(), cx);
-        if self.busy {
-            self.input.update(cx, |input, cx| {
-                input.take(cx);
-            });
-            self.completion
-                .update(cx, |completion, cx| completion.dismiss(cx));
-        }
+        self.retry_failed_submission(cx);
     }
 
     fn visualize_command(&mut self, text: &str, request: &str, cx: &mut Context<Self>) {
@@ -413,15 +406,15 @@ mod tests {
                 assert_eq!(view.input.read(cx).content, "/retry");
                 view.busy = false;
                 view.handle_local_command(cx);
-                assert!(view.busy);
-                assert!(view.input.read(cx).content.is_empty());
+                assert!(!view.busy);
+                assert_eq!(view.input.read(cx).content, "/retry");
                 assert!(
-                    view.transcript
+                    !view
+                        .transcript
                         .read(cx)
                         .source_rows()
                         .iter()
-                        .any(|row| row.role == "user"
-                            && row.text.starts_with("Continue the last user request"))
+                        .any(|row| row.text.starts_with("Continue the last user request"))
                 );
             })
             .unwrap();
