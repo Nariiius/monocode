@@ -1,3 +1,5 @@
+import { DEMO_MODE } from "./demo/config";
+import { demoCatalog, demoPairing, demoSelection } from "./demo/workspace";
 import {
   createContext,
   use,
@@ -44,6 +46,9 @@ export type Catalog = {
   push?: boolean;
   /** The desktop reads and saves a Mono's soul and memory for the phone. */
   monoFiles?: boolean;
+  /** What this desktop answers beyond the older phone's expectations; absent
+   *  from an older desktop, where every newer capability reads as false. */
+  capabilities?: string[];
 };
 const EMPTY: Catalog = { projects: [], monos: [], sessions: [] };
 const PAIRING = "monocode.mobile.pairing";
@@ -66,19 +71,20 @@ type Connection = {
 };
 const Context = createContext<Connection | null>(null);
 export function ConnectionProvider({ children }: { children: ReactNode }) {
-  const [restoring, setRestoring] = useState(true);
-  const [pairing, setPairing] = useState<Pairing | null>(null);
-  const [catalog, setCatalog] = useState<Catalog>(EMPTY);
-  const [selection, setSelection] = useState<MobileSelection | null>(null);
-  const [connected, setConnected] = useState(false);
+  const [restoring, setRestoring] = useState(!DEMO_MODE);
+  const [pairing, setPairing] = useState<Pairing | null>(DEMO_MODE ? demoPairing : null);
+  const [catalog, setCatalog] = useState<Catalog>(DEMO_MODE ? demoCatalog : EMPTY);
+  const [selection, setSelection] = useState<MobileSelection | null>(DEMO_MODE ? demoSelection : null);
+  const [connected, setConnected] = useState(DEMO_MODE);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const active = useRef<Pairing | null>(null);
+  const active = useRef<Pairing | null>(DEMO_MODE ? demoPairing : null);
   const refreshing = useRef(false);
   const lastCatalog = useRef<string | null>(null);
   const pairingNow = useRef(false);
   const generation = useRef(0);
   useEffect(() => {
+    if (DEMO_MODE) return;
     let disposed = false;
     void (async () => {
       try {
@@ -169,6 +175,14 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     };
   }, [pairing, refresh]);
   const pair = useCallback(async (text: string) => {
+    if (DEMO_MODE) {
+      active.current = demoPairing;
+      setPairing(demoPairing);
+      setCatalog(demoCatalog);
+      setSelection(demoSelection);
+      setConnected(true);
+      return;
+    }
     if (pairingNow.current) return;
     pairingNow.current = true;
     setWorking(true);
@@ -227,6 +241,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     }
   }, [refresh]);
   const select = useCallback(async (value: MobileSelection) => {
+    if (DEMO_MODE) { setSelection(value); return; }
     const pairing = active.current;
     if (!pairing) return;
     await Storage.setItem(
@@ -245,6 +260,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     lastCatalog.current = null;
     setSelection(null);
     setError(null);
+    if (DEMO_MODE) return;
     await Storage.removeItem(PAIRING);
     if (value) {
       void request(value, "device.leave").catch(() => {});
@@ -344,6 +360,21 @@ function deviceName() {
 
 /** Whether the desktop can show and change a Mono's profile, reset or delete
  *  it, and make new ones; where it can't, the phone leaves them out. */
+/** Whether the desktop offers one of the newer methods, e.g. `usage.v1`. */
+export function useCapability(name: string) {
+  return useConnection().catalog.capabilities?.includes(name) === true;
+}
+
+/** The machine-readable prefix of an error, e.g. `conflict`; messages without
+ *  one have no code. Unknown codes fall through to the message itself. */
+export function errorCode(error: unknown): string | undefined {
+  const message = error instanceof Error ? error.message : String(error);
+  const separator = message.indexOf(": ");
+  if (separator <= 0 || separator > 24) return undefined;
+  const code = message.slice(0, separator);
+  return /^[a-z][a-z0-9_]*$/.test(code) ? code : undefined;
+}
+
 export function useMonoTools() {
   return useConnection().catalog.monoTools === true;
 }
