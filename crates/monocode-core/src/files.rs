@@ -4,6 +4,8 @@ pub mod document;
 mod index;
 pub(crate) use index::{git_output_capped, is_indexable_root};
 pub use index::{list_project_files, list_project_files_sync_cancellable, ProjectFile};
+mod locate;
+pub use locate::locate_missing_file;
 mod name;
 mod paths;
 pub mod remote;
