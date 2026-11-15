@@ -134,7 +134,7 @@ it("opens canonical project/session routes and shows selected, newest sessions f
 it("sizes and offsets project pages by the measured content pane", () => {
   function Pages() {
     const pages = useProjectPages("project");
-    return <ProjectPages pages={pages} chat={<span>Chat</span>} sessions={<span>Sessions</span>} />;
+    return <ProjectPages pages={pages} chat={<span>Chat</span>} files={<span>Files</span>} />;
   }
   act(() => root.render(<WorkspaceLayout><Pages /></WorkspaceLayout>));
   resize(1000, 740);
