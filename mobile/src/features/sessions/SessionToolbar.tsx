@@ -1,7 +1,7 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { router, Stack } from "expo-router";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Alert,
   Modal,
@@ -15,12 +15,19 @@ import Svg, { Circle, Path } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { SessionSummary } from "@/features/workspace/types";
+import {
+  useCapability,
+  useConnection,
+} from "@/features/connection/ConnectionProvider";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { LiquidView } from "@/ui/LiquidView";
 import { ChoiceMenu } from "@/ui/ChoiceMenu";
 import { useContentWidth } from "@/ui/ContentPane";
 import { themedStyles, useColors } from "@/ui/theme";
 
+import { makeCommandId } from "@/features/connection/commandId";
+import { createHistoryMutator } from "./historyMutation";
+import type { SessionActions } from "./SessionMessageActions";
 import { useSessionActions } from "./useSessionActions";
 
 const failed = (title: string) => (reason: unknown) =>
@@ -122,6 +129,73 @@ export function SessionToolbar({
   onSettings: () => void;
 }) {
   const { archiveSession, deleteSession, renameSession } = useWorkspace();
+  const { command } = useConnection();
+  const historySupported = useCapability("session.actions.v1");
+  const mutateHistory = useMemo(
+    () => createHistoryMutator(command, makeCommandId),
+    [command],
+  );
+  const [historyWorking, setHistoryWorking] = useState(false);
+  const historyAction = async (
+    method: "session.fork" | "session.retry",
+    target: SessionSummary,
+    expectedRevision: string,
+  ) => {
+    setHistoryWorking(true);
+    try {
+      const reply = await mutateHistory(method, {
+        conversationId: target.id,
+        expectedRevision,
+      });
+      if (reply.sessionId !== target.id)
+        router.push({
+          pathname: "/project/[projectId]/session/[sessionId]",
+          params: { projectId: target.projectId, sessionId: reply.sessionId },
+        });
+    } catch (reason) {
+      failed("Could not complete session action")(reason);
+    } finally {
+      setHistoryWorking(false);
+    }
+  };
+  const askHistoryAction = async (
+    method: "session.fork" | "session.retry",
+    target: SessionSummary,
+  ) => {
+    if (historyWorking) return;
+    setHistoryWorking(true);
+    try {
+      const actions = await command<SessionActions>("session.actions", {
+        conversationId: target.id,
+      });
+      const eligibility =
+        method === "session.fork" ? actions.fork : actions.retry;
+      if (actions.loading || !eligibility?.allowed)
+        throw new Error(
+          eligibility?.reason ??
+            "This conversation is still opening. Try again shortly.",
+        );
+      Alert.alert(
+        method === "session.fork"
+          ? "Fork this conversation?"
+          : "Retry the last failed turn?",
+        method === "session.fork"
+          ? "A new session is created with a copy; this one stays as it is."
+          : "The desktop rewinds and resends the original prompt with its attachments.",
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: method === "session.fork" ? "Fork" : "Retry",
+            onPress: () => void historyAction(method, target, actions.revision),
+          },
+        ],
+      );
+    } catch (reason) {
+      failed("Session action unavailable")(reason);
+    } finally {
+      setHistoryWorking(false);
+    }
+  };
   const { rename } = useSessionActions(() => {});
   const styles = useStyles();
   const colors = useColors();
@@ -152,6 +226,10 @@ export function SessionToolbar({
     router.back();
     remove(target.id).catch(failed(title));
   };
+  // Confirm the exact eligibility snapshot that the desktop will validate.
+  const fork = (target: SessionSummary) =>
+    void askHistoryAction("session.fork", target);
+
   const archive = (target: SessionSummary) =>
     Alert.alert(
       `Archive “${target.title}”?`,
@@ -212,7 +290,24 @@ export function SessionToolbar({
                     }
                   },
                 },
-                { label: "Copy Session ID", icon: "copy", onPress: () => void copyId() },
+                {
+                  label: "Copy Session ID",
+                  icon: "copy",
+                  onPress: () => void copyId(),
+                },
+                {
+                  label: "Fork conversation",
+                  icon: "layers",
+                  disabled: !session || !historySupported || historyWorking,
+                  onPress: () => session && fork(session),
+                },
+                {
+                  label: "Retry last failed turn",
+                  icon: "send",
+                  disabled: !session || !historySupported || historyWorking,
+                  onPress: () =>
+                    session && void askHistoryAction("session.retry", session),
+                },
                 { label: "Settings", icon: "settings", onPress: onSettings },
               ],
               [
@@ -326,6 +421,22 @@ export function SessionToolbar({
           onPress={() => void copyId()}
         >
           Copy Session ID
+        </Stack.Toolbar.MenuAction>
+        <Stack.Toolbar.MenuAction
+          icon="square.on.square"
+          disabled={!session || !historySupported || historyWorking}
+          onPress={() => session && fork(session)}
+        >
+          Fork conversation
+        </Stack.Toolbar.MenuAction>
+        <Stack.Toolbar.MenuAction
+          icon="arrow.clockwise"
+          disabled={!session || !historySupported || historyWorking}
+          onPress={() =>
+            session && void askHistoryAction("session.retry", session)
+          }
+        >
+          Retry last failed turn
         </Stack.Toolbar.MenuAction>
         <Stack.Toolbar.MenuAction icon="gearshape" onPress={onSettings}>
           Settings
