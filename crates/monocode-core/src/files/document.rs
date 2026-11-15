@@ -133,7 +133,14 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
         return document_from_bytes(path, bytes, 1024 * 1024);
     }
     let path = expand_home(path);
-    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            // Name the path: a bare "os error 2" hides which file was looked for.
+            format!("{}: No such file or directory", path.display())
+        } else {
+            e.to_string()
+        }
+    })?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("Not a regular file".into());
@@ -397,6 +404,16 @@ fn matches_disk(path: &Path, expected: &[u8]) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_missing_file_error_names_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mobile_host.rs");
+        let error = read_document(&path).err().unwrap();
+        assert_eq!(
+            error,
+            format!("{}: No such file or directory", path.display())
+        );
+    }
     #[test]
     fn remote_links_resolve_inside_the_host_and_text_keeps_host_limits() {
         let cwd = Path::new("remote://linux/home/code");
