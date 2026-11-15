@@ -448,6 +448,481 @@ pub(crate) fn usage_state(
     })
 }
 
+/// The phone's own commands, kept beside the rest of its chat surface.
+impl Conversation {
+    /// Sends the phone's message as a turn, a steer or a queue entry, as the
+    /// desktop composer does with its follow-up preference.
+    pub(crate) fn mobile_deliver(
+        &mut self,
+        prompt: String,
+        attachments: Vec<std::path::PathBuf>,
+        delivery: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        if !matches!(delivery, "auto" | "steer" | "queue") {
+            return Err("invalid: Unknown delivery".into());
+        }
+        if !self.history_ready() {
+            return Err("unavailable: This session is still opening on desktop; try again".into());
+        }
+        let composer_busy = self.attaching
+            || !self.input.read(cx).content.is_empty()
+            || !self.attachments.is_empty();
+        let occupied = self.busy
+            || self.stopping
+            || self.preparing_worktree
+            || composer_busy
+            || self.editing_last_turn.pending()
+            || self.settings.pending_provider_switch.is_some()
+            || (!self.follow_ups.state.messages.is_empty() && !self.follow_ups.state.paused);
+        if !occupied {
+            self.attachments = attachments;
+            self.input
+                .update(cx, |input, cx| input.set_text(prompt, cx));
+            self.send(cx);
+            cx.emit(SessionChanged);
+            cx.notify();
+            return Ok(
+                json!({"outcome": "started", "queueId": Value::Null, "queueRevision": self.follow_ups.state.revision}),
+            );
+        }
+        let can_steer = Kind::from_id(&self.summary.provider).can_steer() && !self.in_room();
+        let want_steer = match delivery {
+            "steer" => {
+                if !can_steer {
+                    return Err(format!(
+                        "unavailable: {} can't steer a running turn. Queue it instead.",
+                        Kind::from_id(&self.summary.provider).label()
+                    ));
+                }
+                true
+            }
+            "queue" => false,
+            _ => self.steers_follow_up(false, cx),
+        };
+        // `invert` is the composer's Cmd+Enter: it flips the stored preference.
+        let invert = if want_steer {
+            !self.steers_follow_up(false, cx)
+        } else {
+            self.steers_follow_up(false, cx)
+        };
+        let composer = std::mem::replace(&mut self.attachments, attachments);
+        self.enqueue_follow_up_inverted(prompt, None, invert, cx);
+        self.attachments = composer;
+        let id = self
+            .follow_ups
+            .state
+            .messages
+            .last()
+            .map(|message| message.id.clone());
+        let steered = id
+            .as_ref()
+            .is_some_and(|id| self.follow_ups.requested.as_deref() == Some(id.as_str()));
+        if !self.busy {
+            self.pump_follow_ups(cx);
+        }
+        cx.emit(SessionChanged);
+        cx.notify();
+        Ok(json!({
+            "outcome": if steered { "steered" } else { "queued" },
+            "queueId": id,
+            "queueRevision": self.follow_ups.state.revision,
+        }))
+    }
+
+    /// Whether the chat has finished loading, so a phone poll can say so.
+    pub(crate) fn mobile_ready(&self) -> bool {
+        self.loaded
+    }
+
+    /// Plan, background work and the outgoing queue in one read, with a stable
+    /// revision so an unchanged poll is a few bytes.
+    pub(crate) fn mobile_activity(&mut self, cx: &mut Context<Self>) -> Value {
+        use monocode_core::tool::tasks::TaskStatus;
+        let plan = match self.transcript.read(cx).latest_tasks() {
+            Some(list) => {
+                let (done, total) = (
+                    list.items
+                        .iter()
+                        .filter(|task| matches!(task.status, TaskStatus::Completed))
+                        .count(),
+                    list.items.len(),
+                );
+                json!({
+                    "available": true,
+                    "editable": false,
+                    "explanation": list.explanation,
+                    "currentPhase": list.current_phase,
+                    "currentTask": list.current_task,
+                    "items": list.items,
+                    "phases": list.phases,
+                    "counts": { "done": done, "total": total },
+                })
+            }
+            None => json!({
+                "available": false,
+                "reason": "This session has no task list yet",
+            }),
+        };
+        let background = json!({
+            "available": true,
+            "tasks": self
+                .background
+                .tasks
+                .iter()
+                .map(|task| json!({
+                    "id": task.id,
+                    "description": task.description,
+                    "agent": task.agent,
+                    "command": task.command,
+                    "startedAt": task.started_at,
+                }))
+                .collect::<Vec<_>>(),
+            "cancelNote": "Stopping the session stops all background work.",
+        });
+        let kind = Kind::from_id(&self.summary.provider);
+        let can_steer = kind.can_steer() && !self.in_room();
+        let steers = self.steers_follow_up(false, cx);
+        let sending = self.follow_ups.sending.clone();
+        let editing = self.follow_ups.edit.as_ref().map(|edit| edit.id.clone());
+        let items: Vec<Value> = self
+            .follow_ups
+            .state
+            .messages
+            .iter()
+            .map(|message| {
+                let settled = message.sent_at.is_some() || sending.as_deref() == Some(&message.id);
+                json!({
+                    "id": message.id,
+                    "text": message.text,
+                    "attachments": message.attachments.len(),
+                    "mode": message.mode,
+                    "steer": message.steer,
+                    "sentAt": message.sent_at,
+                    "error": message.error,
+                    "canEdit": !settled && editing.as_deref() != Some(message.id.as_str()),
+                    "canRemove": !settled,
+                    "canReorder": !settled && self.follow_ups.state.messages.len() > 1,
+                })
+            })
+            .collect();
+        let queue = json!({
+            "available": true,
+            "revision": self.follow_ups.state.revision,
+            "paused": self.follow_ups.state.paused,
+            "userPaused": self.follow_ups.state.user_paused,
+            "sendingId": sending,
+            "next": {
+                "label": if steers { "Steer" } else { "Queue" },
+                "canSteer": can_steer,
+                "alternate": if steers { "Queue" } else { "Steer" },
+            },
+            "preference": if steers { "steer" } else { "queue" },
+            "items": items,
+        });
+        let busy = self.busy || self.stopping;
+        let revision = activity_revision(busy, &plan, &background, &queue);
+        json!({
+            "revision": revision,
+            "busy": busy,
+            "plan": plan,
+            "background": background,
+            "queue": queue,
+        })
+    }
+
+    /// Queue housekeeping from the phone, against the revision it last saw.
+    pub(crate) fn mobile_queue(
+        &mut self,
+        action: &str,
+        params: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let expected = params["expectedRevision"]
+            .as_u64()
+            .ok_or("invalid: Queue changes require a revision")?;
+        if expected != self.follow_ups.state.revision || expected > self.follow_ups.persisted {
+            return Err("conflict: The queue changed on your desktop".into());
+        }
+        let id = params["id"].as_str().unwrap_or_default().to_owned();
+        match action {
+            "remove" => {
+                if self.follow_ups.sending.as_deref() == Some(id.as_str()) {
+                    return Err("busy: That message is already sending".into());
+                }
+                let before = self.follow_ups.state.messages.len();
+                self.follow_ups
+                    .state
+                    .messages
+                    .retain(|message| message.id != id || message.sent_at.is_some());
+                if self.follow_ups.state.messages.len() == before {
+                    return Err("invalid: That message is no longer queued".into());
+                }
+                self.follow_ups.requested = None;
+                self.save_follow_ups(cx);
+            }
+            "pause" => {
+                self.follow_ups.state.paused = true;
+                self.follow_ups.state.user_paused = true;
+                self.follow_ups.requested = None;
+                self.follow_ups.continuations.clear();
+                self.save_follow_ups(cx);
+            }
+            "resume" => {
+                self.follow_ups.state.paused = false;
+                self.follow_ups.state.user_paused = false;
+                for message in &mut self.follow_ups.state.messages {
+                    message.error = None;
+                }
+                self.save_follow_ups(cx);
+            }
+            "edit" => {
+                let text = params["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if self.follow_ups.edit.is_some() {
+                    return Err("busy: That message is being edited on your desktop".into());
+                }
+                let Some(index) = self
+                    .follow_ups
+                    .state
+                    .messages
+                    .iter()
+                    .position(|message| message.id == id)
+                else {
+                    return Err("invalid: That message is no longer queued".into());
+                };
+                if self.follow_ups.state.messages[index].sent_at.is_some() {
+                    return Err("invalid: That message has already been sent".into());
+                }
+                if text.is_empty() && self.follow_ups.state.messages[index].attachments.is_empty() {
+                    return Err("invalid: A queued message needs text".into());
+                }
+                let prepared = self.completion.read(cx).prepare_prompt(&text);
+                let message = &mut self.follow_ups.state.messages[index];
+                message.text = text;
+                message.prepared_prompt = (prepared != message.text).then_some(prepared);
+                message.error = None;
+                self.save_follow_ups(cx);
+            }
+            "reorder" => {
+                let before = params["beforeId"].as_str().map(str::to_owned);
+                self.reorder_queued(&id, before.as_deref(), cx);
+            }
+            "sendNext" => {
+                if self.follow_ups.sending.is_some() {
+                    return Err("busy: A message is already sending".into());
+                }
+                if !self
+                    .follow_ups
+                    .state
+                    .messages
+                    .iter()
+                    .any(|message| message.id == id)
+                {
+                    return Err("invalid: That message is no longer queued".into());
+                }
+                self.send_queued_next(&id, cx);
+            }
+            other => return Err(format!("invalid: Unknown queue action {other}")),
+        }
+        Ok(json!({
+            "queueRevision": self.follow_ups.state.revision,
+            "paused": self.follow_ups.state.paused,
+        }))
+    }
+    /// What the phone may do to this chat's messages, from the live view.
+    pub(crate) fn mobile_actions(&mut self, cx: &mut Context<Self>) -> Value {
+        let fork = self.can_duplicate(cx);
+        let retryable = self.mobile_can_retry(cx);
+        let history = self.transcript.read(cx).history_rows();
+        let rows = self.transcript.read(cx).source_rows();
+        let complete = self.transcript.read(cx).history_complete();
+        let offset = history.len().saturating_sub(rows.len());
+        let editable = self.can_prepare_edit(cx)
+            && !self.in_room()
+            && complete
+            && self.input.read(cx).content.is_empty()
+            && self.attachments.is_empty();
+        let total_users = history
+            .iter()
+            .filter(|r| r.first && r.role == "user")
+            .count();
+        let mut user_index = history[..offset]
+            .iter()
+            .filter(|r| r.first && r.role == "user")
+            .count();
+        let mut messages = Vec::new();
+        for (at, row) in rows.iter().enumerate() {
+            let is_user = row.role == "user";
+            if !row.first || (!is_user && row.role != "assistant") {
+                continue;
+            }
+            let index = user_index;
+            if is_user {
+                user_index += 1;
+            }
+            let can_fork_here = !is_user && complete && fork;
+            messages.push(json!({
+                "messageId": format!("r{at}"),
+                "role": if is_user { "user" } else { "agent" },
+                "userIndex": index,
+                "hash": message_hash(rows, at),
+                "text": message_text(rows, at),
+                "edit": {
+                    "allowed": is_user && editable,
+                    "laterTurns": total_users.saturating_sub(index + 1),
+                    "mode": if self.has_native_rewind() { "rewind" } else { "copy" },
+                    "reason": if is_user && editable { Value::Null } else { Value::from("Edit requires complete history, an idle session and an empty desktop composer") },
+                },
+                "fork": {
+                    "allowed": can_fork_here,
+                    "reason": if can_fork_here { Value::Null } else { Value::from("Fork requires complete history and an idle conversation") },
+                },
+            }));
+        }
+        let trimmed = messages.len().saturating_sub(50);
+        messages.drain(..trimmed);
+        json!({
+            "revision": format!("{:016x}", activity_revision(self.busy, &json!([self.summary.provider_id, user_index, fork, retryable, editable]), &Value::Null, &json!(messages))),
+            "userCount": user_index,
+            "fork": {
+                "allowed": fork,
+                "native": self.has_native_rewind(),
+                "reason": if fork { Value::Null } else { Value::from("This conversation can't be copied right now") },
+            },
+            "retry": {
+                "allowed": retryable,
+                "reason": if retryable {
+                    Value::Null
+                } else {
+                    Value::from("Retry needs a settled session on a provider with history rewind")
+                },
+            },
+            "edit": {
+                "allowed": editable,
+                "mode": if self.has_native_rewind() { "rewind" } else { "copy" },
+                "reason": if editable { Value::Null } else { Value::from("Wait for an idle conversation and clear the desktop composer") },
+            },
+            "messages": messages,
+            "messagesTruncated": trimmed > 0,
+        })
+    }
+
+    /// Resolve a phone message against the same loaded window the transcript uses.
+    /// A row ID alone is never sufficient after rewind or history restoration.
+    pub(crate) fn mobile_action_row(
+        &self,
+        params: &Value,
+        cx: &gpui::App,
+    ) -> Result<usize, String> {
+        let rows = self.transcript.read(cx).source_rows();
+        let history = self.transcript.read(cx).history_rows();
+        if !self.transcript.read(cx).history_complete() {
+            return Err("unavailable: Older history is still loading on your desktop".into());
+        }
+        let row = params["messageId"]
+            .as_str()
+            .and_then(|id| id.strip_prefix('r'))
+            .and_then(|at| at.parse::<usize>().ok())
+            .filter(|&at| at < rows.len())
+            .ok_or("conflict: That message is no longer available")?;
+        let displayed = history.len() - rows.len() + row;
+        let user_count = history
+            .iter()
+            .filter(|r| r.first && r.role == "user")
+            .count();
+        let user_index = history[..displayed]
+            .iter()
+            .filter(|r| r.first && r.role == "user")
+            .count();
+        if !rows[row].first
+            || params["userCount"].as_u64() != Some(user_count as u64)
+            || params["userIndex"].as_u64() != Some(user_index as u64)
+            || params["hash"].as_str() != Some(message_hash(rows, row).as_str())
+        {
+            return Err(
+                "conflict: Conversation changed. Refresh the message before trying again.".into(),
+            );
+        }
+        Ok(displayed)
+    }
+
+    fn mobile_can_retry(&self, cx: &gpui::App) -> bool {
+        let rows = self.transcript.read(cx).source_rows();
+        self.has_native_rewind()
+            && self.can_prepare_edit(cx)
+            && !self.in_room()
+            && self.input.read(cx).content.is_empty()
+            && self.attachments.is_empty()
+            && rows
+                .iter()
+                .rposition(|r| r.first && r.role == "user")
+                .is_some_and(|at| rows[at..].iter().any(|r| r.role == "error"))
+    }
+
+    pub(crate) fn mobile_fork_pending(&self) -> bool {
+        self.fork_pending
+    }
+
+    /// Starts the desktop's own fork: the whole conversation, or history
+    /// through one reply. The child arrives as `ForkCreated`.
+    pub(crate) fn mobile_fork_request(
+        &mut self,
+        from: Option<usize>,
+        copied: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.can_duplicate(cx) {
+            return Err("busy: This conversation can't be copied while it is working".into());
+        }
+        match from {
+            Some(row) => {
+                let rows = self.transcript.read(cx).history_rows();
+                match rows.get(row).map(|row| row.role.as_str()) {
+                    Some("assistant") => {}
+                    Some(_) => {
+                        return Err("invalid: Fork from an answer, not a message".into());
+                    }
+                    None => return Err("invalid: That reply is no longer available".into()),
+                }
+                if !self.transcript.read(cx).history_complete() {
+                    return Err(
+                        "unavailable: Older history is still loading on your desktop".into(),
+                    );
+                }
+                self.fork_after_response(row, cx);
+            }
+            None if copied => self.duplicate_session_as_context(cx),
+            None => self.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx),
+        }
+        if self.fork_pending {
+            Ok(())
+        } else {
+            Err(format!("Could not fork: {}", self.status))
+        }
+    }
+
+    /// Retry a failed turn through the same prepared edit and rewind transaction.
+    pub(crate) fn mobile_retry(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<super::edit_last_turn::MobileEditReceiver, String> {
+        if !self.mobile_can_retry(cx) {
+            return Err("unavailable: Retry requires a failed turn, an idle session, rewind support and an empty desktop composer".into());
+        }
+        let history = self.transcript.read(cx).history_rows();
+        let row = history
+            .iter()
+            .rposition(|r| r.first && r.role == "user")
+            .ok_or("invalid: There is no failed turn to retry")?;
+        let prompt = message_text(history, row);
+        self.mobile_edit_turn(row, prompt, cx)
+    }
+}
+
 #[cfg(test)]
 mod usage_tests {
     use super::*;
@@ -761,4 +1236,31 @@ mod question_tests {
         assert!(question_answers(&request, &json!({"kind":"answered","answers":{}})).is_err());
         assert!(question_answers(&request, &json!({"kind":"maybe"})).is_err());
     }
+}
+
+/// FNV-1a over the activity's parts, kept below 2^53 so JavaScript reads it as
+/// one number. Elapsed-time fields are left out so only real changes bump it.
+fn activity_revision(busy: bool, plan: &Value, background: &Value, queue: &Value) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let parts = serde_json::to_string(&json!([busy, plan, background, queue])).unwrap_or_default();
+    for byte in parts.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % (1u64 << 53)
+}
+
+fn message_text(rows: &[monocode_core::transcript::Row], at: usize) -> String {
+    let end = (at + 1..rows.len())
+        .find(|&i| rows[i].first)
+        .unwrap_or(rows.len());
+    rows[at..end].iter().map(|r| r.text.as_str()).collect()
+}
+
+fn message_hash(rows: &[monocode_core::transcript::Row], at: usize) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in message_text(rows, at).bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
