@@ -16,7 +16,7 @@ pub(super) struct FollowUps {
     pub edit: Option<QueueEdit>,
 }
 pub(super) struct QueueEdit {
-    id: String,
+    pub(super) id: String,
     input: Entity<input::Input>,
     _submit: Subscription,
 }
@@ -54,6 +54,7 @@ impl Conversation {
     pub(super) fn save_follow_ups(&mut self, cx: &mut Context<Self>) {
         if self.follow_ups.state.messages.is_empty() && self.settings.usage_limit.is_none() {
             self.follow_ups.state.paused = false;
+            self.follow_ups.state.user_paused = false;
         }
         self.follow_ups.state.revision += 1;
         let mut snapshot = self.follow_ups.state.clone();
@@ -136,6 +137,7 @@ impl Conversation {
             && self.settings.usage_limit.is_none()
         {
             self.follow_ups.state.paused = false;
+            self.follow_ups.state.user_paused = false;
         }
         message.steer = message.can_steer() && self.steers_follow_up(invert, cx);
         if invert && self.busy && message.steer {
@@ -480,10 +482,14 @@ impl Conversation {
             self.defer_history_action(|this, cx| this.resume_queue(cx), cx);
             return;
         }
-        if self.busy || !self.follow_ups.state.paused || self.follow_ups.state.messages.is_empty() {
+        if (self.busy && !self.follow_ups.state.user_paused)
+            || !self.follow_ups.state.paused
+            || self.follow_ups.state.messages.is_empty()
+        {
             return;
         }
-        if self.in_room() {
+        if self.follow_ups.state.user_paused || self.in_room() {
+            self.follow_ups.state.user_paused = false;
             // A queued room message already names its next participant. Retry
             // that message rather than sending an unsolicited Continue to the
             // last active provider first.
@@ -504,6 +510,63 @@ impl Conversation {
         }
         cx.notify();
     }
+    fn pause_queue(&mut self, cx: &mut Context<Self>) {
+        self.follow_ups.state.paused = true;
+        self.follow_ups.state.user_paused = true;
+        self.follow_ups.requested = None;
+        self.follow_ups.continuations.clear();
+        self.save_follow_ups(cx);
+    }
+
+    pub(super) fn reorder_queued(
+        &mut self,
+        id: &str,
+        before: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .follow_ups
+            .state
+            .move_before(id, before, self.follow_ups.sending.as_deref())
+        {
+            self.save_follow_ups(cx);
+        }
+    }
+
+    pub(super) fn send_queued_next(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.follow_ups.sending.is_some()
+            || !self
+                .follow_ups
+                .state
+                .messages
+                .iter()
+                .any(|message| message.id == id)
+        {
+            return;
+        }
+        // Providers such as Kiro accept sequential ACP prompts, rather than
+        // steering. Explicit Send next interrupts the current turn and dispatches
+        // this exact saved message after cancellation has settled.
+        if self.busy && !self.stopping {
+            self.stop(cx);
+        }
+        self.follow_ups.state.user_paused = false;
+        self.follow_ups.requested = Some(id.to_owned());
+        self.follow_ups.continuations.retain(|queued| queued != id);
+        self.follow_ups.continuations.push_front(id.to_owned());
+        if let Some(message) = self
+            .follow_ups
+            .state
+            .messages
+            .iter_mut()
+            .find(|message| message.id == id)
+        {
+            message.error = None;
+            message.steer = false;
+        }
+        self.save_follow_ups(cx);
+    }
+
     fn edit_queued(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.follow_ups.sending.as_ref() == Some(&id) {
             return;
@@ -591,6 +654,10 @@ impl Conversation {
             .iter()
             .any(|m| m.error.is_some());
         let card = composer_shelf::card("message-queue-card", self.classic_layout)
+            .child(div().h(px(28.)).flex().items_center().gap_2()
+                .child(div().flex_1().child(format!("{} queued · {}", self.follow_ups.state.messages.len(),
+                    if self.follow_ups.sending.is_some() { "Sending" } else if self.follow_ups.state.paused { "Paused" } else { "Runs after the current turn" })))
+                .when(!self.follow_ups.state.paused, |d| d.child(queue_button("queue-pause", "Pause pending messages", "queue-pause").w_auto().px_2().gap_1().child("Pause").on_click(cx.listener(|this, _, _, cx| this.pause_queue(cx))))))
             .when(self.follow_ups.state.paused && !self.follow_ups.resuming, |d| d.child(
                 div().h(px(28.)).flex().items_center().gap_2().border_b_1().border_color(content(0.1))
                     .child(icon("queue-pause", 14.))
@@ -599,16 +666,37 @@ impl Conversation {
             ))
             .children(self.follow_ups.state.messages.iter().enumerate().map(|(index, message)| {
                 let id = message.id.clone();
+                let drag_id = id.clone();
+                let drop_id = id.clone();
+                let up_id = id.clone();
+                let down_id = id.clone();
+                let up_target = index.checked_sub(1).map(|index| self.follow_ups.state.messages[index].id.clone());
+                let down_target = self.follow_ups.state.messages.get(index + 2).map(|message| message.id.clone());
+                let can_up = index > 0 && self.follow_ups.sending.as_ref() != Some(&self.follow_ups.state.messages[index - 1].id);
+                let can_down = index + 1 < self.follow_ups.state.messages.len() && self.follow_ups.sending.as_ref() != Some(&self.follow_ups.state.messages[index + 1].id);
                 let editing = self.follow_ups.edit.as_ref().filter(|edit| edit.id == id);
                 let sending = self.follow_ups.sending.as_ref() == Some(&id);
                 div().id(SharedString::from(format!("queued-{id}"))).role(Role::Group).aria_label(format!("Queued message: {}", message.label())).min_h(px(32.)).flex().items_center().gap(px(10.)).when(index > 0, |d| d.border_t_1().border_color(content(0.05)))
-                    .child(icon("queue-list", 14.).text_color(content(0.35)))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedQueuedMessage, _, cx| {
+                        if dragged.session == this.summary.id { this.reorder_queued(&dragged.id, Some(&drop_id), cx); }
+                    }))
+                    .child(div().id("queue-drag-handle").cursor_pointer().child(icon("queue-list", 14.).text_color(content(0.35)))
+                        .when(!sending, |d| d.on_drag(DraggedQueuedMessage { session: self.summary.id, id: drag_id, label: message.label() }, |drag, _, _, cx| cx.new(|_| drag.clone()))))
+                    .when(sending, |d| d.child(div().text_color(content(0.45)).child("Sending…")))
+                    .when(!sending && editing.is_none(), |d| d
+                        .child(queue_button("queue-move-up", "Move queued message up", "arrow-up").opacity(if can_up { 1. } else { 0.3 }).on_click(cx.listener(move |this, _, _, cx| {
+                            if can_up { this.reorder_queued(&up_id, up_target.as_deref(), cx); }
+                        })))
+                        .child(queue_button("queue-move-down", "Move queued message down", "arrow-down").opacity(if can_down { 1. } else { 0.3 }).on_click(cx.listener(move |this, _, _, cx| {
+                            if can_down { this.reorder_queued(&down_id, down_target.as_deref(), cx); }
+                        }))))
                     .when_some(self.room_message_recipient(message), |d, name| d.child(div().text_color(content(0.5)).child(format!("To {name}"))))
                     .map(|row| if let Some(edit) = editing {
                         row.child(div().flex_1().min_w_0().px(px(6.)).py(px(2.)).rounded_md().border_1().border_color(content(0.3)).bg(content(0.05)).on_action(cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| { this.finish_queue_edit(false, window, cx); cx.stop_propagation(); })).child(edit.input.clone()))
                             .child(queue_button("queue-save", "Save queued message", "check").on_click(cx.listener(|this, _, window, cx| this.finish_queue_edit(true, window, cx))))
                             .child(queue_button("queue-cancel", "Cancel queued message edit", "close").on_click(cx.listener(|this, _, window, cx| this.finish_queue_edit(false, window, cx))))
                     } else {
+                        let next = id.clone();
                         let (steer, edit, remove) = (id.clone(), id.clone(), id);
                         row.child(div().flex_1().min_w_0().py_1().child(div().id("queued-message-text").role(Role::Label).aria_label(message.label()).truncate().text_color(content(0.75)).child(message.label())).when_some(message.error.clone(), |d, error| d.child(div().id("queue-error").role(Role::Alert).text_color(gpui::rgb(0xf87171)).child(error))))
                             .when(message.room_actor.is_none() && Kind::from_id(&self.summary.provider).can_steer(), |d| d.child(queue_button("queue-steer", "Steer queued message", "queue-steer").w_auto().px_2().gap(px(6.)).opacity(if sending { 0.4 } else { 1. }).child("Steer").on_click(cx.listener(move |this, _, _, cx| {
@@ -620,6 +708,10 @@ impl Conversation {
                                     this.save_follow_ups(cx);
                                 }
                             }))))
+                            .when(!Kind::from_id(&self.summary.provider).can_steer(), |d| d.child(
+                                queue_button("queue-send-next", "Send this queued message next", "queue-play").w_auto().px_2().gap_1().child("Send next").opacity(if sending { 0.4 } else { 1. })
+                                    .on_click(cx.listener(move |this, _, _, cx| { if !sending { this.send_queued_next(&next, cx); } }))
+                            ))
                             .child(queue_button("queue-edit", "Edit queued message", "pencil-edit").opacity(if sending { 0.4 } else { 1. }).on_click(cx.listener(move |this, _, window, cx| { if !sending { this.edit_queued(edit.clone(), window, cx); } })))
                             .child(queue_button("queue-remove", "Remove queued message", "trash").opacity(if sending { 0.4 } else { 1. }).on_click(cx.listener(move |this, _, _, cx| {
                                 if !sending {
@@ -636,6 +728,28 @@ impl Conversation {
         composer_shelf::shelf("message-queue")
             .child(self.follow_ups.motion.card(card, card_width, window))
             .into_any_element()
+    }
+}
+
+#[derive(Clone)]
+struct DraggedQueuedMessage {
+    session: i64,
+    id: String,
+    label: String,
+}
+impl Render for DraggedQueuedMessage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(pane_fill())
+            .border_1()
+            .border_color(content(0.2))
+            .text_size(px(12.))
+            .max_w(px(320.))
+            .truncate()
+            .child(self.label.clone())
     }
 }
 
@@ -685,6 +799,178 @@ mod tests {
             })
             .unwrap()
         })
+    }
+
+    #[gpui::test]
+    fn kiro_send_next_waits_for_cancellation_and_preserves_other_messages(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "kiro".into();
+                view.busy = true;
+                view.enqueue_follow_up("later".into(), None, cx);
+                view.enqueue_follow_up("urgent".into(), None, cx);
+                let id = view.follow_ups.state.messages[1].id.clone();
+                view.send_queued_next(&id, cx);
+                assert!(view.stopping);
+                assert_eq!(view.follow_ups.requested.as_deref(), Some(id.as_str()));
+                assert_eq!(view.follow_ups.state.messages.len(), 2);
+                assert!(view.follow_ups.sending.is_none());
+                assert!(
+                    view.follow_ups
+                        .state
+                        .messages
+                        .iter()
+                        .all(|message| !message.steer)
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.follow_ups.sending.is_none(),
+                    "Cancellation must settle before dispatch"
+                );
+                assert_eq!(view.follow_ups.state.messages.len(), 2);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn explicit_pause_resume_and_reordering_preserve_the_outbox(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "kiro".into();
+                view.busy = true;
+                view.enqueue_follow_up("one".into(), None, cx);
+                view.enqueue_follow_up("two".into(), Some("plan".into()), cx);
+                view.enqueue_follow_up("three".into(), None, cx);
+                let id = view.follow_ups.state.messages[2].id.clone();
+                let before = view.follow_ups.state.messages[0].id.clone();
+                view.pause_queue(cx);
+                view.reorder_queued(&id, Some(&before), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert!(view.follow_ups.state.user_paused);
+                let saved = locked(&view.store)
+                    .unwrap()
+                    .follow_ups(view.summary.id)
+                    .unwrap();
+                assert_eq!(
+                    saved
+                        .messages
+                        .iter()
+                        .map(|m| m.text.as_str())
+                        .collect::<Vec<_>>(),
+                    ["three", "one", "two"]
+                );
+                assert_eq!(saved.messages[2].mode.as_deref(), Some("plan"));
+                assert!(saved.user_paused);
+                let transcript = view.transcript.read(cx).source_rows().to_vec();
+                view.resume_queue(cx);
+                assert!(!view.follow_ups.state.user_paused);
+                assert!(!view.follow_ups.state.paused);
+                assert!(!view.follow_ups.resuming);
+                assert_eq!(view.transcript.read(cx).source_rows(), transcript);
+                assert!(
+                    view.follow_ups.sending.is_none(),
+                    "Kiro waits for the current turn"
+                );
+                view.pause_queue(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    #[ignore = "requires hermetic kiro-queue-provider"]
+    fn kiro_runs_reordered_queue_in_the_same_session(cx: &mut TestAppContext) {
+        let binary = std::env::var_os("MONOCODE_KIRO_BINARY")
+            .map(std::path::PathBuf::from)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == "kiro-queue-provider")
+            })
+            .expect("Requires hermetic Kiro provider, never a real CLI");
+        let root = binary.parent().unwrap();
+        let store = Store::open_monocode(&root.join("app.db")).unwrap();
+        let summary = store.create("kiro", root.to_str().unwrap()).unwrap();
+        let db = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            cx.set_global(crate::settings::Preferences {
+                follow_up: "steer".into(),
+                ..Default::default()
+            });
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, db, cx))
+            })
+            .unwrap()
+        });
+        window.update(cx, |view, _, cx| view.load(cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_text("first".into(), cx));
+                view.send(cx);
+                assert!(view.busy);
+                for text in ["second", "third", "fourth"] {
+                    view.input
+                        .update(cx, |input, cx| input.set_text(text.into(), cx));
+                    view.send(cx);
+                }
+                assert_eq!(view.follow_ups.state.messages.len(), 3);
+                assert!(
+                    view.follow_ups
+                        .state
+                        .messages
+                        .iter()
+                        .all(|message| !message.steer)
+                );
+                let id = view.follow_ups.state.messages[2].id.clone();
+                let before = view.follow_ups.state.messages[0].id.clone();
+                view.reorder_queued(&id, Some(&before), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.busy, "{}", view.status);
+                assert_eq!(view.status, "Ready");
+                assert!(view.follow_ups.state.messages.is_empty());
+                assert!(!view.follow_ups.state.paused);
+                assert_eq!(
+                    view.summary.provider_id.as_deref(),
+                    Some("kiro-queue-session")
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("accepted-prompts"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["first", "fourth", "second", "third"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("session-routes"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "session/new",
+                "session/load",
+                "session/load",
+                "session/load"
+            ],
+            "Kiro must load the original session for every subsequent queued turn"
+        );
     }
 
     #[gpui::test]
