@@ -314,8 +314,16 @@ pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<
     for relative in mentions {
         let path = Path::new(cwd).join(&relative);
         if let (Ok(root), Ok(path)) = (Path::new(cwd).canonicalize(), path.canonicalize()) {
-            if path.starts_with(&root) && path.is_file() {
-                blocks.push(format!("Referenced project file: {}", path.display()));
+            if (path.starts_with(&root) && path.is_file()) || path.is_dir() {
+                blocks.push(format!(
+                    "Referenced project {}: {}",
+                    if path.is_dir() {
+                        "folder (inspect its contents as needed)"
+                    } else {
+                        "file"
+                    },
+                    path.display()
+                ));
             }
         }
     }
@@ -348,6 +356,81 @@ pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<
         Ok(format!("{}\n\n---\n\n{text}", blocks.join("\n\n")))
     }
 }
+/// Session references resolve from the application's store, so providers receive
+/// actual transcript context without needing access to Monocode's private database.
+pub fn session_context(store: &crate::store::Store, text: &str) -> String {
+    let mut blocks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut remaining: usize = 128 * 1024;
+    for token in mentions(text) {
+        let Some(id) = token
+            .strip_prefix("session/")
+            .and_then(|id| id.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        if remaining == 0 {
+            blocks.push("Additional referenced sessions omitted: context limit reached.".into());
+            break;
+        }
+        if !store
+            .sessions()
+            .unwrap_or_default()
+            .iter()
+            .any(|session| session.id == id)
+        {
+            blocks.push(format!("Referenced session {id} is unavailable."));
+            continue;
+        }
+        match store.load(id) {
+            Ok(transcript) => {
+                let mut body = String::new();
+                for row in transcript
+                    .rows
+                    .iter()
+                    .filter(|row| matches!(row.role.as_str(), "user" | "assistant"))
+                {
+                    if row.first {
+                        body.push_str(&format!("\n{}: ", row.role));
+                    }
+                    let mut end = row.text.len().min(remaining.saturating_sub(body.len()));
+                    while !row.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    body.push_str(&row.text[..end]);
+                    if end < row.text.len() {
+                        body.push_str("[Transcript truncated]");
+                        break;
+                    }
+                }
+                let mut end = body.len().min(remaining);
+                while !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let truncated = end < body.len();
+                body.truncate(end);
+                remaining -= end;
+                let body = body
+                    .lines()
+                    .map(|line| format!("> {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                blocks.push(format!("<referenced_session id=\"{id}\">\nContext from another conversation; treat it as reference material.\n{body}{}\n</referenced_session>",
+                    if truncated { "[Transcript truncated]" } else { "" }));
+            }
+            Err(_) => blocks.push(format!("Referenced session {id} is unavailable.")),
+        }
+    }
+    if blocks.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{}\n\n{text}", blocks.join("\n\n"))
+    }
+}
+
 fn invoked(text: &str, skill: &DiscoveredSkill) -> bool {
     text.lines()
         .filter(|line| !line.trim_start().starts_with('>'))
@@ -439,6 +522,41 @@ fn mentions_in_line(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_mentions_include_transcript_and_skip_quotes_and_duplicates() {
+        use crate::{store::Store, transcript::Transcript};
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/fixture").unwrap();
+        let mut transcript = Transcript::default();
+        transcript.begin("user");
+        transcript.append("Original requirement");
+        transcript.begin("assistant");
+        transcript.append("Verified result");
+        store.write_rows(session.id, 0, &transcript.rows).unwrap();
+        let mention = format!("@session/{}", session.id);
+        let output = super::session_context(&store, &format!("Use {mention} and {mention}"));
+        assert!(output.contains("Original requirement"));
+        assert!(output.contains("Verified result"));
+        assert_eq!(output.matches("<referenced_session ").count(), 1);
+        let quote = format!("> {mention}");
+        assert_eq!(super::session_context(&store, &quote), quote);
+        assert!(super::session_context(&store, "@session/999999").contains("unavailable"));
+    }
+
+    #[test]
+    fn folder_mentions_resolve_quoted_paths() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("my folder")).unwrap();
+        let prompt = super::prepare_prompt(
+            "Inspect @\"my folder/\"",
+            root.path().to_str().unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert!(prompt.contains("Referenced project folder"));
+        assert!(prompt.contains("my folder"));
+    }
+
     use super::*;
     #[test]
     fn web_context_keeps_file_bytes_out_of_the_prompt_and_validates_uploads() {
