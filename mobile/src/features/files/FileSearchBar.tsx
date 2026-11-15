@@ -22,6 +22,7 @@ export function FileSearchBar({
   placeholder = "Search files",
   autoFocus,
   accessory,
+  offset = 0,
 }: {
   value: string;
   onChange: (text: string) => void;
@@ -30,6 +31,9 @@ export function FileSearchBar({
   /** A round button beside the field, such as a filter; the close button
    *  takes its place while the field has focus. */
   accessory?: ReactNode;
+  /** How far above the composer's resting place to sit, for a field over a
+   *  composer that stays on the page. */
+  offset?: number;
 }) {
   const scheme = useScheme();
   const colors = useColors();
@@ -45,7 +49,7 @@ export function FileSearchBar({
   };
 
   return (
-    <Animated.View style={[styles.dock, { bottom: dockBottom }, lift]}>
+    <Animated.View style={[styles.dock, { bottom: dockBottom + offset }, lift]}>
       {/* No onPress: it would wrap the glass in a Pressable that doesn't
           stretch across the row. The field inside takes the taps instead. */}
       <LiquidView fill style={styles.field} innerStyle={styles.fieldInner}>
