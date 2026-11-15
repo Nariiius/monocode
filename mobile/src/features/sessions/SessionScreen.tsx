@@ -97,6 +97,9 @@ type SessionLayout = {
   bareBottom: number;
   /** Where the composer rests above the screen's bottom edge, for a page's own bottom bar. */
   dockBottom: number;
+  /** The composer's height now, its resting height plus any growth, for a bar
+   *  resting on its top edge. */
+  composerHeight: number;
   /** How much less than the keyboard height the composer travels; KeyboardChatScrollView `offset`. */
   keyboardOffset: number;
   /** Extra height while the composer grows past one line; KeyboardChatScrollView `extraContentPadding`. */
@@ -114,6 +117,7 @@ const SessionLayoutContext = createContext<SessionLayout>({
   bottom: 0,
   bareBottom: 0,
   dockBottom: 0,
+  composerHeight: 0,
   keyboardOffset: 0,
   extraContentPadding: undefined,
   composerGrowth: 0,
@@ -176,6 +180,7 @@ export function SheetLayout({
       bottom: dockBottom,
       bareBottom: dockBottom + PAGE_FADE,
       dockBottom,
+      composerHeight: 0,
       keyboardOffset: 0,
       extraContentPadding: undefined,
       composerGrowth: 0,
@@ -528,6 +533,7 @@ export function SessionFrame({
       bottom: contentBottom,
       bareBottom: composerBottom + PAGE_FADE,
       dockBottom: composerBottom,
+      composerHeight: composerHeight + composerGrowth,
       keyboardOffset,
       extraContentPadding,
       composerGrowth,
@@ -540,6 +546,7 @@ export function SessionFrame({
       keyboardOffset,
       extraContentPadding,
       composerGrowth,
+      composerHeight,
       settled,
     ],
   );
