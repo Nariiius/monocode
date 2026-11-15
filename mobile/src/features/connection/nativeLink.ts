@@ -1,5 +1,10 @@
+import { makeCommandId } from "./commandId";
+import { DEMO_MODE, DEMO_FINGERPRINT } from "./demo/config";
+import { demoRequest } from "./demo/workspace";
 import { requireOptionalNativeModule } from "expo";
 import { Platform } from "react-native";
+
+export { makeCommandId } from "./commandId";
 
 type NativeLink = {
   execute(input: string): Promise<string>;
@@ -10,7 +15,7 @@ type NativeLink = {
 const module = requireOptionalNativeModule<NativeLink>("MonocodeLink");
 // Older development builds and Android retain the existing transcript.
 export const hasNativeTranscript =
-  Platform.OS === "ios" && module?.nativeTranscriptVersion === 1;
+  !DEMO_MODE && Platform.OS === "ios" && module?.nativeTranscriptVersion === 1;
 
 export const hasTypingPosture =
   Platform.OS === "ios" && module?.typingPostureVersion === 1;
@@ -39,6 +44,8 @@ export function request<T>(
   params: object = {},
   id = makeCommandId(),
 ): Promise<T> {
+  if (DEMO_MODE && pairing.desktop.fingerprint === DEMO_FINGERPRINT)
+    return demoRequest<T>(method, params, id);
   return nativeCall({
     operation: "exchange",
     identity: pairing.identity,
@@ -56,6 +63,8 @@ export async function openWatch(
   method: string,
   params: object,
 ): Promise<number> {
+  if (DEMO_MODE && pairing.desktop.fingerprint === DEMO_FINGERPRINT)
+    throw new Error("Local demo uses conversation snapshots");
   const { watchId } = await nativeCall<{ watchId: number }>({
     operation: "watch",
     identity: pairing.identity,
@@ -79,9 +88,6 @@ export async function nextUpdates<T>(
 }
 export function closeWatch(watchId: number) {
   return nativeCall({ operation: "unwatch", watchId }).catch(() => {});
-}
-export function makeCommandId() {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
 export { parseInvitation } from "./invitation";
 
