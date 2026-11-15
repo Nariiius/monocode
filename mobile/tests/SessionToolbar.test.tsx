@@ -9,6 +9,8 @@ import type { SessionSummary } from "@/features/workspace/types";
 
 const app = vi.hoisted(() => ({
   os: "android",
+  supported: false,
+  command: vi.fn(),
   push: vi.fn(),
   back: vi.fn(),
   copy: vi.fn(),
@@ -18,7 +20,17 @@ const app = vi.hoisted(() => ({
   rename: vi.fn(async () => {}),
 }));
 vi.mock("@/ui/LiquidView", () => ({
-  LiquidView: ({ children, innerStyle }: { children: ReactNode; innerStyle: object }) => <div data-glass style={innerStyle}>{children}</div>,
+  LiquidView: ({
+    children,
+    innerStyle,
+  }: {
+    children: ReactNode;
+    innerStyle: object;
+  }) => (
+    <div data-glass style={innerStyle}>
+      {children}
+    </div>
+  ),
 }));
 vi.mock("expo-router", () => ({
   router: { push: app.push, back: app.back },
@@ -32,6 +44,10 @@ vi.mock("expo-clipboard", () => ({ setStringAsync: app.copy }));
 vi.mock("expo-haptics", () => ({
   notificationAsync: vi.fn(),
   NotificationFeedbackType: { Success: "success" },
+}));
+vi.mock("@/features/connection/ConnectionProvider", () => ({
+  useConnection: () => ({ command: app.command }),
+  useCapability: () => app.supported,
 }));
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
@@ -172,6 +188,8 @@ beforeEach(() => {
     globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
   ).IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
+  app.supported = false;
+  app.command.mockReset().mockResolvedValue({});
   container = document.createElement("div");
   root = createRoot(container);
 });
@@ -206,7 +224,9 @@ it("shows changes/count and opens the correct working copy", async () => {
     false,
   );
   expect(toolbar.style.paddingTop).toBe("6px");
-  expect(button("Changes, 14 files").parentElement!.hasAttribute("data-glass")).toBe(true);
+  expect(
+    button("Changes, 14 files").parentElement!.hasAttribute("data-glass"),
+  ).toBe(true);
   await click("Changes, 14 files");
   expect(app.push).toHaveBeenCalledWith({
     pathname: "/changes",
@@ -268,4 +288,22 @@ it("keeps archive/delete confirmations and returns before removing the session",
     ).toHaveBeenCalledWith("session");
     vi.clearAllMocks();
   }
+});
+
+it("checks retry eligibility before confirmation and submits the confirmed revision", async () => {
+  app.supported = true;
+  app.command.mockResolvedValueOnce({ revision: "confirmed-revision", retry: { allowed: true } }).mockResolvedValueOnce({ sessionId: "session" });
+  render(); await click("Session actions"); await click("Retry last failed turn");
+  expect(app.command).toHaveBeenCalledExactlyOnceWith("session.actions", { conversationId: "session" });
+  expect(app.alert.mock.lastCall?.[0]).toBe("Retry the last failed turn?");
+  const confirm = (app.alert.mock.lastCall?.[2] as { text: string; onPress?: () => void }[]).find((item) => item.text === "Retry")!;
+  await act(async () => confirm.onPress!());
+  expect(app.command).toHaveBeenLastCalledWith("session.retry", { conversationId: "session", expectedRevision: "confirmed-revision" }, expect.any(String));
+});
+it("shows the desktop's retry restriction without starting a history operation", async () => {
+  app.supported = true;
+  app.command.mockResolvedValue({ revision: "current", retry: { allowed: false, reason: "There is no failed turn to retry" } });
+  render(); await click("Session actions"); await click("Retry last failed turn");
+  expect(app.alert).toHaveBeenLastCalledWith("Session action unavailable", "There is no failed turn to retry");
+  expect(app.command).toHaveBeenCalledTimes(1);
 });
