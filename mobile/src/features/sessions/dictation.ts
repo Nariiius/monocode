@@ -15,8 +15,9 @@ function transcriber() {
     try {
       transcription =
         Platform.OS === "ios"
-          ? // eslint-disable-next-line @typescript-eslint/no-require-imports
-            (
+          ? (
+              // Optional native module must be looked up lazily on supported devices.
+              // eslint-disable-next-line @typescript-eslint/no-require-imports
               require("@react-native-ai/apple") as typeof import("@react-native-ai/apple")
             ).AppleTranscription
           : null;
