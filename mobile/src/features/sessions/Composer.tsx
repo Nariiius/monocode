@@ -32,6 +32,14 @@ import {
   watchClipboardImage,
   type Attachment,
 } from "./attachments";
+import { CompletionList } from "./completions/CompletionList";
+import {
+  currentToken,
+  spliceCompletion,
+  useCompletions,
+  type CompletionItem,
+  type CompletionTarget,
+} from "./completions/useCompletions";
 import { DictationBar } from "./DictationBar";
 import { canDictate, insertDictation } from "./dictation";
 import { TypingPostureFocus } from "./TypingPostureFocus";
@@ -95,6 +103,8 @@ export function Composer({
   compact = false,
   reply,
   onClearReply,
+  completions,
+  delivery,
 }: {
   /** Only the visible route may focus its composer in response to folding. */
   active?: boolean;
@@ -105,7 +115,11 @@ export function Composer({
   /** The model's effort, shown dimmer after its name as on desktop. */
   effort?: string;
   harness?: Harness;
-  onSend: (text: string, attachments: Attachment[]) => void | Promise<void>;
+  onSend: (
+    text: string,
+    attachments: Attachment[],
+    delivery?: "steer" | "queue",
+  ) => void | Promise<void>;
   busy?: boolean;
   onStop?: () => Promise<void>;
   /** Opens the model sheet. */
@@ -123,6 +137,13 @@ export function Composer({
   /** A Mono's message being replied to, shown over the field until sent or cleared. */
   reply?: string | null;
   onClearReply?: () => void;
+  /** Where the slash/@ catalog looks; absent for a Mono, which has none. */
+  completions?: CompletionTarget;
+  /**
+   * Mid-turn, the desktop's own wording for what a follow-up does now, and
+   * whether the other one is possible. Shown as a tappable label.
+   */
+  delivery?: { label: string; alternate: string; canSteer: boolean };
 }) {
   const scheme = useScheme();
   const colors = useColors();
@@ -151,6 +172,23 @@ export function Composer({
   useEffect(() => watchClipboardImage(setClipboardImage), []);
   // Where dictated words go: the cursor, or the selection they replace.
   const selection = useRef({ start: 0, end: 0 });
+  // The caret as a value, so the desktop is asked as it moves.
+  const [cursor, setCursor] = useState(0);
+  // Mid-turn the person may switch between steering and queueing; null follows
+  // the desktop's preference.
+  const [choice, setChosen] = useState<"steer" | "queue" | null>(null);
+  const chosen = delivery?.canSteer ? choice : null;
+  const [editing, setEditing] = useState(false);
+  // Set right after a pick so the caret lands after the insertion; the next
+  // keystroke hands the caret back to the field.
+  const [picked, setPicked] = useState<{ start: number; end: number } | null>(null);
+  const suggestions = useCompletions(
+    completions ?? { projectId: "" },
+    text,
+    cursor,
+    !!completions && !dictating,
+  );
+  const token = currentToken(text, suggestions);
   const canSend = (text.trim().length > 0 || attachments.length > 0) && !sending;
   // A draft, in words or files, keeps the card open.
   const hasText = text.length > 0 || attachments.length > 0;
@@ -274,6 +312,17 @@ export function Composer({
     });
   };
 
+  // A pick replaces only the token the desktop ranked, then puts the caret
+  // after it. The draft is never rewritten from a background reply.
+  const pickSuggestion = (item: CompletionItem) => {
+    if (!token) return;
+    const next = spliceCompletion(text, token, item.insertion);
+    setText(next.text);
+    selection.current = { start: next.cursor, end: next.cursor };
+    setCursor(next.cursor);
+    setPicked({ start: next.cursor, end: next.cursor });
+  };
+
   const attach = async (pick: (room: number) => Promise<Attachment[]>) => {
     const limit = () =>
       Alert.alert("Attachment limit", `A message can carry up to ${MAX_ATTACHMENTS} files.`);
@@ -312,7 +361,9 @@ export function Composer({
       input.current?.blur();
     }
     try {
-      await onSend(message, files);
+      const mode = delivery ? chosen ?? (delivery.label.toLowerCase() as "steer" | "queue") : undefined;
+      await onSend(message, files, busy && mode ? mode : undefined);
+      setChosen(null);
     } catch (reason) {
       setText((current) => current || message);
       // Back with anything pasted or picked while it was sending, not instead of it.
@@ -338,6 +389,13 @@ export function Composer({
 
   return (
     <Animated.View style={containerStyle}>
+      {editing && token && suggestions.items.length > 0 ? (
+        <CompletionList
+          items={suggestions.items}
+          onPick={pickSuggestion}
+          bottom={(opens ? expandedHeight : COLLAPSED) + 6}
+        />
+      ) : null}
       <TypingPostureFocus
         enabled={active && !blocked && !dictating && !sending}
         onEnterTypingPosture={() => input.current?.focus()}
@@ -401,15 +459,23 @@ export function Composer({
           nativeID={COMPOSER_INPUT_ID}
           value={text}
           editable={!dictating && !blocked}
-          onChangeText={setText}
+          selection={picked ?? undefined}
+          onChangeText={(next) => {
+            setPicked(null);
+            setText(next);
+          }}
           onSelectionChange={(event) => {
             selection.current = event.nativeEvent.selection;
+            setCursor(event.nativeEvent.selection.end);
           }}
           onFocus={() => {
+            setEditing(true);
             focused.set(true);
             if (!compact) morph(true);
           }}
           onBlur={() => {
+            setEditing(false);
+            setPicked(null);
             focused.set(false);
             if (!opens) morph(false);
           }}
@@ -518,6 +584,31 @@ export function Composer({
         ) : (
           <RoundButton icon="mic" label="Dictate" onPress={dictate} />
         )}
+        {busy && canSend && delivery ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${chosen ?? delivery.label}: send as ${(chosen ?? delivery.label).toLowerCase()}`}
+            accessibilityHint={
+              delivery.canSteer
+                ? `Switches to ${delivery.alternate.toLowerCase()}`
+                : undefined
+            }
+            disabled={!delivery.canSteer}
+            onPress={() =>
+              setChosen(
+                (chosen ?? delivery.label).toLowerCase() === "steer" ? "queue" : "steer",
+              )
+            }
+            style={({ pressed }) => [
+              styles.delivery,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.deliveryLabel} numberOfLines={1}>
+              {chosen ?? delivery.label}
+            </Text>
+          </Pressable>
+        ) : null}
         {offline && canSend ? (
           <View pointerEvents="none" style={styles.sendStatus}>
             <PulsingDot />
@@ -839,6 +930,20 @@ const useStyles = themedStyles((colors) => ({
   effort: {
     color: colors.muted,
     fontWeight: "400",
+  },
+  delivery: {
+    position: "absolute",
+    right: 0,
+    bottom: BUTTON + 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: colors.fill,
+  },
+  deliveryLabel: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: colors.content,
   },
   round: {
     width: BUTTON,
