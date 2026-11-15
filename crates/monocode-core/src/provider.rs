@@ -245,11 +245,13 @@ pub fn resolve_auto(kind: Kind) -> Option<PathBuf> {
     ] {
         candidates.push(Path::new(dir).join(kind.binary_name()));
     }
-    if matches!(kind, Kind::Cursor | Kind::Pi) {
-        let alias = if kind == Kind::Cursor {
-            "agent"
-        } else {
-            "pi-coding-agent"
+    if matches!(kind, Kind::Cursor | Kind::Pi | Kind::Antigravity) {
+        // Antigravity falls back to `agy acp` when the standalone ACP server
+        // is not installed; the alias candidates come after every real name.
+        let alias = match kind {
+            Kind::Cursor => "agent",
+            Kind::Antigravity => "agy",
+            _ => "pi-coding-agent",
         };
         let paths: Vec<_> = candidates
             .iter()
@@ -267,6 +269,10 @@ pub fn resolve_auto(kind: Kind) -> Option<PathBuf> {
         }
         (executable(&p) && discovery::matches(kind, &p)).then_some(p)
     })
+}
+/// `agy` serves ACP through `agy acp`; `agy_acp_server.par` is the server itself.
+pub(crate) fn is_agy_cli(path: &Path) -> bool {
+    path.file_stem().is_some_and(|name| name == "agy")
 }
 fn executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
@@ -1791,11 +1797,13 @@ fn run_operation(
         _ => acp::configure(&mut command, &request)?,
     }
     command
-        .current_dir(if request.kind == Kind::Antigravity {
-            request.binary.parent().unwrap_or(&request.cwd)
-        } else {
-            &request.cwd
-        })
+        .current_dir(
+            if request.kind == Kind::Antigravity && !is_agy_cli(&request.binary) {
+                request.binary.parent().unwrap_or(&request.cwd)
+            } else {
+                &request.cwd
+            },
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
