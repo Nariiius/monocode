@@ -74,10 +74,44 @@ pub struct State {
     pub revision: u64,
     pub messages: Vec<Message>,
     pub paused: bool,
+    /// An explicit queue pause resumes pending messages without generating a new prompt.
+    pub user_paused: bool,
     pub draft: Option<Message>,
 }
 
 impl State {
+    /// Reorder pending messages by stable IDs without moving an in-flight item.
+    /// All message payloads and the paused state remain unchanged.
+    pub fn move_before(&mut self, id: &str, before: Option<&str>, sending: Option<&str>) -> bool {
+        let Some(from) = self.messages.iter().position(|message| message.id == id) else {
+            return false;
+        };
+        let to = match before {
+            Some(before) => match self
+                .messages
+                .iter()
+                .position(|message| message.id == before)
+            {
+                Some(index) => index,
+                None => return false,
+            },
+            None => self.messages.len(),
+        };
+        let to = if from < to { to - 1 } else { to };
+        if from == to {
+            return false;
+        }
+        if self.messages[from.min(to)..=from.max(to)]
+            .iter()
+            .any(|message| sending == Some(message.id.as_str()) || message.sent_at.is_some())
+        {
+            return false;
+        }
+        let message = self.messages.remove(from);
+        self.messages.insert(to, message);
+        true
+    }
+
     /// Snapshot picked files just once, as React persists queued attachment
     /// bytes. A later rename, edit or deletion of the original must not change
     /// the message the user already saved.
@@ -175,6 +209,48 @@ impl crate::store::Store {
 mod tests {
     use super::*;
     use crate::{store::Store, transcript::Transcript};
+    #[test]
+    fn reordering_persists_payloads_and_never_moves_an_inflight_message() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("kiro", "/fixture").unwrap();
+        let mut state = State {
+            messages: ["one", "two", "three"]
+                .map(|id| Message {
+                    id: id.into(),
+                    text: id.into(),
+                    attachments: vec!["/fixture/image.png".into()],
+                    prepared_prompt: Some(format!("context for {id}")),
+                    mode: Some("plan".into()),
+                    ..Default::default()
+                })
+                .to_vec(),
+            paused: true,
+            user_paused: true,
+            ..Default::default()
+        };
+        let moved = state.messages[2].clone();
+        assert!(!state.move_before("three", Some("one"), Some("one")));
+        assert!(state.move_before("three", Some("two"), Some("one")));
+        assert_eq!(state.messages[1], moved);
+        assert!(!state.move_before("missing", None, None));
+        assert!(!state.move_before("one", Some("missing"), None));
+        assert!(state.move_before("three", None, None));
+        assert!(state.move_before("three", Some("one"), None));
+        state.revision += 1;
+        store.save_follow_ups(session.id, &state).unwrap();
+        let restored = store.follow_ups(session.id).unwrap();
+        assert_eq!(
+            restored
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["three", "one", "two"]
+        );
+        assert!(restored.paused && restored.user_paused);
+        assert_eq!(restored.messages[0], moved);
+    }
+
     #[test]
     fn prepared_context_is_durable_without_changing_the_visible_message() {
         let mut message = Message {
