@@ -1,4 +1,5 @@
 import { router, Stack } from "expo-router";
+import { useHeaderHeight } from "expo-router/react-navigation";
 import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, ScrollView, Text, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -11,6 +12,21 @@ import { themedStyles, useColors } from "@/ui/theme";
 
 import { CodeView, type CodeRow } from "./CodeView";
 import { FileMissing } from "./FileMissing";
+import { fileKind, type FileKind } from "./fileKind";
+import { HtmlPreview } from "./preview/HtmlPreview";
+import { PdfPreview } from "./preview/PdfPreview";
+import { VideoPreview } from "./preview/VideoPreview";
+import { AudioPreview } from "./preview/AudioPreview";
+import { CsvPreview } from "./preview/CsvPreview";
+import { ImagePreview } from "./preview/ImagePreview";
+import { NotebookPreview } from "./preview/NotebookPreview";
+import {
+  PreviewLoading,
+  SourcePreview,
+  UnsupportedPreview,
+} from "./preview/parts";
+import { SvgPreview } from "./preview/SvgPreview";
+import { useFilePreview } from "./useFilePreview";
 import {
   CodeHeaderTitle,
   HeaderButton,
@@ -37,7 +53,22 @@ let previewPreference = true;
  * line numbers that stay put while the code pans sideways, or wrapped lines.
  * Markdown opens rendered, with a switch to its source.
  */
-export function FileScreen({
+/** One file: text and Markdown through the editor's path, every other kind the
+ *  preview has a reader for. Media and structured documents use their own bounded preview readers. */
+export function FileScreen(props: {
+  projectId: string;
+  path: string;
+  worktreePath?: string;
+}) {
+  const kind = fileKind(props.path);
+  return kind === "text" || kind === "markdown" || kind === "unknown" ? (
+    <TextFileScreen {...props} />
+  ) : (
+    <FilePreviewScreen {...props} kind={kind} />
+  );
+}
+
+function TextFileScreen({
   projectId,
   path,
   worktreePath,
@@ -201,6 +232,117 @@ export function FileScreen({
   );
 }
 
+function FilePreviewScreen({
+  projectId,
+  path,
+  worktreePath,
+  kind,
+}: {
+  projectId: string;
+  path: string;
+  worktreePath?: string;
+  kind: FileKind;
+}) {
+  const styles = useStyles();
+  const colors = useColors();
+  // These readers are not scroll views under the transparent header, so they
+  // start below it themselves.
+  const headerHeight = useHeaderHeight();
+  const preview = useFilePreview({ projectId, path, worktreePath, enabled: true });
+  const [source, setSource] = useState(false);
+  const [follow, setFollow] = useState(false);
+  const found = preview.meta?.path ?? path;
+  const { name } = splitPath(found);
+  const meta = preview.meta;
+  const canSource = kind === "svg" || kind === "html" || kind === "mermaid";
+  const body = (() => {
+    if (preview.error)
+      return (
+        <View style={styles.center}>
+          <Text style={styles.note}>{preview.error}</Text>
+          <Text style={styles.link} onPress={() => void preview.reload()}>
+            Try again
+          </Text>
+        </View>
+      );
+    if (!meta) return <PreviewLoading progress={preview.progress} />;
+    if (!meta.supported)
+      return <UnsupportedPreview preview={meta} />;
+    if (source && preview.text != null) return <SourcePreview text={preview.text} />;
+    if (meta.kind === "image")
+      return preview.uri ? (
+        <ImagePreview preview={meta} uri={preview.uri} onSource={follow ? () => setSource(true) : undefined} />
+      ) : (
+        <PreviewLoading progress={preview.progress} />
+      );
+    if (meta.kind === "pdf")
+      return preview.uri ? (
+        <PdfPreview preview={meta} uri={preview.uri} />
+      ) : <PreviewLoading progress={preview.progress} />;
+    if (meta.kind === "video")
+      return preview.uri ? (
+        <VideoPreview preview={meta} uri={preview.uri} />
+      ) : <PreviewLoading progress={preview.progress} />;
+    if (meta.kind === "audio")
+      return preview.uri ? (
+        <AudioPreview preview={meta} uri={preview.uri} />
+      ) : (
+        <PreviewLoading progress={preview.progress} />
+      );
+    if (preview.text == null) return <PreviewLoading progress={preview.progress} />;
+    switch (meta.kind) {
+      case "svg":
+        return <SvgPreview svg={preview.text} caption={meta.name} />;
+      case "mermaid":
+        return meta.rendered?.svg ? (
+          <SvgPreview svg={meta.rendered.svg} caption={meta.reason ?? meta.name} />
+        ) : (
+          <SourcePreview text={preview.text} />
+        );
+      case "csv":
+      case "tsv":
+        return <CsvPreview text={preview.text} delimiter={meta.kind === "csv" ? "," : "\t"} />;
+      case "notebook":
+        return <NotebookPreview text={preview.text} />;
+      case "html":
+        return <HtmlPreview text={preview.text} />;
+      default:
+        return <UnsupportedPreview preview={meta} />;
+    }
+  })();
+  return (
+    <GestureHandlerRootView style={styles.root}>
+      <Stack.Screen
+        options={{
+          headerTitle: () => (
+            <CodeHeaderTitle name={name}>
+              {meta ? `${meta.kind}` : "Preview"}
+            </CodeHeaderTitle>
+          ),
+          headerLeft: () => (
+            <HeaderButton icon="close" label="Close" onPress={() => router.back()} />
+          ),
+          headerRight: () =>
+            canSource ? (
+              <HeaderButtons>
+                <HeaderButton
+                  icon={source ? "preview" : "source"}
+                  label={source ? "Show preview" : "Show source"}
+                  onPress={() => {
+                    setFollow(!source);
+                    setSource(!source);
+                  }}
+                />
+              </HeaderButtons>
+            ) : null,
+        }}
+      />
+      <View style={[styles.root, { paddingTop: headerHeight }]}>{body}</View>
+      <HeaderBlur color={colors.sheet} />
+    </GestureHandlerRootView>
+  );
+}
+
 const useStyles = themedStyles((colors) => ({
   root: {
     flex: 1,
@@ -220,4 +362,12 @@ const useStyles = themedStyles((colors) => ({
     color: colors.muted,
     fontSize: 15,
   },
+  center: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+    paddingHorizontal: 24,
+  },
+  link: { color: colors.accent, fontSize: 15, fontWeight: "600" },
 }));
