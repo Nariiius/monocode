@@ -610,6 +610,21 @@ impl Protocol {
                 continue;
             }
             let Some(option) = setting_option(&config, &id) else {
+                if kind == Kind::Kiro && matches!(id.as_str(), "effort" | "reasoning") {
+                    if resolved.insert("thought_level") {
+                        self.acp.options.push_back((
+                            "session/set_config_option",
+                            json!({"sessionId":self.acp.session,"configId":"thought_level","value":value}),
+                        ));
+                    }
+                } else if kind == Kind::Kiro && id == "thinking" {
+                    if resolved.insert("thinking") {
+                        self.acp.options.push_back((
+                            "session/set_config_option",
+                            json!({"sessionId":self.acp.session,"configId":"thinking","value":value == "true"}),
+                        ));
+                    }
+                }
                 continue;
             };
             let config_id = config_id(option);
@@ -632,7 +647,7 @@ impl Protocol {
             }
             let mut params =
                 json!({"sessionId":self.acp.session,"configId":config_id,"value":value});
-            if kind == Kind::Antigravity && option["type"] == "boolean" {
+            if matches!(kind, Kind::Antigravity | Kind::Kiro) && option["type"] == "boolean" {
                 if !matches!(value.as_str(), "true" | "false") {
                     continue;
                 }
@@ -712,9 +727,9 @@ impl Protocol {
                     }
                     return self.acp_next(stdin);
                 }
-                // Grok/fx tolerate unsupported configuration methods; broken
+                // Grok/fx/kiro tolerate unsupported configuration methods; broken
                 // transports and request timeouts still retire the child.
-                if matches!(kind, Kind::Grok | Kind::Fx)
+                if matches!(kind, Kind::Grok | Kind::Fx | Kind::Kiro)
                     && !timed_out
                     && !["timed out", "not running", "exited", "closed", "pipe"]
                         .iter()
@@ -1383,6 +1398,16 @@ fn setting_option<'a>(options: &'a [Value], setting: &str) -> Option<&'a Value> 
                                 | "thinking_level"
                         ) || (option["category"] == "thought_level" && id != "thinking")
                     }
+                    "thinking" => {
+                        matches!(
+                            id,
+                            "thinking"
+                                | "enable_thinking"
+                                | "enableThinking"
+                                | "thought_level"
+                                | "thoughtLevel"
+                        ) || option["category"] == "thought_level"
+                    }
                     "fast" | "fastmode" => id.to_lowercase().contains("fast"),
                     "context" | "contextwindow" => matches!(id, "context" | "context_size"),
                     _ => false,
@@ -1727,6 +1752,65 @@ mod tests {
         assert_eq!(p.acp.options.len(), 1);
         assert_eq!(p.acp.options[0].0, "session/set_config_option");
         assert_eq!(p.acp.options[0].1["value"], "off");
+    }
+    #[test]
+    fn kiro_applies_effort_and_thinking_controls_via_config_option() {
+        // Effort sent even before thought_level option is advertised
+        let mut p = protocol(Kind::Kiro);
+        p.request.settings.effort = Some("high".into());
+        p.request.settings.thinking = Some(true);
+        p.acp_settings(&json!({"configOptions":[]}));
+        assert_eq!(p.acp.options.len(), 2);
+        assert!(p.acp.options.iter().any(|(method, opt)| {
+            *method == "session/set_config_option"
+                && opt["configId"] == "thought_level"
+                && opt["value"] == "high"
+        }));
+        assert!(p.acp.options.iter().any(|(method, opt)| {
+            *method == "session/set_config_option"
+                && opt["configId"] == "thinking"
+                && opt["value"] == true
+        }));
+
+        // Advertised thought_level option is used
+        let mut p = protocol(Kind::Kiro);
+        p.request.settings.effort = Some("medium".into());
+        let setup = json!({"configOptions":[
+            {"id":"thought_level","category":"thought_level","type":"select","currentValue":"low",
+             "options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}
+        ]});
+        p.acp_settings(&setup);
+        assert_eq!(p.acp.options.len(), 1);
+        assert_eq!(p.acp.options[0].0, "session/set_config_option");
+        assert_eq!(p.acp.options[0].1["configId"], "thought_level");
+        assert_eq!(p.acp.options[0].1["value"], "medium");
+    }
+    #[test]
+    fn kiro_streams_reasoning_events_from_agent_thought_chunk() {
+        let mut p = protocol(Kind::Kiro);
+        p.acp.stage = Stage::Prompt;
+        p.acp.session = "s".into();
+        let mut out = Vec::new();
+        let events = p
+            .frame(
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s",
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": "Analyzing the code structure..." }
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            Event::Reasoning("Analyzing the code structure...".into())
+        );
     }
     #[test]
     fn acknowledged_providers_reject_steers_without_ending_or_acknowledging_a_retry() {
