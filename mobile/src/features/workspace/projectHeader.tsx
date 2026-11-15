@@ -1,11 +1,11 @@
 import { Icon } from "@/ui/Icon";
 
-/** A project screen's pages, left to right. Changes and Files are hidden for
- *  now; their views are kept for when they come back. */
-export const PROJECT_VIEWS = ["chat", "sessions"] as const;
+/** A project screen's pages, left to right. Changes is hidden for now; its
+ *  view is kept for when it comes back. */
+export const PROJECT_VIEWS = ["chat", "files"] as const;
 export type ProjectView = (typeof PROJECT_VIEWS)[number];
 
-/** The project screen's view switch: a new session, then the project's sessions. */
+/** The project screen's view switch: the sessions home, then the files. */
 export function projectSegments() {
   return [
     {
@@ -14,9 +14,9 @@ export function projectSegments() {
       icon: <Icon name="compose" size={18} />,
     },
     {
-      value: "sessions" as const,
-      label: "Sessions",
-      icon: <Icon name="list" size={18} />,
+      value: "files" as const,
+      label: "Files",
+      icon: <Icon name="folder" size={18} />,
     },
   ];
 }
