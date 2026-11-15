@@ -8,7 +8,7 @@ import {
 import { hasNativeTranscript } from "@/features/connection/nativeLink";
 import { useProjectChanges } from "@/features/connection/useProjectChanges";
 import { useProjectWorktrees } from "@/features/connection/useProjectWorktrees";
-import type { Project, SessionSummary } from "@/features/workspace/types";
+import type { Project } from "@/features/workspace/types";
 import { use, useCallback, useEffect, useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet } from "react-native";
 import Animated, {
@@ -17,11 +17,9 @@ import Animated, {
   useDerivedValue,
   useSharedValue,
   withTiming,
-  type SharedValue,
 } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 
-import { useEmptyBackground } from "@/features/background/useEmptyBackground";
 import { effortLabel } from "@/features/models/modelChoice";
 import {
   useForgetChoiceOnLeave,
@@ -30,15 +28,16 @@ import {
 import { useModelCatalog } from "@/features/models/useModelCatalog";
 import { useOpenSessionAfterStarting } from "@/features/settings/newSessions";
 import type { Attachment } from "@/features/sessions/attachments";
+import { ActivityPill } from "@/features/sessions/activity/ActivityPill";
+import { useSessionActivity } from "@/features/sessions/activity/useSessionActivity";
 import { Composer } from "@/features/sessions/Composer";
 import { QuestionCard } from "@/features/sessions/QuestionCard";
-import { EmptySession } from "@/features/sessions/EmptySession";
 import {
   latestSessionError,
   useReportSessionError,
   useSessionErrorNotice,
 } from "@/features/sessions/sessionError";
-import { LiveSessions } from "@/features/sessions/LiveSessions";
+import { SessionMessageActions } from "@/features/sessions/SessionMessageActions";
 import { NativeTranscript } from "@/features/sessions/NativeTranscript";
 import { FileOpener } from "@/features/sessions/Markdown";
 import {
@@ -46,12 +45,14 @@ import {
   markViewing,
 } from "@/features/sessions/activityStore";
 import { SessionContent, SessionScreen } from "@/features/sessions/SessionScreen";
-import { SessionsPage } from "@/features/sessions/SessionsPage";
+import { SessionsHome } from "@/features/sessions/SessionsHome";
+import type { SessionFilter } from "@/features/sessions/SessionFilterMenu";
 import {
   SessionTitle,
   SessionToolbar,
 } from "@/features/sessions/SessionToolbar";
 import { Transcript, TranscriptLoading } from "@/features/sessions/Transcript";
+import { FilesView } from "@/features/files/FilesView";
 import {
   ProjectPages,
   ProjectSwitch,
@@ -121,6 +122,8 @@ export function ProjectScreen({
   // before, would hold the slide back.
   const pushStarted = usePushStarted(!!sessionId);
   const conversation = useConversation(sessionId ?? null, pushStarted);
+  // Mid-turn wording for the composer's send button: steer or queue.
+  const { activity, ready: activityReady } = useSessionActivity(sessionId ?? null, false);
 
   // Where a new session works, shared by the header and expanded composer.
   const [workspace, setWorkspace] = useState<Workspace>({ mode: "current" });
@@ -141,8 +144,16 @@ export function ProjectScreen({
     pushedIn ? project.id : undefined,
     sessionId,
   );
-  // Only a new session has pages; a session is the chat alone.
-  const pages = useProjectPages(project.id, !sessionId);
+  // Conversations share the Files page. A right swipe from the first page
+  // remains available to the native stack's back gesture.
+  const pages = useProjectPages(scope);
+  // The home's search and filter, kept here: the pages unmount as a session
+  // is pushed, and come back as they were on the way back.
+  const [sessionQuery, setSessionQuery] = useState("");
+  const [sessionFilter, setSessionFilter] = useState<SessionFilter>({
+    working: false,
+    harness: null,
+  });
   // Between pages, mid-swipe or springing to one.
   const swiping = useDerivedValue(() => {
     const at = pages.progress.get();
@@ -277,6 +288,8 @@ export function ProjectScreen({
 
   const openSettings = () =>
     router.push({ pathname: "/settings", params: { projectId: project.id } });
+  const openUsage = () =>
+    router.push({ pathname: "/usage", params: { projectId: project.id } });
 
   // Native headers render outside the screen's context tree. Carry the page's
   // blur target into each button callback so its glass samples page content.
@@ -293,18 +306,19 @@ export function ProjectScreen({
       {unread ? <UnreadDot /> : null}
     </ProjectHeaderButton>
   );
-  const settingsButton = (
+  // The project's usage and limits, a tap from every session it starts.
+  const usageButton = (
     <ProjectHeaderButton
-      label="Settings"
-      onPress={openSettings}
+      label="Usage"
+      onPress={openUsage}
     >
-      <Icon name="settings" size={22} color={colors.content} />
+      <Icon name="metrics" size={22} color={colors.content} />
     </ProjectHeaderButton>
   );
 
   const sessionTitle = sessionId ? (
     <SessionTitle
-      title={session?.title ?? title ?? "Session"}
+      title={pages.view === "files" ? "Files" : (session?.title ?? title ?? "Session")}
       subtitle={[project.name, branch].filter(Boolean).join(" · ")}
       onClose={sheet ? () => router.back() : undefined}
     />
@@ -354,24 +368,39 @@ export function ProjectScreen({
         )
       }
       // The composer, its blur and all, slides off with the new session's page.
-      dockStyle={sessionId ? undefined : pages.slide}
+      dockStyle={pages.slide}
       composer={
         <>
           {sessionId && conversation.question ? (
             <QuestionCard conversationId={sessionId} prompt={conversation.question} />
           ) : null}
+          {sessionId ? <ActivityPill conversationId={sessionId} /> : null}
           {sessionId && conversation.usageLimit ? (
             <UsageLimitCard key={`usage:${sessionId}`} conversationId={sessionId} state={conversation.usageLimit} />
           ) : null}
           <Composer
             key={sessionId ?? project.id}
-            active={focused && (sessionId != null || pages.view === "chat")}
+            active={focused && pages.view === "chat"}
             notice={sessionNotice}
             context={project.name}
             branch={sessionId ? (session?.branch ?? project.branch) : branch}
             model={model}
             effort={effort}
             harness={harness}
+            {...(sessionId && conversation.busy && activityReady && activity.queue.available
+              ? {
+                  delivery: {
+                    label: activity.queue.next.label,
+                    alternate: activity.queue.next.alternate,
+                    canSteer: activity.queue.next.canSteer,
+                  },
+                }
+              : {})}
+            completions={{
+              projectId: project.id,
+              ...(sessionId ? { conversationId: sessionId } : {}),
+              ...(worktreePath ? { worktreePath } : {}),
+            }}
             onModelPress={() =>
               router.push({
                 pathname: "/models",
@@ -385,9 +414,13 @@ export function ProjectScreen({
               ? {
                   busy: conversation.busy,
                   onStop: () => stop(sessionId),
-                  onSend: (text: string, attachments: Attachment[]) => {
+                  onSend: (
+                    text: string,
+                    attachments: Attachment[],
+                    delivery?: "steer" | "queue",
+                  ) => {
                     markStartedHere(sessionId);
-                    return sendMessage(sessionId, text, attachments);
+                    return sendMessage(sessionId, text, attachments, delivery);
                   },
                   workspace: (
                     <WorkspaceLine
@@ -432,7 +465,7 @@ export function ProjectScreen({
                   ? {
                       headerTitleAlign: "center" as const,
                       headerLeft: () => headerSurface(menuButton),
-                      headerRight: () => headerSurface(settingsButton),
+                      headerRight: () => headerSurface(usageButton),
                       headerBackVisible: false,
                     }
                   : {}),
@@ -455,88 +488,56 @@ export function ProjectScreen({
         )
       ) : Platform.OS === "android" ? null : (
         <Stack.Toolbar placement="right">
-          {/* The app's own cog in the bar's glass, as the mascot on the left. */}
-          <Stack.Toolbar.View>{settingsButton}</Stack.Toolbar.View>
+          {/* The project's usage in the bar's glass, as the mascot on the left. */}
+          <Stack.Toolbar.View>{usageButton}</Stack.Toolbar.View>
         </Stack.Toolbar>
       )}
       <SessionContent>
-        {sessionId ? (
-          <SessionTranscript
-            sessionId={sessionId}
-            projectId={project.id}
-            worktreePath={worktreePath}
-            busy={conversation.busy}
-            failed={!!conversation.error}
-          />
-        ) : (
-          <ProjectPages
-            pages={pages}
-            chat={
+        <ProjectPages
+          pages={pages}
+          chat={sessionId ? (
+            <SessionTranscript
+              sessionId={sessionId}
+              projectId={project.id}
+              worktreePath={worktreePath}
+              busy={conversation.busy}
+              failed={!!conversation.error}
+            />
+          ) : (
               <Animated.View style={[styles.chat, emptyStyle]}>
-                <Timed id="project new-session page">
-                  <ProjectEmptySession
+                <Timed id="project home page">
+                  <SessionsHome
                     project={project}
+                    active={pages.view === "chat"}
                     inView={focused && pages.view === "chat"}
-                    swiping={swiping}
+                    worktree={
+                      workspace.mode === "existing" ? workspace.worktree : undefined
+                    }
                     onOpen={(session) => openSession(session.id)}
+                    query={sessionQuery}
+                    onQueryChange={setSessionQuery}
+                    filter={sessionFilter}
+                    onFilterChange={setSessionFilter}
+                    swiping={swiping}
                   />
                 </Timed>
               </Animated.View>
-            }
-            sessions={
-              <Timed id="project sessions page">
-                <SessionsPage
+            )}
+            files={
+              <Timed id="project files page">
+                <FilesView
                   projectId={project.id}
-                  active={pages.view === "sessions"}
-                  worktree={
-                    workspace.mode === "existing" ? workspace.worktree : undefined
-                  }
-                  onOpen={(session) => openSession(session.id)}
+                  worktreePath={worktreePath}
+                  active={pages.view === "files"}
                 />
               </Timed>
             }
           />
-        )}
       </SessionContent>
       {/* After the content: iOS blurs under the header the scroll view it
           finds first, down each view's first child. */}
       <ConnectionNotice error={conversation.error} />
     </SessionScreen>
-  );
-}
-
-/**
- * A new session's empty screen over the project's background, read here so a
- * session, which has no empty screen, doesn't load it as it is pushed. Its
- * sessions at work rest on the composer, a tap away.
- */
-function ProjectEmptySession({
-  project,
-  inView,
-  swiping,
-  onOpen,
-}: {
-  project: Project;
-  /** In front, on its own page; the working sessions rest only then. */
-  inView: boolean;
-  swiping: SharedValue<boolean>;
-  onOpen: (session: SessionSummary) => void;
-}) {
-  const { background, settings } = useEmptyBackground(project.id);
-  return (
-    <EmptySession
-      project={project}
-      background={background}
-      hasPhoto={!!settings.image}
-      accessory={
-        <LiveSessions
-          projectId={project.id}
-          onOpen={onOpen}
-          inView={inView}
-          swiping={swiping}
-        />
-      }
-    />
   );
 }
 
@@ -578,6 +579,7 @@ function SessionTranscript({
   // view is the one iOS finds to blur under the native header.
   return (
     <FileOpener value={openFile}>
+      <SessionMessageActions conversationId={sessionId} projectId={projectId}>
       {hasNativeTranscript ? <NativeTranscript key={sessionId} conversationId={sessionId} pushed /> : <Transcript
         key={sessionId}
         pushed
@@ -589,6 +591,7 @@ function SessionTranscript({
       {!hasNativeTranscript && turns.length === 0 && !failed ? (
         <TranscriptLoading key={`loading:${sessionId}`} />
       ) : null}
+      </SessionMessageActions>
     </FileOpener>
   );
 }
