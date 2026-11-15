@@ -5,19 +5,22 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
-  useState,
 } from "react";
 import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import Animated, { FadeIn, FadeOut, LinearTransition } from "react-native-reanimated";
+import type { SharedValue } from "react-native-reanimated";
 
 import { FileSearchBar, SEARCH_BAR } from "@/features/files/FileSearchBar";
-import type { Harness, SessionSummary, Worktree } from "@/features/workspace/types";
+import { useEmptyBackground } from "@/features/background/useEmptyBackground";
+import type { Harness, Project, SessionSummary, Worktree } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { GradualBlur } from "@/ui/GradualBlur";
 import { themedStyles, useColors } from "@/ui/theme";
 
+import { EmptySession } from "./EmptySession";
+import { LiveSessions } from "./LiveSessions";
 import { SessionCard } from "./SessionCard";
 import {
   filterSessions,
@@ -31,40 +34,56 @@ import { REMOVE_MS, useSessionActions } from "./useSessionActions";
 import { useSessionPages, visibleSessions } from "./useSessionPages";
 
 /**
- * A project's sessions, newest first and paged in as the list scrolls. Each
- * swipes left to rename or delete, as on the desktop sidebar. Searched and
- * filtered from the bar where the composer rests on the chat page, and
- * narrowed to `worktree` when the header's menu picks one, as the desktop's
- * sidebar is. `active` while the page is in view: it reads the list then, and
- * its spinners only run then.
+ * A project's home: its sessions, newest first and paged in as the list
+ * scrolls, above the composer that starts a new one. Each row swipes left to
+ * rename or delete, as on the desktop sidebar. The search field sits over the
+ * composer, between the list and what is being typed, so searching and
+ * filtering never takes the composer away. A project with nothing in it keeps
+ * the empty screen, its working sessions resting on the composer. The query
+ * and filter are the screen's, kept across opening a session and coming back.
+ * `active` while the page is in view: it reads the list then, and its
+ * spinners only run then.
  */
-export function SessionsPage({
-  projectId,
+export function SessionsHome({
+  project,
   active,
+  inView,
   worktree,
   onOpen,
+  query,
+  onQueryChange,
+  filter,
+  onFilterChange,
+  swiping,
 }: {
-  projectId: string;
+  project: Project;
   active: boolean;
+  /** In front, on its own page; the working sessions rest only then. */
+  inView: boolean;
   worktree?: Worktree;
   onOpen: (session: SessionSummary) => void;
+  query: string;
+  onQueryChange: (text: string) => void;
+  filter: SessionFilter;
+  onFilterChange: (filter: SessionFilter) => void;
+  /** True while the screen's pages are moving; the ticker holds still then. */
+  swiping: SharedValue<boolean>;
 }) {
   const colors = useColors();
   const styles = useStyles();
   const { sessions, edited, rememberSession } = useWorkspace();
-  const { pageTop, dockBottom } = useSessionLayout();
-  // Room for the search bar where the composer rests, and the blur under it.
-  const bottom = dockBottom + SEARCH_BAR + 16;
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<SessionFilter>(NO_FILTER);
+  const { pageTop, dockBottom, composerHeight } = useSessionLayout();
+  // Room for the search bar over the composer, and the blur under it.
+  const bottom = dockBottom + composerHeight + SEARCH_BAR + 16;
   const needle = query.trim().toLowerCase();
-  const recent = sessions.filter((session) => session.projectId === projectId);
-  const pages = useSessionPages(projectId, needle, active);
+  const recent = sessions.filter((session) => session.projectId === project.id);
+  const empty = recent.length === 0;
+  const pages = useSessionPages(project.id, needle, active && !empty);
   const listed = visibleSessions(pages, recent, needle, edited).filter((session) =>
     inWorktree(session, worktree),
   );
   const visible = filterSessions(listed, filter);
-  const scope = JSON.stringify([projectId, needle, filter, worktree?.path, !!pages]);
+  const scope = JSON.stringify([project.id, needle, filter, worktree?.path, !!pages]);
   const arrivals = useArrivals(visible, scope, active);
   // The agents to filter by: those in the list, in the order first seen.
   const harnesses = [...new Set<Harness>(listed.map((session) => session.harness))];
@@ -114,52 +133,109 @@ export function SessionsPage({
   return (
     <AnimationsPaused value={!active}>
       <View style={styles.page}>
-        <Animated.FlatList
-          itemLayoutAnimation={
-            actions.removing
-              ? LinearTransition.duration(REMOVE_MS)
-              : moving
-                ? LinearTransition.duration(ARRIVE_MS)
-                : undefined
-          }
-          data={arrivals.sessions}
-          // Re-renders the rows when they start or stop moving, so each takes up the transition.
-          extraData={moving}
-          keyExtractor={(session) => session.id}
-          renderItem={renderItem}
-          ItemSeparatorComponent={Divider}
-          ListEmptyComponent={
-            pages ? (
-              <Text style={styles.empty}>
-                {narrowed ? "No matching sessions." : "No sessions yet."}
-              </Text>
-            ) : null
-          }
-          ListFooterComponent={
-            pages?.loadingMore ? <ActivityIndicator style={styles.more} color={colors.muted} /> : null
-          }
-          onScrollBeginDrag={closeOpenRow}
-          onEndReached={pages?.loadMore}
-          onEndReachedThreshold={0.5}
-          initialNumToRender={12}
-          windowSize={7}
-          keyboardDismissMode="interactive"
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={[styles.list, { paddingTop: pageTop, paddingBottom: bottom }]}
-          scrollIndicatorInsets={{ top: pageTop, bottom }}
-          showsVerticalScrollIndicator={false}
-        />
-        <GradualBlur edge="bottom" height={bottom} color={colors.background} />
-        <FileSearchBar
-          value={query}
-          onChange={setQuery}
-          placeholder="Search sessions"
-          accessory={
-            <SessionFilterMenu value={filter} onChange={setFilter} harnesses={harnesses} />
-          }
-        />
+        {empty ? (
+          <ProjectEmptySession
+            project={project}
+            inView={inView}
+            swiping={swiping}
+            onOpen={onOpen}
+          />
+        ) : (
+          <>
+            <Animated.FlatList
+              itemLayoutAnimation={
+                actions.removing
+                  ? LinearTransition.duration(REMOVE_MS)
+                  : moving
+                    ? LinearTransition.duration(ARRIVE_MS)
+                    : undefined
+              }
+              data={arrivals.sessions}
+              // Re-renders the rows when they start or stop moving, so each takes up the transition.
+              extraData={moving}
+              keyExtractor={(session) => session.id}
+              renderItem={renderItem}
+              ItemSeparatorComponent={Divider}
+              ListEmptyComponent={
+                pages ? (
+                  <Text style={styles.empty}>
+                    {narrowed ? "No matching sessions." : "No sessions yet."}
+                  </Text>
+                ) : null
+              }
+              ListFooterComponent={
+                pages?.loadingMore ? (
+                  <ActivityIndicator style={styles.more} color={colors.muted} />
+                ) : null
+              }
+              onScrollBeginDrag={closeOpenRow}
+              onEndReached={pages?.loadMore}
+              onEndReachedThreshold={0.5}
+              initialNumToRender={12}
+              windowSize={7}
+              keyboardDismissMode="interactive"
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={[
+                styles.list,
+                { paddingTop: pageTop, paddingBottom: bottom },
+              ]}
+              scrollIndicatorInsets={{ top: pageTop, bottom }}
+              showsVerticalScrollIndicator={false}
+            />
+            <GradualBlur edge="bottom" height={bottom} color={colors.background} />
+            <FileSearchBar
+              value={query}
+              onChange={onQueryChange}
+              placeholder="Search sessions"
+              // Over the composer, and riding up with it as it grows.
+              offset={composerHeight + 8}
+              accessory={
+                <SessionFilterMenu
+                  value={filter}
+                  onChange={onFilterChange}
+                  harnesses={harnesses}
+                />
+              }
+            />
+          </>
+        )}
       </View>
     </AnimationsPaused>
+  );
+}
+
+/**
+ * A new session's empty screen over the project's background, read here so a
+ * session, which has no empty screen, doesn't load it as it is pushed. Its
+ * sessions at work rest on the composer, a tap away.
+ */
+function ProjectEmptySession({
+  project,
+  inView,
+  swiping,
+  onOpen,
+}: {
+  project: Project;
+  /** In front, on its own page; the working sessions rest only then. */
+  inView: boolean;
+  swiping: SharedValue<boolean>;
+  onOpen: (session: SessionSummary) => void;
+}) {
+  const { background, settings } = useEmptyBackground(project.id);
+  return (
+    <EmptySession
+      project={project}
+      background={background}
+      hasPhoto={!!settings.image}
+      accessory={
+        <LiveSessions
+          projectId={project.id}
+          onOpen={onOpen}
+          inView={inView}
+          swiping={swiping}
+        />
+      }
+    />
   );
 }
 
