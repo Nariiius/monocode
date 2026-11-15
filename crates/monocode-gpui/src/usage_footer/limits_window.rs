@@ -4,11 +4,6 @@ use super::*;
 use crate::limits_dashboard::local_usage;
 use monocode_core::usage_history::{Ledger, ProviderUsage, UsageFilter, UsagePeriod};
 
-/// Asks the shell to open the provider limits tab for this footer's provider.
-pub(crate) struct OpenProviderLimits;
-
-impl gpui::EventEmitter<OpenProviderLimits> for UsageFooter {}
-
 /// The provider, account and model the tab starts on.
 #[derive(Clone)]
 pub(crate) struct Origin {
@@ -89,15 +84,6 @@ impl ProviderLimitsView {
         };
         this.load_ledger(cx);
         this
-    }
-
-    /// Reopening from another chat keeps the tab and moves it to that provider.
-    pub(crate) fn set_origin(&mut self, origin: Origin, cx: &mut Context<Self>) {
-        self.footer = cx.new(|cx| build_footer(&origin, cx));
-        self._footer_observation = cx.observe(&self.footer, |_, _, cx| cx.notify());
-        self.origin = origin;
-        self.load_ledger(cx);
-        cx.notify();
     }
 
     fn load_ledger(&mut self, cx: &mut Context<Self>) {

@@ -13,8 +13,11 @@ use monocode_core::usage::{FetchError, Snapshot};
 use monocode_core::{provider::Kind, usage};
 use std::time::{Duration, Instant};
 mod history;
+#[cfg(test)]
 mod limits_window;
-pub(crate) use limits_window::{OpenProviderLimits, ProviderLimitsView};
+/// Every limits entry now routes to the shared provider/account dashboard.
+pub(crate) struct OpenProviderLimits;
+impl gpui::EventEmitter<OpenProviderLimits> for UsageFooter {}
 mod native;
 mod resets;
 
