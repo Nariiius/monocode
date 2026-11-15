@@ -53,9 +53,22 @@ pub(super) struct Mobile {
     publishing: bool,
     /// Persisted session IDs, which stay stable for paired phones.
     ids: HashMap<i64, String>,
+    /// Forks a phone asked for, waiting for the child's `ForkCreated`.
+    pub(super) forks: HashMap<i64, (HistoryJobResult, bool)>,
+    history_jobs: HashMap<String, GitJob>,
+    /// Native command catalogs a phone asked for, by provider and worktree, for
+    /// a minute: discovery starts a provider process, so it never blocks a poll.
+    pub(super) commands: HashMap<
+        String,
+        (
+            Vec<monocode_core::provider::NativeCommand>,
+            std::time::Instant,
+        ),
+    >,
     /// Sessions whose current turn a phone started: their approvals,
     /// questions and finish are sent to it.
     started: HashSet<i64>,
+    command_loading: HashSet<String>,
     /// The last message of each Mono conversation not open here, by its
     /// session, with the update time it was read at: read again only once
     /// the conversation has changed.
@@ -79,6 +92,8 @@ enum Receipt {
     Pending(String),
     Done(String, Result<Value, String>),
 }
+pub(super) type HistoryJobResult = Arc<Mutex<Option<Result<Value, String>>>>;
+
 struct GitJob {
     signature: String,
     result: Arc<Mutex<Option<Result<Value, String>>>>,
@@ -441,7 +456,7 @@ impl Shell {
             .collect()
     }
 
-    fn publish_mobile_catalog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn publish_mobile_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.mobile.host.clone() else {
             return;
         };
@@ -705,7 +720,7 @@ impl Shell {
             .collect()
     }
 
-    fn mobile_session_id(&mut self, id: i64) -> String {
+    pub(super) fn mobile_session_id(&mut self, id: i64) -> String {
         if let Some(value) = self.mobile.ids.get(&id) {
             return value.clone();
         }
@@ -728,6 +743,8 @@ impl Shell {
             "conversation.read" | "conversation.older" => self.mobile_read(request, cx),
             "models.list" => self.mobile_models(request, cx),
             "accounts.usage" => self.mobile_usage(request, cx),
+            "usage.report" => self.mobile_usage_report(request, cx),
+            "limits.list" => self.mobile_limits(request, cx),
             "mono.document" => self.mobile_document(request, cx),
             "mono.profile" | "mono.update" | "mono.reset" | "mono.delete" | "mono.create" => {
                 self.mobile_mono(request, cx)
@@ -738,10 +755,387 @@ impl Shell {
                 let from = request.params["from"].as_u64().unwrap_or(0) as usize;
                 request.reply(Ok(project::file_highlight(&job, from)));
             }
+            "composer.completions" => self.mobile_completions(request, cx),
+            "session.activity" => self.mobile_activity_read(request, cx),
+            "session.actions" => self.mobile_actions_read(request, cx),
+            "session.fork" | "session.retry" | "session.edit" => {
+                self.mobile_history_action(request, cx)
+            }
             "project.gitAction" => self.mobile_git_action(request, cx),
             method if method.starts_with("project.") => self.mobile_project(request, cx),
             _ => self.mobile_command(request, window, cx),
         }
+    }
+
+    /// Plan, background work and the outgoing queue in one read; `since` makes
+    /// an unchanged poll a single line.
+    fn mobile_activity_read(&mut self, request: Request, cx: &mut Context<Self>) {
+        let id = string(&request.params, "conversationId").unwrap_or_default();
+        let since = string(&request.params, "since");
+        let target = match self.mobile_target(&id, cx) {
+            Ok(target) => target,
+            Err(error) => return request.reply(Err(error)),
+        };
+        let Target::Session(session) = target else {
+            return request.reply(Err("unavailable: Not available in a Mono's chat".into()));
+        };
+        let Some(view) = self.ensure_session(session, cx) else {
+            return request.reply(Err("Session is no longer available".into()));
+        };
+        let (loaded, activity) = view.update(cx, |view, cx| {
+            (view.mobile_ready(), view.mobile_activity(cx))
+        });
+        if !loaded {
+            return request.reply(Ok(json!({"loading": true})));
+        }
+        if since.as_deref() == activity["revision"].as_str() {
+            return request.reply(Ok(
+                json!({"unchanged": true, "revision": activity["revision"]}),
+            ));
+        }
+        request.reply(Ok(activity));
+    }
+
+    /// What the phone may do to this chat's messages, from the live view.
+    fn mobile_actions_read(&mut self, request: Request, cx: &mut Context<Self>) {
+        let id = string(&request.params, "conversationId").unwrap_or_default();
+        let target = match self.mobile_target(&id, cx) {
+            Ok(target) => target,
+            Err(error) => return request.reply(Err(error)),
+        };
+        let Target::Session(session) = target else {
+            return request.reply(Err("unavailable: Not available in a Mono's chat".into()));
+        };
+        let Some(view) = self.ensure_session(session, cx) else {
+            return request.reply(Err("Session is no longer available".into()));
+        };
+        let (ready, actions) = view.update(cx, |view, cx| {
+            (view.mobile_ready(), view.mobile_actions(cx))
+        });
+        if !ready {
+            return request.reply(Ok(json!({"loading": true})));
+        }
+        request.reply(Ok(actions));
+    }
+
+    /// History operations retain their result by device-scoped command ID.
+    /// Polling after a timeout observes the original job instead of repeating it.
+    fn mobile_history_action(&mut self, request: Request, cx: &mut Context<Self>) {
+        let signature = json!([request.method, request.params]).to_string();
+        let result = if let Some(job) = self.mobile.history_jobs.get(&request.command_id) {
+            if job.signature != signature {
+                return request.reply(Err(
+                    "Command ID was already used with different input".into()
+                ));
+            }
+            job.result.clone()
+        } else {
+            if self.mobile.history_jobs.len() >= MAX_RECEIPTS {
+                return request.reply(Err(
+                    "busy: Too many history operations. Reconnect your desktop.".into(),
+                ));
+            }
+            let id = string(&request.params, "conversationId").unwrap_or_default();
+            let target = match self.mobile_target(&id, cx) {
+                Ok(Target::Session(session)) => session,
+                Ok(_) => {
+                    return request
+                        .reply(Err("unavailable: Not available in a Mono's chat".into()));
+                }
+                Err(error) => return request.reply(Err(error)),
+            };
+            let Some(view) = self.ensure_session(target, cx) else {
+                return request.reply(Err("Session is no longer available".into()));
+            };
+            let slot = Arc::new(Mutex::new(None));
+            let outcome = view.update(cx, |view, cx| {
+                if !view.mobile_ready() {
+                    return Err("loading: This session is still opening. Try again shortly.".into());
+                }
+                let actions = view.mobile_actions(cx);
+                if request.params["expectedRevision"] != actions["revision"] {
+                    return Err(
+                        "conflict: Conversation changed. Refresh before trying again.".into(),
+                    );
+                }
+                match request.method.as_str() {
+                    "session.edit" => {
+                        let row = view.mobile_action_row(&request.params, cx)?;
+                        let text = string(&request.params, "text")
+                            .ok_or("invalid: Enter a replacement message")?;
+                        if text.len() > MAX_MESSAGE {
+                            return Err("invalid: Message is too long".into());
+                        }
+                        view.mobile_edit_turn(row, text, cx).map(Some)
+                    }
+                    "session.retry" => view.mobile_retry(cx).map(Some),
+                    _ => {
+                        let from = if request.params.get("messageId").is_some() {
+                            Some(view.mobile_action_row(&request.params, cx)?)
+                        } else {
+                            None
+                        };
+                        view.mobile_fork_request(
+                            from,
+                            request.params["copied"].as_bool().unwrap_or(false),
+                            cx,
+                        )
+                        .map(|()| None)
+                    }
+                }
+            });
+            let receiver = match outcome {
+                Ok(receiver) => receiver,
+                Err(error) => return request.reply(Err(error)),
+            };
+            self.mobile.history_jobs.insert(
+                request.command_id.clone(),
+                GitJob {
+                    signature,
+                    result: slot.clone(),
+                },
+            );
+            {
+                self.mobile
+                    .forks
+                    .insert(target, (slot.clone(), request.method != "session.fork"));
+                let result = slot.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Some(receiver) = receiver {
+                        let outcome = receiver.recv().await.unwrap_or_else(|_| Err("Session closed before the edit finished".into()));
+                        let _ = this.update(cx, |this, cx| {
+                            if !outcome.as_ref().is_ok_and(|(_, branched)| *branched) {
+                                this.mobile.forks.remove(&target);
+                            }
+                            let outcome = outcome.map(|(child, branched)| json!({
+                                "sessionId": this.mobile_session_id(child),
+                                "sourceSessionId": id,
+                                "result": if branched { "branched" } else { "rewound" },
+                            }));
+                            if let Ok(mut result) = result.lock() { *result = Some(outcome); }
+                            this.publish_mobile_catalog(cx);
+                        });
+                    } else {
+                        loop {
+                            cx.background_executor().timer(Duration::from_millis(100)).await;
+                            if result.lock().ok().is_some_and(|r| r.is_some()) { break; }
+                            let stopped = this.update(cx, |this, cx| {
+                                let running = this.sessions.get(&target).is_some_and(|view| view.read(cx).mobile_fork_pending());
+                                if !running { this.mobile.forks.remove(&target); }
+                                !running
+                            }).unwrap_or(true);
+                            if stopped {
+                                if let Ok(mut result) = result.lock() && result.is_none() {
+                                    *result = Some(Err("Conversation could not be copied. Check the desktop and try again.".into()));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }).detach();
+            }
+            slot
+        };
+        cx.spawn(async move |_, cx| {
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(done) = result.lock().ok().and_then(|value| value.clone()) {
+                    return request.reply(done);
+                }
+                if started.elapsed() >= GIT_ACTION_WAIT {
+                    return request.reply(Ok(json!({"pending": true})));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Queue pause, resume and removal from the phone's Activity sheet.
+    fn mobile_queue_command(
+        &mut self,
+        method: &str,
+        params: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let id = string(params, "conversationId").unwrap_or_default();
+        let Target::Session(session) = self.mobile_target(&id, cx)? else {
+            return Err("unavailable: Not available in a Mono's chat".into());
+        };
+        let view = self
+            .ensure_session(session, cx)
+            .ok_or("Session is no longer available")?;
+        let action = method.rsplit('.').next().unwrap_or_default();
+        view.update(cx, |view, cx| view.mobile_queue(action, params, cx))
+    }
+
+    /// Where the phone's composer is typing, and which provider's commands apply:
+    /// a conversation's own worktree, or a project for a new session.
+    fn mobile_completion_context(
+        &self,
+        params: &Value,
+        cx: &App,
+    ) -> Result<(String, Kind), String> {
+        if let Some(id) = string(params, "conversationId") {
+            let Target::Session(session) = self.mobile_target(&id, cx)? else {
+                return Err("unavailable: Not available in a Mono's chat".into());
+            };
+            let summary = self
+                .session_summaries
+                .get(&session)
+                .ok_or("Session is no longer available")?;
+            let cwd = match self.sessions.get(&session) {
+                Some(view) => view.read(cx).execution_cwd().to_owned(),
+                None => locked(&self.store)?
+                    .agent_settings(session)?
+                    .and_then(|settings| settings.worktree_cwd)
+                    .unwrap_or_else(|| summary.cwd.clone()),
+            };
+            return Ok((cwd, Kind::parse(&summary.provider).unwrap_or(Kind::Codex)));
+        }
+        let cwd = self.mobile_project_path(&string(params, "projectId").unwrap_or_default(), cx)?;
+        let (kind, _, _) = self.mobile_defaults(&cwd, cx);
+        let root = project::resolve_root(&PathBuf::from(&cwd), params["worktreePath"].as_str())?;
+        Ok((root.to_string_lossy().into_owned(), kind))
+    }
+
+    /// Slash commands and @mentions for the phone's composer, ranked by the same
+    /// window-free catalog the desktop popover uses. The cursor arrives in UTF-16
+    /// units and leaves the same way so the phone can splice without decoding.
+    fn mobile_completions(&mut self, request: Request, cx: &mut Context<Self>) {
+        use crate::composer_completion::catalog;
+        let params = request.params.clone();
+        let text = params["text"].as_str().unwrap_or_default().to_owned();
+        let cursor = params["cursor"].as_u64().unwrap_or(0) as usize;
+        let limit = params["limit"].as_u64().unwrap_or(40).clamp(1, 60) as usize;
+        let (cwd, provider) = match self.mobile_completion_context(&params, cx) {
+            Ok(context) => context,
+            Err(error) => return request.reply(Err(error)),
+        };
+        let Some(byte) = utf16_to_byte(&text, cursor) else {
+            return request.reply(Err("invalid: The cursor is outside the text".into()));
+        };
+        let Some(token) = monocode_core::composer::token_at(&text, byte) else {
+            return request.reply(Ok(json!({
+                "token": Value::Null,
+                "items": [],
+                "revision": "none",
+                "truncated": false,
+            })));
+        };
+        let start = utf16_len(&text[..token.range.start]);
+        let end = utf16_len(&text[..token.range.end]);
+        let trigger = match token.trigger {
+            monocode_core::composer::Trigger::Mention => "@",
+            monocode_core::composer::Trigger::Skill => "/",
+        };
+        let store = self.store.clone();
+        let cache_key = format!("{}-{cwd}", provider.id());
+        let cached = self
+            .mobile
+            .commands
+            .get(&cache_key)
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60))
+            .map(|(commands, _)| commands.clone());
+        // Only Pi and Omp have a provider-side command catalog to probe.
+        let native = matches!(provider, Kind::Pi | Kind::Omp);
+        let loading = native && cached.is_none();
+        if native && loading && self.mobile.command_loading.insert(cache_key.clone()) {
+            let cwd = cwd.clone();
+            let key = cache_key.clone();
+            let work = cx.background_executor().spawn(async move {
+                let Some(binary) = monocode_core::provider::resolve(provider) else {
+                    return Vec::new();
+                };
+                monocode_core::provider::discover_commands(
+                    monocode_core::provider::Request {
+                        kind: provider,
+                        binary,
+                        cwd: cwd.into(),
+                        prompt: String::new(),
+                        provider_id: None,
+                        model: None,
+                        settings: Default::default(),
+                    },
+                    Default::default(),
+                )
+                .unwrap_or_default()
+            });
+            cx.spawn(async move |this, cx| {
+                let commands = work.await;
+                let _ = this.update(cx, |this, _| {
+                    this.mobile.command_loading.remove(&key);
+                    this.mobile
+                        .commands
+                        .insert(key, (commands, std::time::Instant::now()));
+                });
+            })
+            .detach();
+        }
+        let native_commands = cached.unwrap_or_default();
+        let disabled = cx
+            .try_global::<crate::settings::Preferences>()
+            .map(|prefs| prefs.disabled_skill_paths.clone())
+            .unwrap_or_default();
+        let work = cx.background_executor().spawn(async move {
+            let sessions = crate::runtime::locked(&store)
+                .ok()
+                .and_then(|store| store.sessions().ok())
+                .unwrap_or_default();
+            let notes = crate::runtime::locked(&store)
+                .ok()
+                .and_then(|store| store.list_notes().ok())
+                .unwrap_or_default();
+            let skills =
+                monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
+            let files = monocode_core::files::list_project_files(&cwd).unwrap_or_default();
+            let short_mentions = catalog::short_mentions(&files);
+            let sources = catalog::CompletionSources {
+                provider,
+                skills: skills.clone(),
+                native_commands,
+                notes: notes.clone(),
+                sessions: sessions.clone(),
+                files: files.clone(),
+                short_mentions,
+                phone: true,
+            };
+            let items = catalog::complete(&token, &sources, limit);
+            let truncated = items.len() >= limit;
+            let revision = format!(
+                "{}:{}:{}:{}:{}",
+                files.len(),
+                sessions.len(),
+                skills.len(),
+                notes.len(),
+                token.query
+            );
+            Ok::<_, String>(json!({
+                "token": {
+                    "trigger": trigger,
+                    "query": token.query,
+                    "start": start,
+                    "end": end,
+                },
+                "items": items
+                    .into_iter()
+                    .map(|item| json!({
+                        "kind": item.kind.as_str(),
+                        "label": item.label,
+                        "detail": item.detail,
+                        "insertion": item.typed(),
+                        "mode": item.mode,
+                    }))
+                    .collect::<Vec<_>>(),
+                "revision": revision,
+                "truncated": truncated,
+                "loading": loading,
+            }))
+        });
+        cx.spawn(async move |_, _| request.reply(work.await))
+            .detach();
     }
 
     /// Project reads run on the background executor against a checked root.
@@ -764,6 +1158,16 @@ impl Shell {
                 }
                 "project.files" => project::files(&project::resolve_root(&cwd, worktree)?, &path),
                 "project.file" => project::file(&project::resolve_root(&cwd, worktree)?, &path),
+                "project.preview" => {
+                    project::preview(&project::resolve_root(&cwd, worktree)?, &path)
+                }
+                "project.fileChunk" => project::file_chunk(
+                    &project::resolve_root(&cwd, worktree)?,
+                    &path,
+                    params["offset"].as_u64().unwrap_or(0),
+                    params["length"].as_u64().unwrap_or(0),
+                    params["etag"].as_str().unwrap_or_default(),
+                ),
                 "project.search" => project::search(
                     &project::resolve_root(&cwd, worktree)?,
                     params["query"].as_str().unwrap_or_default(),
@@ -1324,6 +1728,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        if method.starts_with("session.queue.") {
+            return self.mobile_queue_command(method, params, cx);
+        }
         let conversation = string(params, "conversationId").unwrap_or_default();
         let target = self.mobile_target(&conversation, cx)?;
         let reply = json!({"sessionId": conversation});
@@ -1461,6 +1868,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let conversation = string(&request.params, "conversationId").unwrap_or_default();
+        let delivery = request.params["delivery"]
+            .as_str()
+            .unwrap_or("auto")
+            .to_owned();
         let staged = (|| {
             let target = self.mobile_target(&conversation, cx)?;
             let text = message_text(&request.params)?;
@@ -1479,9 +1890,11 @@ impl Shell {
                         let view = this
                             .ensure_session(*id, cx)
                             .ok_or("Session is no longer available")?;
-                        view.update(cx, |v, cx| v.mobile_submit(text, attachments, cx));
+                        let outcome = view.update(cx, |v, cx| {
+                            v.mobile_deliver(text, attachments, &delivery, cx)
+                        })?;
                         this.mobile.started.insert(*id);
-                        Ok(())
+                        Ok(outcome)
                     }
                     Target::Mono(mono) => this
                         .monos
@@ -1497,9 +1910,14 @@ impl Shell {
                                     .collect(),
                                 cx,
                             )
+                            .map(|()| json!({"outcome": "started"}))
                         }),
                 });
-                let result = result.map(|()| json!({"sessionId": conversation}));
+                let result = result.map(|outcome| {
+                    let mut value = outcome;
+                    value["sessionId"] = json!(conversation);
+                    value
+                });
                 this.schedule_mobile_push(cx);
                 finish(this, request, result);
             });
@@ -2137,6 +2555,191 @@ impl Shell {
             .detach();
     }
 
+    /// The desktop's Usage view for the phone: the same ledger query and the
+    /// same API-equivalent rates, with no scan started from the phone.
+    fn mobile_usage_report(&mut self, request: Request, cx: &mut Context<Self>) {
+        use monocode_core::usage_history::{UsageFilter, UsagePeriod};
+        let params = request.params.clone();
+        let period_text = string(&params, "period").unwrap_or_else(|| "all".into());
+        let period = match period_text.as_str() {
+            "today" => UsagePeriod::Today,
+            "7d" => UsagePeriod::Last7Days,
+            "30d" => UsagePeriod::Last30Days,
+            "all" => UsagePeriod::AllTime,
+            other => {
+                return request.reply(Err(format!("unknown: Unknown usage period {other}")));
+            }
+        };
+        let mut filter = UsageFilter::new().period(period);
+        let since = params["since"].as_u64().filter(|value| *value > 0);
+        let until = params["until"].as_u64().filter(|value| *value > 0);
+        if let Some(since) = since {
+            filter = filter.since(since);
+        }
+        if let Some(until) = until {
+            filter = filter.until(until);
+        }
+        if let Some(provider) = string(&params, "provider") {
+            filter = filter.provider(provider);
+        }
+        if let Some(account) = string(&params, "accountId") {
+            filter = filter.account(account);
+        }
+        if let Some(model) = string(&params, "model") {
+            filter = filter.model(model);
+        }
+        if let Some(id) = string(&params, "projectId") {
+            match self.mobile_project_path(&id, cx) {
+                Ok(cwd) => filter = filter.project(cwd),
+                Err(error) => return request.reply(Err(error)),
+            }
+        }
+        if let Err(error) = filter.validate() {
+            return request.reply(Err(format!("invalid: {error}")));
+        }
+        let Some(path) = locked(&self.store)
+            .ok()
+            .map(|store| store.discovery_data_dir().join("usage-history.sqlite"))
+        else {
+            return request.reply(Err("unavailable: Usage history is not ready yet".into()));
+        };
+        if !path.exists() {
+            return request.reply(Err("unavailable: Usage history is not ready yet".into()));
+        }
+        let known: Vec<(String, String, String)> = self
+            .mobile_projects(cx)
+            .into_iter()
+            .map(|path| {
+                let label = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+                (
+                    monocode_core::files::path_key(&path),
+                    label,
+                    project_id(&path),
+                )
+            })
+            .collect();
+        let work = cx.background_executor().spawn(async move {
+            use monocode_core::usage_history::Ledger;
+            let ledger = Ledger::open(&path).map_err(|error| error.to_string())?;
+            let rates = monocode_core::catalog::cached_api_rates();
+            let dashboard = ledger
+                .query_api_dashboard(&filter, &rates)
+                .map_err(|error| error.to_string())?;
+            let options = ledger.filter_options().map_err(|error| error.to_string())?;
+            let imported_at = monocode_core::usage_import::cached_report(&path)
+                .map(|report| report.completed_at_ms);
+            Ok::<_, String>(super::mobile_usage::report(
+                &dashboard,
+                &options,
+                super::mobile_usage::ReportContext {
+                    imported_at,
+                    scanning: false,
+                    period: &period_text,
+                    since,
+                    until,
+                },
+                &known,
+            ))
+        });
+        cx.spawn(async move |_, _| request.reply(work.await))
+            .detach();
+    }
+
+    /// Every provider/account Limits card, as the desktop's Limits screen
+    /// builds them. Only the phone's `refresh` starts quota probes.
+    fn mobile_limits(&mut self, request: Request, cx: &mut Context<Self>) {
+        use monocode_core::usage_history::{Ledger, UsageFilter, UsagePeriod};
+        let Some(center) = crate::accounts::get(cx) else {
+            return request.reply(Ok(super::mobile_usage::limits(
+                &[],
+                false,
+                monocode_core::usage::now_ms(),
+            )));
+        };
+        let refresh = request.params["refresh"] == true;
+        if refresh {
+            center.update(cx, |center, cx| {
+                for kind in Kind::ALL {
+                    let accounts: Vec<String> = if monocode_core::accounts::supports_accounts(kind)
+                    {
+                        center
+                            .book
+                            .list(kind)
+                            .into_iter()
+                            .map(|account| account.id)
+                            .collect()
+                    } else {
+                        vec![monocode_core::accounts::DEFAULT.into()]
+                    };
+                    for id in accounts {
+                        let key = crate::accounts::Key::new(kind, center.profile(&id), None);
+                        center.refresh_visible(key, refresh, cx);
+                    }
+                }
+            });
+        }
+        let show_remaining = self.workspace.preferences.show_remaining_usage;
+        let path = locked(&self.store)
+            .ok()
+            .map(|store| store.discovery_data_dir().join("usage-history.sqlite"));
+        cx.spawn(async move |_, cx| {
+            if refresh {
+                // Wait briefly for probes in flight, then answer with whatever
+                // is known; rows still probing say `fetching`.
+                for _ in 0..25 {
+                    let fetching = cx.update(|cx| {
+                        let center = center.read(cx);
+                        Kind::ALL.into_iter().any(|kind| {
+                            let accounts: Vec<String> =
+                                if monocode_core::accounts::supports_accounts(kind) {
+                                    center
+                                        .book
+                                        .list(kind)
+                                        .into_iter()
+                                        .map(|account| account.id)
+                                        .collect()
+                                } else {
+                                    vec![monocode_core::accounts::DEFAULT.into()]
+                                };
+                            accounts.into_iter().any(|id| {
+                                let key =
+                                    crate::accounts::Key::new(kind, center.profile(&id), None);
+                                center.usage.get(&key).is_some_and(|state| state.fetching)
+                            })
+                        })
+                    });
+                    if !fetching {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                }
+            }
+            let local = match path {
+                Some(path) => cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ledger = Ledger::open(path).ok()?;
+                        ledger
+                            .query_providers(&UsageFilter::new().period(UsagePeriod::Last7Days))
+                            .ok()
+                    })
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let now = monocode_core::usage::now_ms();
+            let result = cx.update(|cx| {
+                let center = center.read(cx);
+                let rows = crate::limits_dashboard::limit_rows(Some(center), &local);
+                super::mobile_usage::limits(&rows, show_remaining, now)
+            });
+            request.reply(Ok(result));
+        })
+        .detach();
+    }
+
     fn mobile_usage(&mut self, request: Request, cx: &mut Context<Self>) {
         let kind = match request.params["provider"].as_str() {
             Some("claude") => Kind::Claude,
@@ -2380,6 +2983,27 @@ fn model_settings(params: &Value) -> HashMap<String, String> {
         .collect()
 }
 
+/// The byte offset a UTF-16 cursor from JavaScript points at, `None` when it
+/// lands inside a surrogate pair.
+fn utf16_to_byte(text: &str, cursor: usize) -> Option<usize> {
+    let mut units = 0;
+    for (offset, ch) in text.char_indices() {
+        if units == cursor {
+            return Some(offset);
+        }
+        units += ch.len_utf16();
+        if units > cursor {
+            return None;
+        }
+    }
+    (units == cursor).then_some(text.len())
+}
+
+/// How many UTF-16 units precede `text`, so the phone can splice by index.
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
 fn mobile_settings_of(settings: &Settings) -> HashMap<String, String> {
     let mut values = settings.model_settings.clone();
     if let Some(effort) = &settings.effort {
@@ -2483,6 +3107,20 @@ fn hidden_providers(prefs: &crate::settings::Preferences, cwd: &str) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_utf16_cursor_converts_to_the_byte_offset_the_composer_reads() {
+        // An emoji and CJK before the token both count as UTF-16 units.
+        let text = "\u{1f600} hi 中文 /pl";
+        let units = utf16_len(text);
+        assert_eq!(units, text.chars().map(char::len_utf16).sum::<usize>());
+        assert_eq!(utf16_to_byte(text, units), Some(text.len()));
+        // The emoji is two units; landing between them is not a character.
+        assert_eq!(utf16_to_byte(text, 0), Some(0));
+        assert_eq!(utf16_to_byte(text, 1), None);
+        assert_eq!(utf16_to_byte(text, 2), Some(4));
+        assert_eq!(utf16_to_byte(text, units + 1), None);
+    }
 
     #[gpui::test]
     fn mobile_catalog_matches_sidebar_visibility_for_saved_and_open_sessions(
