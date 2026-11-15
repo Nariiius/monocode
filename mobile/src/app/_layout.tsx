@@ -1,3 +1,4 @@
+import { DEMO_MODE } from "@/features/connection/demo/config";
 import {
   DarkTheme,
   DefaultTheme,
@@ -15,7 +16,7 @@ import {
 } from "@/features/connection/ConnectionProvider";
 import { WorkspaceGate } from "@/features/connection/WorkspaceGate";
 
-import { SessionNotifications } from "@/features/notifications/SessionNotifications";
+
 import { SessionActivity } from "@/features/sessions/SessionActivity";
 import { SessionFrame } from "@/features/sessions/SessionScreen";
 import { WorkspaceDrawer } from "@/features/workspace/WorkspaceDrawer";
@@ -31,7 +32,8 @@ import { applySavedAppearance } from "@/features/settings/appearance";
 import { modalSheetOptions } from "@/ui/ModalSheet";
 import { useLayoutChanging, useMonoOnlyLayout } from "@/features/settings/monoOnly";
 import { DitherLoading } from "@/ui/DitherLoading";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
+
 import { ScenePagerHost } from "@/ui/ScenePager";
 import {
   paletteFor,
@@ -42,6 +44,10 @@ import {
   type Scheme,
   type ThemeName,
 } from "@/ui/theme";
+
+const SessionNotifications = lazy(async () => ({
+  default: (await import("@/features/notifications/SessionNotifications")).SessionNotifications,
+}));
 
 // Light or dark as set in settings, or as the phone is.
 applySavedAppearance();
@@ -175,7 +181,7 @@ function LinkedWorkspace() {
   if (changing && !covered) setCovered(true);
   return (
     <WorkspaceProvider key={connection.pairing?.desktop.deviceId}>
-      <SessionNotifications />
+      {!DEMO_MODE && <Suspense fallback={null}><SessionNotifications /></Suspense>}
       <SessionActivity />
       <WorkspaceLayout sidebar={!monoOnly}>
         <ScenePagerHost drawer={monoOnly ? undefined : <WorkspaceDrawer />}>
@@ -215,6 +221,7 @@ function LinkedWorkspace() {
                 <Stack.Screen name="mono-new" options={screens.page} />
                 <Stack.Screen name="mono-profile/[monoId]" options={screens.sheet} />
                 <Stack.Screen name="models" options={screens.modal} />
+                <Stack.Screen name="usage" options={screens.modal} />
                 <Stack.Screen name="changes" options={screens.changes} />
               </Stack>
             </SessionFrame>
