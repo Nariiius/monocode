@@ -15,6 +15,7 @@ pub enum Status {
     Running,
     Paused,
     Completed,
+    Cancelled,
     Blocked,
 }
 
@@ -116,7 +117,16 @@ impl Goal {
         self.revision += 1;
     }
 
+    pub fn cancel(&mut self) {
+        self.status = Status::Cancelled;
+        self.reason = Some("Cancelled by you".into());
+        self.revision += 1;
+    }
+
     pub fn resume(&mut self, binding: &Binding) -> Result<(), String> {
+        if self.status == Status::Cancelled {
+            return Err("This goal was cancelled. Start a new objective with /goal.".into());
+        }
         if self.binding.provider != binding.provider {
             return Err(format!(
                 "binding provider mismatch: goal has {}, resume provided {}",
@@ -177,7 +187,19 @@ impl Goal {
             prompt.push('\n');
         }
 
-        prompt.push_str("# Explicit Reporting Contract\n");
+        prompt.push_str("# Monocode-driven execution\n");
+        prompt.push_str("Monocode owns this goal and automatically starts another turn when work remains. No native provider /goal command is needed. Work on the objective now; do not ask the user to send a continuation message.\n");
+        prompt.push_str(&format!(
+            "Run turn {} of {}. Report partial progress when more work remains.\n",
+            self.iterations + 1,
+            self.limit
+        ));
+        if let Some(reason) = &self.reason {
+            prompt.push_str(&format!(
+                "Controller feedback from the previous turn: {reason}\n"
+            ));
+        }
+        prompt.push_str("\n# Explicit Reporting Contract\n");
         prompt.push_str("Execute necessary steps, edits, and commands to achieve the objective.\n");
         prompt.push_str("You must execute actual tests or verification commands and inspect results before reporting completion.\n");
         prompt.push_str("At the very end of your final response, on its own line, you MUST emit a structured report exactly formatted as:\n\n");
@@ -203,6 +225,9 @@ impl Goal {
     }
 
     pub fn settled(&mut self, answer: &str, success: bool) {
+        if self.status == Status::Cancelled {
+            return;
+        }
         self.revision += 1;
         self.iterations += 1;
         self.total_iterations += 1;
@@ -228,6 +253,7 @@ impl Goal {
             .find(|l| !l.is_empty())
             .unwrap_or("");
 
+        self.reason = Some("The previous turn did not provide a valid report for this goal. Continue the objective and finish with the exact reporting contract below; ordinary prose does not mark the goal complete.".into());
         let mut parsed_report: Option<GoalResultReport> = None;
         if let Some(rest) = last_line.strip_prefix("MONOCODE_GOAL_RESULT") {
             if let Ok(report) = serde_json::from_str::<GoalResultReport>(rest.trim()) {
@@ -255,6 +281,7 @@ impl Goal {
                         if clean_evidence.is_empty() {
                             // "complete only with nonempty concrete evidence, unknown/malformed fields never invent completion"
                             self.status = Status::Running;
+                            self.reason = Some("Completion was not accepted because no verification evidence was supplied. Verify the result, then report complete with concrete evidence; otherwise report continue or blocked.".into());
                             self.progress.push(Progress {
                                 text: format!(
                                     "{}: attempted completion without concrete evidence",
@@ -284,6 +311,7 @@ impl Goal {
                     }
                     "continue" => {
                         self.status = Status::Running;
+                        self.reason = None;
                         self.progress.push(Progress {
                             text: progress_text,
                             evidence: clean_evidence,
@@ -479,6 +507,41 @@ impl Drop for Lease {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelled_goal_is_terminal_and_does_not_accept_late_completion() {
+        let mut goal = Goal::create("Test cancellation", sample_binding()).unwrap();
+        goal.cancel();
+        goal.settled("late result", true);
+        assert_eq!(goal.status, Status::Cancelled);
+        assert!(goal.resume(&sample_binding()).is_err());
+    }
+
+    #[test]
+    fn host_driver_repairs_missing_reports_and_demands_completion_evidence() {
+        let mut goal = Goal::create("Finish the work", sample_binding()).unwrap();
+        assert!(goal.prompt().contains("automatically starts another turn"));
+        goal.settled("I inspected the source", true);
+        assert_eq!(goal.status, Status::Running);
+        assert!(goal.prompt().contains("Controller feedback"));
+        assert!(goal.prompt().contains("Run turn 2 of 32"));
+        goal.settled(
+            &format!(
+                "MONOCODE_GOAL_RESULT {}",
+                serde_json::json!({
+                    "goal_id": goal.id, "status": "complete", "progress": "Finished", "evidence": []
+                })
+            ),
+            true,
+        );
+        assert_eq!(goal.status, Status::Running);
+        assert!(goal.prompt().contains("Completion was not accepted"));
+        goal.settled(&format!("MONOCODE_GOAL_RESULT {}", serde_json::json!({
+            "goal_id": goal.id, "status": "continue", "progress": "Running verification", "evidence": []
+        })), true);
+        assert_eq!(goal.status, Status::Running);
+        assert!(goal.reason.is_none());
+    }
+
     #[test]
     fn native_goal_snapshots_accept_authoritative_objectives_only_in_the_same_binding() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
