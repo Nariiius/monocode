@@ -5,6 +5,7 @@ const root = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig({
   root,
+  server: { fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] } },
   // Metro supplies this React Native global when bundling the app.
   define: { __DEV__: false },
   resolve: {
