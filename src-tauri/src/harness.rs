@@ -152,6 +152,20 @@ fn antigravity_args() -> Vec<String> {
     }
 }
 
+/// `agy` serves ACP through its `acp` subcommand (agy 1.5.0+); the standalone
+/// `agy_acp_server.par` is the server itself and takes no subcommand.
+fn is_agy_cli(path: &Path) -> bool {
+    binary_name_eq(path, "agy")
+}
+
+fn antigravity_launch_args(path: &Path) -> Vec<String> {
+    if is_agy_cli(path) {
+        vec!["acp".into()]
+    } else {
+        antigravity_args()
+    }
+}
+
 struct LiveChild {
     cwd: PathBuf,
     stdin: Mutex<ChildStdin>,
@@ -402,8 +416,8 @@ pub fn harness_resolve_configured(
     binary_path: String,
 ) -> Result<ConfiguredBinary, String> {
     resolve_harness_binary_override(&provider, &binary_path).map(|path| ConfiguredBinary {
+        args: (provider == "antigravity").then(|| antigravity_launch_args(&path)),
         path: path.to_string_lossy().into_owned(),
-        args: (provider == "antigravity").then(antigravity_args),
     })
 }
 
@@ -877,16 +891,17 @@ pub fn harness_resolve_devin() -> Result<CursorBinary, String> {
         })
 }
 
-/// Antigravity's ACP server is separate from the interactive agy CLI.
+/// Antigravity speaks ACP through Google's own binaries: the standalone
+/// `agy_acp_server.par` when installed, otherwise `agy acp` (agy 1.5.0+).
 #[tauri::command(async)]
 pub fn harness_resolve_antigravity() -> Result<AntigravityBinary, String> {
     resolve_antigravity()
         .map(|path| AntigravityBinary {
+            args: antigravity_launch_args(&path),
             path: path.to_string_lossy().into_owned(),
-            args: antigravity_args(),
         })
         .ok_or_else(|| {
-            "Antigravity ACP server (agy_acp_server.par) not found. Install Antigravity and run `agy` once in Terminal.".into()
+            "Antigravity CLI not found. Install it from https://antigravity.google, then run `agy` once in Terminal to sign in (agy 1.5.0 or newer is required for `agy acp`).".into()
         })
 }
 
@@ -1811,12 +1826,22 @@ fn is_legacy_orphaned_cursor_acp(args: &str) -> bool {
     args.split_whitespace().any(|part| part == "acp")
 }
 
+/// `agy acp`, but not an interactive `agy` session.
+#[cfg(any(unix, test))]
+fn is_agy_acp_argv(args: &str) -> bool {
+    let mut parts = args.split_whitespace();
+    parts
+        .next()
+        .is_some_and(|exe| Path::new(exe).file_name().is_some_and(|name| name == "agy"))
+        && parts.any(|part| part == "acp")
+}
+
 /// Argv of an agent CLI we spawned — not a shell, tmux, or `npm start`.
 /// Used to decide whose environment is worth opening; the marker still
 /// decides what actually dies.
 #[cfg(any(unix, test))]
 fn looks_like_harness_argv(args: &str) -> bool {
-    if is_legacy_orphaned_cursor_acp(args) {
+    if is_legacy_orphaned_cursor_acp(args) || is_agy_acp_argv(args) {
         return true;
     }
     args.split_whitespace().any(is_harness_argv_token)
@@ -2125,7 +2150,7 @@ fn resolve_harness_binary_override(provider: &str, binary_path: &str) -> Result<
         "omp" => &["omp"],
         "fx" => &["fx"],
         "hermes" => &["hermes"],
-        "antigravity" => &["agy_acp_server.par"],
+        "antigravity" => &["agy_acp_server.par", "agy"],
         "devin" => &["devin"],
         _ => {
             return Err(format!(
@@ -2188,9 +2213,32 @@ fn is_supported_harness_version(version: &str) -> bool {
     })
 }
 
+/// `agy acp` first shipped in agy 1.5.0.
+fn agy_supports_acp(version: &str) -> bool {
+    version.split_whitespace().any(|token| {
+        let token = token.trim_start_matches(['v', 'V']);
+        let mut parts = token.split(['.', '-']).map(|p| p.parse::<u32>());
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_))) if (major, minor) >= (1, 5)
+        )
+    })
+}
+
 fn validate_harness_binary_version(provider: &str, path: &Path) -> Result<(), String> {
     if provider == "antigravity" {
-        return Ok(());
+        if !is_agy_cli(path) {
+            return Ok(());
+        }
+        let version = exec_capture(&path.to_string_lossy(), &["--version".to_string()], None)?;
+        return if agy_supports_acp(&version) {
+            Ok(())
+        } else {
+            Err(
+                "Configured agy is too old for `agy acp`. Update Antigravity to 1.5.0 or newer."
+                    .into(),
+            )
+        };
     }
     let version = exec_capture(&path.to_string_lossy(), &["--version".to_string()], None)?;
     let lower = version.to_ascii_lowercase();
@@ -2535,7 +2583,26 @@ fn resolve_antigravity() -> Option<PathBuf> {
     if let Some(from_shell) = which_via_login_shell("agy_acp_server.par") {
         candidates.push(from_shell);
     }
-    first_binary(candidates)
+    first_binary(candidates).or_else(resolve_agy)
+}
+
+/// `agy` itself, found the way `resolve_codex` finds `codex`: the user's own
+/// shell first, then the usual install directories.
+fn resolve_agy() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(from_shell) = which_via_login_shell("agy") {
+        candidates.push(from_shell);
+    }
+    if let Some(home) = dirs_home().map(PathBuf::from) {
+        candidates.push(home.join(".local/bin/agy"));
+        candidates.push(home.join(".bun/bin/agy"));
+        candidates.push(home.join(".npm-global/bin/agy"));
+        candidates.push(home.join("n/bin/agy"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
+    candidates.push(PathBuf::from("/usr/local/bin/agy"));
+    candidates.push(PathBuf::from("/usr/bin/agy"));
+    first_binary_matching(candidates, is_agy_cli)
 }
 
 fn is_pi_coding_agent(path: &Path) -> bool {
@@ -3603,6 +3670,14 @@ mod tests {
         let decoy = dir.join("codex.sh");
         let antigravity = dir.join("agy_acp_server");
         let antigravity_wrapper = dir.join("agy_acp_server.par");
+        let agy = dir.join("agy");
+        let agy_old = dir.join("agy-old/agy");
+        std::fs::create_dir_all(agy_old.parent().unwrap()).unwrap();
+        std::fs::write(&agy, b"#!/bin/sh\necho '1.5.8'\n").unwrap();
+        std::fs::write(&agy_old, b"#!/bin/sh\necho '1.4.2'\n").unwrap();
+        for path in [&agy, &agy_old] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         for path in [
             &codex,
             &opencode,
@@ -3692,6 +3767,13 @@ mod tests {
         assert_eq!(
             resolve_harness_binary_override("antigravity", &antigravity_wrapper.to_string_lossy()),
             Ok(antigravity_wrapper.clone())
+        );
+        assert_eq!(
+            resolve_harness_binary_override("antigravity", &agy.to_string_lossy()),
+            Ok(agy.clone())
+        );
+        assert!(
+            resolve_harness_binary_override("antigravity", &agy_old.to_string_lossy()).is_err()
         );
 
         std::fs::remove_dir_all(dir).unwrap();
@@ -3986,6 +4068,38 @@ mod tests {
         ));
         assert!(!looks_like_harness_argv("agy --help"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agy_cli_launches_through_the_acp_subcommand() {
+        assert_eq!(
+            antigravity_launch_args(Path::new("/home/user/.local/bin/agy")),
+            vec!["acp"]
+        );
+        assert_eq!(
+            antigravity_launch_args(Path::new("/x/agy_acp_server.par")),
+            antigravity_args()
+        );
+        assert!(!is_agy_cli(Path::new("/x/agy.1794566683755865000.old")));
+    }
+
+    #[test]
+    fn agy_acp_needs_agy_1_5_or_newer() {
+        assert!(agy_supports_acp("1.5.0"));
+        assert!(agy_supports_acp("agy 1.5.8\n"));
+        assert!(agy_supports_acp("v1.6.0-rc1"));
+        assert!(agy_supports_acp("2.0.0"));
+        assert!(!agy_supports_acp("1.4.9"));
+        assert!(!agy_supports_acp("not a version"));
+    }
+
+    #[test]
+    fn orphan_matcher_accepts_agy_acp_but_not_interactive_agy() {
+        assert!(looks_like_harness_argv("/home/u/.local/bin/agy acp"));
+        assert!(looks_like_harness_argv("agy --add-dir /x acp"));
+        assert!(!looks_like_harness_argv("/home/u/.local/bin/agy"));
+        assert!(!looks_like_harness_argv("agy --help"));
+        assert!(!looks_like_harness_argv("/bin/zsh -c echo acp"));
     }
 
     #[test]
