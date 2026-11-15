@@ -197,20 +197,20 @@ export function useScenePager(
   useAnimatedReaction(
     () => target.get(),
     (next, previous) => {
-      if (active && previous !== null && next !== previous) scheduleOnRN(onPageChange, next);
+      if (focused && active && previous !== null && next !== previous) scheduleOnRN(onPageChange, next);
     },
   );
 
   // A swipe has already set the target and is springing there with the
   // finger's velocity; only a change from React (a tap) starts a new animation.
   useEffect(() => {
-    if (!active) return;
+    if (!focused || !active) return;
     // Later pages have no composer, so the keyboard goes with the first.
     if (page !== 0) Keyboard.dismiss();
     if (target.get() === page) return;
     target.set(page);
     progress.set(withSpring(page, SPRING));
-  }, [active, page, target, progress]);
+  }, [focused, active, page, target, progress]);
 
   return progress;
 }
