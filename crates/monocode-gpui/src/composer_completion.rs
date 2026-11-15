@@ -1,5 +1,6 @@
 //! The slash/@ layer lives beside Input, so typing never rebuilds the transcript
 //! or shell. Its popover keeps native text/IME focus in the composer.
+pub(crate) mod catalog;
 use crate::{
     conversation::git_actions::GitAction,
     input,
@@ -56,6 +57,8 @@ impl Choice {
                 return (
                     if self.insertion.starts_with("@note/") {
                         "note"
+                    } else if self.insertion.starts_with("@session/") {
+                        "message-square"
                     } else {
                         "sparkles"
                     },
@@ -75,6 +78,7 @@ pub(crate) struct Completion {
     input: Entity<input::Input>,
     store: Option<crate::runtime::Database>,
     notes: Vec<monocode_core::notes::Note>,
+    sessions: Vec<monocode_core::store::Session>,
     cwd: String,
     token: Option<Token>,
     dismissed: Option<Token>,
@@ -107,28 +111,6 @@ pub(crate) struct Completion {
     _observe: Subscription,
 }
 impl EventEmitter<ModePicked> for Completion {}
-/// Composer.tsx's `buildMentionIndex`: a name is a label only when it is
-/// unique and needs no quoting.
-fn short_mentions(files: &[ProjectFile]) -> std::collections::HashMap<String, String> {
-    let mut counts = std::collections::HashMap::<&str, usize>::new();
-    for file in files {
-        *counts.entry(file.name.as_str()).or_default() += 1;
-    }
-    files
-        .iter()
-        .filter(|file| {
-            file.name != file.relative
-                && counts[file.name.as_str()] == 1
-                && !file.name.chars().any(char::is_whitespace)
-        })
-        .map(|file| {
-            (
-                composer::mention_text(&file.name),
-                composer::mention_text(&file.relative),
-            )
-        })
-        .collect()
-}
 impl Drop for Completion {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -142,6 +124,7 @@ impl Completion {
             input,
             store: None,
             notes: Vec::new(),
+            sessions: Vec::new(),
             cwd,
             token: None,
             dismissed: None,
@@ -160,6 +143,7 @@ impl Completion {
                 "/orchestrator",
                 "/compact",
                 "/retry",
+                "/goal",
                 "/mcp",
                 "/btw",
                 "/stage",
@@ -199,6 +183,11 @@ impl Completion {
     pub(crate) fn container_probe(&self) -> impl IntoElement {
         self.container_anchor.layout_probe()
     }
+    pub(crate) fn composer_contains(&self, point: gpui::Point<gpui::Pixels>) -> bool {
+        self.composer_anchor
+            .get()
+            .is_some_and(|bounds| bounds.contains(&point))
+    }
     pub(crate) fn composer_probe(&self) -> impl IntoElement {
         // Include the composer's 1px border instead of measuring its padded
         // text area, so the menu's edges align with the whole input box.
@@ -224,12 +213,14 @@ impl Completion {
         self.files.clear();
         self.short_mentions.clear();
         self.notes.clear();
+        self.sessions.clear();
         self.known = [
             "/plan",
             "/operator",
             "/orchestrator",
             "/compact",
             "/retry",
+            "/goal",
             "/mcp",
             "/btw",
             "/stage",
@@ -321,6 +312,12 @@ impl Completion {
             .and_then(|store| crate::runtime::locked(store).ok())
             .and_then(|store| store.apply_notes_to_turn(&text).ok())
             .unwrap_or(text);
+        let text = self
+            .store
+            .as_ref()
+            .and_then(|store| crate::runtime::locked(store).ok())
+            .map(|store| composer::session_context(&store, &text))
+            .unwrap_or(text);
         let servers = self
             .selected_mcp
             .iter()
@@ -361,14 +358,9 @@ impl Completion {
         }
     }
     /// The bare file name when no other project file shares it.
+    #[cfg(test)]
     fn mention_label(&self, file: &ProjectFile) -> String {
-        let full = composer::mention_text(&file.relative);
-        let short = composer::mention_text(&file.name);
-        if self.short_mentions.get(&short) == Some(&full) {
-            short
-        } else {
-            full
-        }
+        catalog::mention_label(&self.short_mentions, file)
     }
     /// Short `@name` labels back to the project-relative paths the prompt
     /// resolves.
@@ -505,6 +497,14 @@ impl Completion {
         let disabled = self.disabled_paths.clone();
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
+            let sessions = store
+                .as_ref()
+                .and_then(|s| {
+                    crate::runtime::locked(s)
+                        .ok()
+                        .and_then(|s| s.sessions().ok())
+                })
+                .unwrap_or_default();
             let notes = store
                 .and_then(|s| {
                     crate::runtime::locked(&s)
@@ -517,10 +517,10 @@ impl Completion {
             let files =
                 monocode_core::files::list_project_files_sync_cancellable(&cwd, Some(&cancel));
             let mcp = monocode_core::mcp::mcp_discover(cwd).unwrap_or_default();
-            (skills, files, notes, mcp)
+            (skills, files, notes, mcp, sessions)
         });
         cx.spawn(async move |this, cx| {
-            let (skills, files, notes, mcp) = work.await;
+            let (skills, files, notes, mcp, sessions) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -530,17 +530,45 @@ impl Completion {
                 this.skills = skills;
                 this.mcp = mcp;
                 this.notes = notes;
+                this.sessions = sessions;
                 match files {
-                    Ok(files) => this.files = files,
+                    Ok(mut files) => {
+                        let mut folders = std::collections::BTreeSet::new();
+                        for file in &files {
+                            let mut parent = std::path::Path::new(&file.relative).parent();
+                            while let Some(path) = parent.filter(|p| !p.as_os_str().is_empty()) {
+                                folders.insert(path.to_string_lossy().to_string());
+                                parent = path.parent();
+                            }
+                        }
+                        files.extend(folders.into_iter().map(|relative| {
+                            ProjectFile {
+                                name: format!(
+                                    "{}/",
+                                    std::path::Path::new(&relative)
+                                        .file_name()
+                                        .unwrap()
+                                        .to_string_lossy()
+                                ),
+                                path: std::path::Path::new(&this.cwd)
+                                    .join(&relative)
+                                    .to_string_lossy()
+                                    .to_string(),
+                                relative: format!("{relative}/"),
+                            }
+                        }));
+                        this.files = files;
+                    }
                     Err(error) => this.error = Some(error),
                 }
-                this.short_mentions = short_mentions(&this.files);
+                this.short_mentions = catalog::short_mentions(&this.files);
                 this.known = [
                     "/plan",
                     "/operator",
                     "/orchestrator",
                     "/compact",
                     "/retry",
+                    "/goal",
                     "/mcp",
                     "/btw",
                     "/stage",
@@ -562,6 +590,7 @@ impl Completion {
                         .map(|f| composer::mention_text(&f.relative)),
                 )
                 .chain(this.short_mentions.keys().cloned())
+                .chain(this.sessions.iter().map(|s| format!("@session/{}", s.id)))
                 .chain(this.notes.iter().map(|n| format!("@note/{}", n.slug)))
                 .collect();
                 this.highlight(cx);
@@ -613,234 +642,34 @@ impl Completion {
                     server: Some(server),
                 })
                 .collect();
-        } else if token.trigger == Trigger::Mention {
-            self.choices = composer::rank_files(&self.files, &token.query, 60)
-                .into_iter()
-                .map(|file| Choice {
-                    label: file.name.clone(),
-                    detail: file.relative.clone(),
-                    insertion: self.mention_label(file),
-                    builtin: None,
-                    mode: None,
-                    file: true,
-                    server: None,
-                })
-                .collect();
-            let query = token
-                .query
-                .strip_prefix("note/")
-                .unwrap_or(&token.query)
-                .trim_end_matches('/');
-            let mut notes: Vec<_> = self
-                .notes
-                .iter()
-                .filter_map(|note| {
-                    let title = composer::score(query, &note.title).map(|score| score + 400);
-                    let slug = composer::score(query, &note.slug);
-                    let tag = note
-                        .tags
-                        .iter()
-                        .filter_map(|tag| composer::score(query.trim_start_matches('#'), tag))
-                        .max()
-                        .map(|score| score + 200);
-                    title.or(slug).or(tag).map(|score| (score, note))
-                })
-                .collect();
-            notes.sort_by(|(a_score, a), (b_score, b)| {
-                b_score.cmp(a_score).then(b.updated_at.cmp(&a.updated_at))
-            });
-            if token.query.starts_with("note/") {
-                self.choices.clear();
-            }
-            self.choices
-                .extend(notes.into_iter().take(8).map(|(_, note)| Choice {
-                    label: note.title.clone(),
-                    detail: format!("note/{}", note.slug),
-                    insertion: format!("@note/{}", note.slug),
-                    builtin: None,
-                    mode: None,
-                    file: false,
-                    server: None,
-                }));
         } else {
-            let mut choices = Vec::new();
-            for (order, (id, label, detail)) in [
-                (
-                    "draft",
-                    "Draft",
-                    "Save this message without starting the agent",
-                ),
-                (
-                    "orchestrator",
-                    "Orchestrator",
-                    "Plan and coordinate agent work",
-                ),
-                (
-                    "operator",
-                    "Operator",
-                    "Give this thread access to MonoCode",
-                ),
-                ("plan", "Plan mode", "Review a plan before building"),
-                (
-                    "btw",
-                    "Side question",
-                    "Ask a read-only side question about the current turn",
-                ),
-                (
-                    "compact",
-                    "Compact context",
-                    "Summarize older conversation context to free space",
-                ),
-                (
-                    "retry",
-                    "Retry last turn",
-                    "Resume the last request after an error",
-                ),
-                (
-                    "add-to-folder",
-                    "Add to folder",
-                    "Place this session in an existing or new sidebar folder",
-                ),
-                ("mcp", "MCP server", "Find an MCP server for this message"),
-                ("stage", "Stage", "Stage only this session's changes"),
-                (
-                    "commit",
-                    "Commit",
-                    "Stage and commit this session's changes",
-                ),
-                (
-                    "visualize",
-                    "Visualize",
-                    "Create an inline visual of this topic or a specific request",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if matches!(id, "stage" | "commit") && self.has_user_command(id) {
-                    continue;
-                }
-                if id == "btw"
-                    && matches!(
-                        self.provider,
-                        monocode_core::provider::Kind::Fx
-                            | monocode_core::provider::Kind::Hermes
-                            | monocode_core::provider::Kind::Antigravity
-                    )
-                {
-                    continue;
-                }
-                if let Some(score) = composer::score(&token.query, &format!("{id} {label}")) {
-                    // Only the bare slash menu uses the fixed command order.
-                    let priority = if token.query.is_empty() {
-                        100 - order as i64
-                    } else {
-                        100
-                    };
-                    choices.push((
-                        score + priority,
-                        Choice {
-                            label: label.into(),
-                            detail: detail.into(),
-                            insertion: format!("/{id}"),
-                            builtin: Some(id),
-                            mode: (!matches!(
-                                id,
-                                "compact" | "retry" | "btw" | "stage" | "commit" | "visualize"
-                            ))
-                            .then_some(id),
-                            file: false,
-                            server: None,
-                        },
-                    ));
-                }
-            }
-            for command in &self.native_commands {
-                if let Some(score) = composer::score(
-                    &token.query,
-                    &format!(
-                        "{} {} {}",
-                        command.invocation,
-                        command.description,
-                        command.aliases.join(" ")
-                    ),
-                ) {
-                    choices.push((
-                        score,
-                        Choice {
-                            label: command.invocation.trim_start_matches('/').into(),
-                            detail: {
-                                let hint = command.input_hint.clone().unwrap_or_else(|| {
-                                    command
-                                        .subcommands
-                                        .iter()
-                                        .map(|subcommand| {
-                                            subcommand.usage.as_deref().unwrap_or(&subcommand.name)
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(" · ")
-                                });
-                                [command.description.clone(), hint]
-                                    .into_iter()
-                                    .filter(|part| !part.is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join(" · ")
-                            },
-                            insertion: format!("/{}", command.invocation),
-                            builtin: None,
-                            mode: None,
-                            file: false,
-                            server: None,
-                        },
-                    ));
-                }
-            }
-            for skill in &self.skills {
-                if matches!(
-                    skill.name.as_str(),
-                    "plan"
-                        | "compact"
-                        | "retry"
-                        | "mcp"
-                        | "operator"
-                        | "orchestrator"
-                        | "add-to-folder"
-                        | "draft"
-                        | "btw"
-                        | "mono"
-                        | "monocode"
-                ) {
-                    continue;
-                }
-                if let Some(score) = composer::score(
-                    &token.query,
-                    &format!("{} {}", skill.name, skill.description),
-                ) {
-                    choices.push((
-                        score,
-                        Choice {
-                            label: skill.name.trim_start_matches('/').into(),
-                            detail: if skill.description.is_empty() {
-                                format!("{} · {}", skill.scope, skill.source)
-                            } else {
-                                skill.description.clone()
-                            },
-                            insertion: format!("/{}", skill.name),
-                            builtin: None,
-                            mode: None,
-                            file: false,
-                            server: None,
-                        },
-                    ));
-                }
-            }
-            choices.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.label.cmp(&y.label)));
+            let sources = catalog::CompletionSources {
+                provider: self.provider,
+                skills: self.skills.clone(),
+                native_commands: self.native_commands.clone(),
+                notes: self.notes.clone(),
+                sessions: self.sessions.clone(),
+                files: self.files.clone(),
+                short_mentions: self.short_mentions.clone(),
+                phone: false,
+            };
             let limit = if self.native_commands.is_empty() {
                 60
             } else {
                 usize::MAX
             };
-            self.choices = choices.into_iter().take(limit).map(|(_, c)| c).collect();
+            self.choices = catalog::complete(token, &sources, limit)
+                .into_iter()
+                .map(|item| Choice {
+                    label: item.label,
+                    detail: item.detail,
+                    insertion: item.insertion,
+                    builtin: item.builtin,
+                    mode: item.mode,
+                    file: item.file,
+                    server: None,
+                })
+                .collect();
         }
         self.active = self.active.min(self.choices.len().saturating_sub(1));
         self.scroll.scroll_to_item(self.active);
@@ -997,7 +826,7 @@ impl Render for Completion {
                                 .child(if choice.file {
                                     crate::file_icons::file_type_icon(
                                         &choice.label,
-                                        false,
+                                        choice.detail.ends_with('/'),
                                         false,
                                         16.,
                                     )
@@ -1178,6 +1007,30 @@ mod tests {
         window
     }
     #[gpui::test]
+    fn session_picker_searches_titles_and_inserts_stable_ids(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                let store =
+                    monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+                let mut session = store.create("codex", "/fixture").unwrap();
+                session.title = "Database migration".into();
+                view.sessions = vec![session.clone()];
+                view.input.update(cx, |input, cx| {
+                    input.set_text("@session/migration".into(), cx)
+                });
+                view.sync(cx);
+                assert_eq!(view.choices.len(), 1);
+                assert_eq!(view.choices[0].label, "Database migration");
+                assert_eq!(
+                    view.choices[0].insertion,
+                    format!("@session/{}", session.id)
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn bare_slash_prioritizes_local_modes_and_typing_filters_skills(cx: &mut TestAppContext) {
         let window = window(cx);
         window
@@ -1209,6 +1062,7 @@ mod tests {
                         "/plan",
                         "/btw",
                         "/compact",
+                        "/goal",
                         "/retry",
                         "/add-to-folder",
                         "/mcp",
@@ -1457,7 +1311,7 @@ mod tests {
                     file("src/mod.rs"),
                     file("lib/mod.rs"),
                 ];
-                v.short_mentions = short_mentions(&v.files);
+                v.short_mentions = catalog::short_mentions(&v.files);
                 v.input.update(cx, |i, cx| {
                     i.set_text("@READ".into(), cx);
                     i.select_range(5..5, cx);
