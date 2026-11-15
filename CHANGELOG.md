@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The iPhone workspace has a sessions home with search and a pinned composer,
+  a Files tab with structured and media previews, and Usage with provider limits.
+- Desktop-backed mobile slash commands, file mentions, message editing,
+  conversation forks, failed-turn retry, Queue/Steer and session Activity.
+
+### Fixed
+
+- Mobile preview downloads preserve UTF-8 across chunks, reject changed content,
+  and discard cancelled transfers. Limits use stable provider-account IDs.
+
+
 ## [0.16.0] - 2026-10-19
 
 ### Added

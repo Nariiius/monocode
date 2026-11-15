@@ -67,3 +67,31 @@ npm run lint
 ```
 
 The desktop app at the repository root remains a separate npm project.
+
+
+## Local UI demo
+
+Set `EXPO_PUBLIC_DEMO_MODE=1` for both prebuild and Metro to review sample
+projects, recent sessions, transcripts, file changes and model choices without
+pairing a desktop. The config gives this build the separate **Monocode Demo**
+name and `dev.usemono.mobile.demo` iOS bundle identifier.
+
+The demo uses local data and canned replies; it never connects to a desktop or
+model. It is disabled in release JavaScript bundles. Normal builds without the
+flag keep the existing pairing flow. To start Metro for an installed demo build:
+
+```sh
+EXPO_PUBLIC_DEMO_MODE=1 npm start -- --dev-client
+```
+
+
+The redesign adds native PDF, video and HTML preview dependencies. Rebuild the
+native client after updating dependencies; an older installed client cannot load
+these modules or the new iOS message-action flag through JavaScript alone. The
+native transcript and JavaScript fallback both expose guarded edit/fork actions;
+retry is available for eligible failed turns through the session menu.
+
+Run `npx vitest run` alongside typecheck and lint. The Vitest configuration allows
+only the repository parent needed for `tests/mobile/` protocol round trips.
+Current acceptance evidence and pending device checks are recorded in
+[`docs/mobile-redesign/STATUS.md`](../docs/mobile-redesign/STATUS.md).
