@@ -42,6 +42,7 @@ import { FileOpener } from "./Markdown";
 import { SessionErrorSheet } from "./SessionErrorSheet";
 import { useJumpToEnd, useSessionLayout } from "./SessionScreen";
 import type { TranscriptAgent } from "./TranscriptTurn";
+import { useSessionMessageActions } from "./SessionMessageActions";
 import { MessageActionsSheet, type HeldMessage } from "./MessageActionsSheet";
 import { TurnMetricsSheet } from "./TurnMetricsSheet";
 import { useReportSessionError, type SessionErrorNotice } from "./sessionError";
@@ -123,6 +124,7 @@ export function NativeTranscript({
   const [held, setHeld] = useState<HeldMessage | null>(null);
   const [reactions, react] = useReactions(conversationId);
   const messageActions = use(MonoMessageActions);
+  const sessionMessageActions = useSessionMessageActions();
   const configuration = useMemo(
     () =>
       pairing
@@ -164,6 +166,7 @@ export function NativeTranscript({
         rail: colors.rail,
         agent: agent?.name ?? "",
         reactions,
+        messageActions: !!sessionMessageActions,
         // The mascot drawn beside a working Mono's status.
         agentRects: agent
           ? (() => {
@@ -184,7 +187,7 @@ export function NativeTranscript({
         pixelRatio,
         collapsed,
       }),
-    [colors, scheme, ink, agent, reactions, openFile, fontScale, pixelRatio, collapsed],
+    [colors, scheme, ink, agent, reactions, openFile, fontScale, pixelRatio, collapsed, sessionMessageActions],
   );
   const showError = useCallback((value: SessionErrorNotice) => {
     Keyboard.dismiss();
@@ -214,7 +217,9 @@ export function NativeTranscript({
           .then(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light))
           .catch(() => {});
       } else if (action.type === "message" && action.text) {
-        setHeld({ text: action.text, role: action.role ?? "agent", id: action.id ?? "" });
+        const message = { text: action.text, role: action.role ?? "agent", id: action.id ?? "" };
+        if (sessionMessageActions && !agent) sessionMessageActions(message);
+        else setHeld(message);
       } else if (action.type === "choice" && action.text) {
         choose?.(action.text);
       } else if (action.type === "document" && action.documentId) {
@@ -228,7 +233,7 @@ export function NativeTranscript({
           void Linking.openURL(action.url).catch(() => {});
       }
     },
-    [choose, openFile, openSession, showError],
+    [choose, openFile, openSession, showError, agent, sessionMessageActions],
   );
   useEffect(() => {
     if (!jump || !focused) return;

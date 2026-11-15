@@ -27,6 +27,7 @@ import {
   formatWorkingDuration,
   hasTurnMetrics,
 } from "./transcriptFormat";
+import { useSessionMessageActions } from "./SessionMessageActions";
 import { TurnMetricsSheet } from "./TurnMetricsSheet";
 
 /** Who a Mono's turns are by, in place of the model and provider mark. */
@@ -70,6 +71,7 @@ export const TranscriptTurn = memo(function TranscriptTurn({
   onError: (notice: SessionErrorNotice) => void;
 }) {
   const styles = useStyles();
+  const messageActions = useSessionMessageActions();
   return (
     <View>
       {turn.stampAt != null ? <DaySeparator at={turn.stampAt} /> : null}
@@ -92,8 +94,10 @@ export const TranscriptTurn = memo(function TranscriptTurn({
             );
           case "text":
             return (
-              <View
+              <Pressable
                 key={item.id}
+                onLongPress={messageActions ? () => messageActions({ id: item.id, text: item.text, role: "agent" }) : undefined}
+                accessibilityLabel="Answer. Long press for message actions"
                 style={[
                   styles.reply,
                   previous && previous.type !== "user" && previous.type !== "text"
@@ -102,7 +106,7 @@ export const TranscriptTurn = memo(function TranscriptTurn({
                 ]}
               >
                 <Reply text={item.text} streaming={!!item.streaming} />
-              </View>
+              </Pressable>
             );
           case "sessions":
             return <LaunchedSessions key={item.id} sessions={item.sessions} />;
@@ -262,6 +266,7 @@ function UserMessage({
   mono: boolean;
 }) {
   const styles = useStyles();
+  const messageActions = useSessionMessageActions();
   const [singleLine, setSingleLine] = useState(false);
   const [overflows, setOverflows] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -294,7 +299,8 @@ function UserMessage({
         {item.text ? (
           <Text
             style={styles.userText}
-            selectable
+            selectable={!messageActions}
+            onLongPress={messageActions ? () => messageActions({ id: item.id, text: item.text, role: "user" }) : undefined}
             numberOfLines={expanded ? undefined : 4}
             onTextLayout={(event) => {
               const lines = event.nativeEvent.lines.length;
