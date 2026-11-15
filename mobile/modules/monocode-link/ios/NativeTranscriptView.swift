@@ -243,6 +243,7 @@ final class NativeTranscriptView: ExpoView, UIScrollViewDelegate, UIGestureRecog
     style.fileLinks = input["fileLinks"] as? Bool ?? false
     style.stroke = input["stroke"] as? String ?? style.stroke
     style.surfaceRaised = input["surfaceRaised"] as? String ?? style.surfaceRaised
+    style.messageActions = input["messageActions"] as? Bool ?? false
     style.reactions = input["reactions"] as? [String: String] ?? [:]
     if let rects = input["agentRects"],
       let data = try? JSONSerialization.data(withJSONObject: rects)
@@ -1036,7 +1037,7 @@ final class NativeTranscriptView: ExpoView, UIScrollViewDelegate, UIGestureRecog
     guard !text.isEmpty, active else { return }
     let kind = held
     held = nil
-    if !style.agent.isEmpty {
+    if !style.agent.isEmpty || style.messageActions {
       UIImpactFeedbackGenerator(style: .medium).impactOccurred()
       onAction([
         "type": "message", "text": text, "role": kind?.kind == "user" ? "user" : "agent",
