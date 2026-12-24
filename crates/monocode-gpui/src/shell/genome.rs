@@ -36,7 +36,7 @@ impl GenomeView {
 
     /// (Re)scan `root` in the background, labelled by generation so a stale
     /// result never overwrites a newer scan.
-    pub(crate) fn refresh(&mut self, root: String, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, root: String, active: Vec<String>, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
         self.state = State::Loading;
@@ -44,7 +44,12 @@ impl GenomeView {
         let work = cx.background_executor().spawn(async move {
             let path = PathBuf::from(&root);
             let genome = monocode_core::genome::scan(&path, &ScanOptions::default())?;
-            let changed = monocode_core::genome::working_tree_changed(&path);
+            let mut changed = monocode_core::genome::working_tree_changed(&path);
+            for path in active {
+                if !changed.contains(&path) {
+                    changed.push(path);
+                }
+            }
             Ok::<_, String>((genome, changed))
         });
         cx.spawn(async move |this, cx| {

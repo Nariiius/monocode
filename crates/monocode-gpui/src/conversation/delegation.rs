@@ -389,6 +389,21 @@ impl Conversation {
 
     /// Everything in this conversation currently waiting on the human,
     /// for the shell's cross-session Needs You queue (FR-019).
+    /// Files this session edited, relative to its execution cwd when
+    /// possible — the active set for the Genome panel's hot-files ranking.
+    pub(crate) fn touched_files(&self) -> Vec<String> {
+        let cwd = std::path::Path::new(self.execution_cwd());
+        self.session_edits
+            .iter()
+            .filter_map(|path| {
+                std::path::Path::new(path)
+                    .strip_prefix(cwd)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            })
+            .collect()
+    }
+
     pub(crate) fn attention_items(&self) -> Vec<monocode_core::resilience::AttentionItem> {
         use monocode_core::resilience::{AttentionItem, AttentionKind};
         let mut out = Vec::new();

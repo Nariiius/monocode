@@ -921,8 +921,14 @@ impl Shell {
             self.genome = Some(view);
         }
         let project = self.workspace.project.clone();
+        let active: Vec<String> = self
+            .workspace
+            .active
+            .and_then(|id| self.sessions.get(&id))
+            .map(|conv| conv.read(cx).touched_files())
+            .unwrap_or_default();
         if let Some(view) = &self.genome {
-            view.update(cx, |view, cx| view.refresh(project, cx));
+            view.update(cx, |view, cx| view.refresh(project, active, cx));
         }
     }
 

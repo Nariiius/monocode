@@ -4,8 +4,8 @@
 //! plan marks safe_to_remove (clean + fully merged), one explicit click
 //! each. Dev servers spawn only from an explicit Run click.
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
+    div, px, App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled,
 };
 use monocode_core::{devserver::Recipe, worktree_cleanup::WorktreeReport};
 use std::{path::PathBuf, process::Child, time::Duration};
@@ -158,17 +158,19 @@ impl ProjectView {
                 cx.spawn(async move |this, cx| {
                     let url = waiting.await;
                     let _ = this.update(cx, |this, cx| {
-                        if let State::Ready { server, .. } = &mut this.state {
-                            if let Some(server) = server {
-                                match url {
-                                    Some(url) => {
-                                        server.url = Some(url);
-                                        server.status = "running".into();
-                                    }
-                                    None => {
-                                        server.status =
-                                            "no URL detected (check the recipe output)".into()
-                                    }
+                        if let State::Ready {
+                            server: Some(server),
+                            ..
+                        } = &mut this.state
+                        {
+                            match url {
+                                Some(url) => {
+                                    server.url = Some(url);
+                                    server.status = "running".into();
+                                }
+                                None => {
+                                    server.status =
+                                        "no URL detected (check the recipe output)".into()
                                 }
                             }
                         }
