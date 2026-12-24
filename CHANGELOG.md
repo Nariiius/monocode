@@ -33,6 +33,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   idempotency key, transient failures use bounded 10s→30s→2m→10m backoff,
   and a cross-session attention (Needs You) queue aggregates approvals,
   questions, blocked, rate-limited, failed, and finished work.
+- Delegation follow-ups and visibility: `steer_task` forwards a message to a
+  running delegate worker; workers stream live progress and their transcripts
+  are viewable from Needs You (Running → Finished/Failed in place); an Agent
+  activity section aggregates who asked/reviewed/delegated to whom.
+- Delegation presets: named worker/reviewer defaults (`preset` on
+  delegate/review calls; builtins plus `.monocode/delegation-presets.json`),
+  with explicit request fields always winning and pinned-model validation
+  unchanged.
+- Paced backlog: queue small tasks under one subscription cap with bounded
+  concurrency, priority order, rate-limit pausing, and JSON persistence;
+  runnable from the Project panel (`Run next`) and CLI-backed core.
+- Conversation export: `/export` composer command writes redacted Markdown
+  and a versioned JSON bundle to `.monocode/exports/`.
+- Line blame: `monocode-gpui blame <file>` and per-file Blame expansion in
+  the Genome panel (author, date, commit, summary per line).
+- External-session conflict warnings: a bound CLI transcript that changed
+  on disk after this session's last turn raises a blocked Needs You item
+  before histories can silently diverge.
+- Failed turns are classified in Needs You (hard-stop never-auto-retry,
+  rate-limit wake time, transient note); resume-at-reset wakes now use the
+  resilience planner's jittered schedule on desktop, mobile, and backlog.
+- Opt-in account auto-switch at provider limits (Settings → Providers,
+  off by default) moves the session to the next non-exhausted account of
+  the same provider.
+- `.worktreeinclude` files (e.g. `.env.local`) are copied into fresh
+  worktrees automatically; missing or escaping entries are skipped.
+- Project memory sync: edit `.monocode/memory.md` once and sync it into
+  AGENTS.md, CLAUDE.md, and Kiro steering (`monocode-gpui memory-sync`),
+  with marker-guarded updates that never clobber hand-written files.
 - The iPhone workspace has a sessions home with search and a pinned composer,
   a Files tab with structured and media previews, and Usage with provider limits.
 - Desktop-backed mobile slash commands, file mentions, message editing,
@@ -43,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web test suite restored: two modules deleted in the working tree were restored, a localStorage test shim was added, and stale model-picker height expectations updated for the retired Freebuff harness. Web suite and typecheck are green again.
 
 - Visual/provider mock tests use 15s deadlines so they pass under full-suite parallelism.
+- Workspace formatting normalized (`cargo fmt --check` clean) and new
+  modules are clippy-clean; GPUI suite guidance for capped parallelism is
+  documented in CONTRIBUTING.
 
 - Opening a tool pane (browser/computer use) over a Mono no longer forgets
   the active Mono or its remembered panel view; PR cards from a Mono now
