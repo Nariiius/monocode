@@ -13,6 +13,7 @@ module.exports = {
     "modules/monocode-link/android/src/main/jniLibs/**/*",
   ],
   extraSources: [
+    { type: "dir", filePath: "live-activity", reasons: ["monocodeLiveActivity"] },
     { type: "file", filePath: "../Cargo.toml", reasons: ["monocodeRust"] },
     { type: "file", filePath: "../Cargo.lock", reasons: ["monocodeRust"] },
     {

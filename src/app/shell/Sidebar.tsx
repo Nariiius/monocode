@@ -19,7 +19,6 @@ import {
   Chatting,
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   CircleAlert,
   CircleDashed,
@@ -191,6 +190,7 @@ import { InboxNotificationMenu } from "../../features/inbox/ui/InboxNotification
 import { RailAction, RailSearch } from "./RailAction";
 import { TerminalSpinner } from "../../features/sessions/ui/TerminalSpinner";
 import { DevModeSlot, IconButton, TabVisitNav } from "./TitleBar";
+import { spaceRows } from "./projectSpaceRows";
 import { ProjectSearch } from "../../features/projects/ui/ProjectSearch";
 import { Popover } from "../../shared/ui/Popover";
 import {
@@ -3944,10 +3944,8 @@ function CompactRailAction({
 }
 
 /** Zen-style spaces at the foot of the inset sidebar: each project's logo or
- * mascot, the current one lifted, and a way to open another. */
-/** Projects the spaces bar shows at once; the chevrons page through more. */
-const SPACES_SHOWN = 5;
-
+ * mascot, the current one lifted, and a way to open another. Projects fill
+ * rows of five; a longer list wraps onto more rows, so every project shows. */
 function ProjectSpacesBar({
   projects,
   cwd,
@@ -3975,83 +3973,21 @@ function ProjectSpacesBar({
       .filter(Boolean)
       .join(" / "),
   );
-  const shown = Math.min(projects.length, SPACES_SHOWN);
-  const lastStart = Math.max(0, projects.length - shown);
-  const activeIndex = projects.findIndex((path) => sameProjectPath(path, cwd));
-  const [start, setStart] = useState(() =>
-    Math.min(lastStart, Math.max(0, activeIndex - shown + 1)),
-  );
-  // Bring the current project into view when it changes from elsewhere,
-  // moving the window no further than it needs to.
-  useEffect(() => {
-    if (activeIndex < 0) return;
-    setStart((current) =>
-      activeIndex < current
-        ? activeIndex
-        : activeIndex >= current + shown
-          ? activeIndex - shown + 1
-          : current,
-    );
-  }, [activeIndex, shown]);
-  const first = Math.min(start, lastStart);
-  const visible = projects.slice(first, first + shown);
-  const rowRef = useRef<HTMLDivElement>(null);
-  const step = (direction: -1 | 1) => {
-    const next = Math.min(lastStart, Math.max(0, first + direction));
-    if (next === first) return;
-    setStart(next);
-    // A short slide in from the side the new project comes from.
-    const row = rowRef.current;
-    if (
-      !row ||
-      typeof row.animate !== "function" ||
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-    )
-      return;
-    row.animate(
-      [
-        { transform: `translateX(${direction * 12}px)`, opacity: 0.4 },
-        { transform: "none", opacity: 1 },
-      ],
-      { duration: 200, easing: "cubic-bezier(0.32, 0.72, 0, 1)" },
-    );
-  };
-  const chevron = (direction: -1 | 1) => {
-    const disabled = direction < 0 ? first <= 0 : first >= lastStart;
-    const Icon = direction < 0 ? ChevronLeft : ChevronRight;
-    const label = direction < 0 ? "Previous projects" : "More projects";
-    return (
-      <button
-        type="button"
-        title={label}
-        aria-label={label}
-        disabled={disabled}
-        data-tauri-drag-region="false"
-        onClick={() => step(direction)}
-        className="grid size-5 shrink-0 place-items-center rounded-md text-content/50 hover:bg-content/10 hover:text-content disabled:pointer-events-none disabled:opacity-30"
-      >
-        <Icon className="size-3.5" strokeWidth={1.75} />
-      </button>
-    );
-  };
   return (
-    // As tall as the usage footer beside it, so the two read as one strip.
-    // A mini carousel: up to five spaces spread evenly, chevrons either side.
-    // Its edges line up with the rows above, and its controls with the usage
-    // footer's; each space takes an equal share.
+    // As tall as the usage footer beside it when it is one row; more rows
+    // grow the bar downward.
     <div
       {...projectTooltip.handlers}
-      className="flex h-[30px] shrink-0 items-center gap-1 px-2 pb-0.5"
+      className="flex min-h-[30px] shrink-0 flex-col justify-center gap-1 px-2 pb-0.5"
     >
-      {chevron(-1)}
-      <div className="min-w-0 flex-1 overflow-hidden">
+      {spaceRows(projects).map((row, index) => (
         <div
-          ref={rowRef}
+          key={index}
           role="tablist"
           aria-label="Projects"
           className="flex w-full items-center gap-1"
         >
-          {visible.map((path) => (
+          {row.map((path) => (
             <ProjectSpaceButton
               key={path}
               path={path}
@@ -4065,8 +4001,7 @@ function ProjectSpacesBar({
             />
           ))}
         </div>
-      </div>
-      {chevron(1)}
+      ))}
       {projectTooltip.tooltip}
     </div>
   );

@@ -26,6 +26,13 @@ export function enqueueMonoMessage(
   message: QueuedMessage,
   cards?: UserCards,
 ): Session {
+  if (message.turnIntent) {
+    return {
+      ...session,
+      queuedMessages: [...(session.queuedMessages ?? []), message],
+      queueStatus: session.queueStatus === "paused" ? "paused" : "active",
+    };
+  }
   const appended = appendSteerUser(
     session,
     message.text,

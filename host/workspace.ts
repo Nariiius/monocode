@@ -531,11 +531,12 @@ export async function hostGitIndex(root: string): Promise<GitDiffIndex> {
   const repository = await git(root, [
     "rev-parse",
     "--is-inside-work-tree",
+    "--show-prefix",
   ]).catch((error) => {
     if (String(error).includes("not a git repository")) return "";
     throw error;
   });
-  if (repository.trim() !== "true") {
+  if (!repository.startsWith("true\n")) {
     return {
       branch: null,
       head: null,
@@ -551,6 +552,7 @@ export async function hostGitIndex(root: string): Promise<GitDiffIndex> {
       headPushed: false,
     };
   }
+  const repoPrefix = repository.slice("true\n".length, -1);
   const [
     branchText,
     headText,
@@ -563,14 +565,18 @@ export async function hostGitIndex(root: string): Promise<GitDiffIndex> {
   ] = await Promise.all([
     git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => ""),
     git(root, ["rev-parse", "--verify", "HEAD"]).catch(() => ""),
-    git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+    git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."]),
     git(root, [
       "diff",
+      "-z",
+      "--relative",
+      "--no-renames",
       "--no-ext-diff",
       "--no-textconv",
       "--numstat",
       "HEAD",
       "--",
+      ".",
     ]).catch(() => ""),
     git(root, ["remote", "get-url", "origin"]).catch(() => ""),
     git(root, [
@@ -631,8 +637,8 @@ export async function hostGitIndex(root: string): Promise<GitDiffIndex> {
       ) || 0
     : 0;
   const counts = new Map<string, { additions: number; deletions: number }>();
-  for (const line of numstat.split("\n")) {
-    const match = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line);
+  for (const record of numstat.split("\0")) {
+    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record);
     if (match)
       counts.set(match[3], {
         additions: Number(match[1]) || 0,
@@ -645,8 +651,10 @@ export async function hostGitIndex(root: string): Promise<GitDiffIndex> {
     const item = parts[index];
     if (!item || item.length < 4) continue;
     const code = item.slice(0, 2);
-    const path = item.slice(3);
+    const fullPath = item.slice(3);
     if (code.includes("R") || code.includes("C")) index++;
+    if (!fullPath.startsWith(repoPrefix)) continue;
+    const path = fullPath.slice(repoPrefix.length);
     const count = counts.get(path) ?? { additions: 0, deletions: 0 };
     if (code === "??") {
       try {
@@ -673,6 +681,7 @@ export async function hostGitIndex(root: string): Promise<GitDiffIndex> {
   }
   files.sort((a, b) => a.relative.localeCompare(b.relative));
   return {
+    repoPrefix,
     branch: branchText.trim() || null,
     head: headText.trim() || null,
     files,
@@ -711,12 +720,10 @@ export async function hostFileDiff(
   const index = await hostGitIndex(root);
   const file = index.files.find((entry) => entry.relative === relativePath);
   if (!file) throw new Error("File has no uncommitted changes");
-  const original = await gitBlob(
-    root,
-    `${staged ? "HEAD" : ""}:${relativePath}`,
-  );
+  const gitPath = (index.repoPrefix ?? "") + relativePath;
+  const original = await gitBlob(root, `${staged ? "HEAD" : ""}:${gitPath}`);
   const current = staged
-    ? await gitBlob(root, `:${relativePath}`)
+    ? await gitBlob(root, `:${gitPath}`)
     : await readHostFile(root, relativePath).then(
         (text) => ({ text, binary: false, tooLarge: false }),
         (error) => {
@@ -767,7 +774,10 @@ export async function hostGitAction(
           contents,
         )
       ).trim();
-      const staged = await git(root, ["ls-files", "--stage", "--", path]);
+      const [staged, prefix] = await Promise.all([
+        git(root, ["--literal-pathspecs", "ls-files", "--stage", "--", path]),
+        git(root, ["rev-parse", "--show-prefix"]),
+      ]);
       const mode = staged.match(/^([0-7]{6})\s/)?.[1] ?? "100644";
       await git(root, [
         "update-index",
@@ -775,7 +785,7 @@ export async function hostGitAction(
         "--cacheinfo",
         mode,
         hash,
-        path,
+        prefix.slice(0, -1) + path,
       ]);
       return;
     }

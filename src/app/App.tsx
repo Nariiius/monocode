@@ -817,6 +817,9 @@ import {
 } from "../features/sessions/data/sessionHistory";
 import {
   CONTINUE_PROMPT,
+  continuationPrompt,
+  beginContinuation,
+  type TurnIntent,
   canAutoContinue,
   inFlightRefs,
   inFlightSnapshotKey,
@@ -898,6 +901,7 @@ type LinkedWorkItemPanelState = {
 };
 
 type SubmitOptions = ComposerTurnOptions & {
+  turnIntent?: TurnIntent;
   ciRepair?: CiRepairRequest;
   /** Saved alongside the user turn; does not replace the submitted prompt. */
   ciContext?: string;
@@ -7176,6 +7180,13 @@ function Workspace({
           attachments,
           options,
         );
+      const recovery = options?.turnIntent === "continue" || options?.turnIntent === "resume";
+      if (recovery) {
+        const session = sessionsRef.current.find((s) => s.id === sessionId);
+        if (!session || session.busy) return false;
+        text = continuationPrompt(session);
+        attachments = [];
+      }
       if (editedResends.isActive(sessionId)) return false;
       // Output already received belongs before the submitted user message.
       // Flush before reading the session too, since pending errors can settle it.
@@ -7847,6 +7858,9 @@ function Workspace({
                 ],
               };
             }
+            if (recovery && !pendingSwitch) {
+              return beginContinuation(next, options?.queuedMessageId);
+            }
             if (pendingSwitch) {
               const sealed = stopStreaming({
                 ...next,
@@ -7858,6 +7872,7 @@ function Workspace({
                 pendingSwitch.from,
                 next.harness,
               );
+              if (recovery) return beginContinuation(prepared, options?.queuedMessageId);
               return queuedMonoMessage
                 ? acknowledgeMonoMessage(prepared, queuedMonoMessage, {
                     mode: "new-turn",
@@ -7893,6 +7908,7 @@ function Workspace({
 
       const launchTitleGeneration = (workCwd: string) => {
         if (
+          recovery ||
           !live ||
           !shouldGenerateSessionTitle(
             isFirstTurn,
@@ -9412,6 +9428,7 @@ function Workspace({
               head.attachments,
               {
                 queuedMessageId: head.id,
+                turnIntent: head.turnIntent,
                 followUpBehavior: steering ? "steer" : undefined,
                 noteCard: head.noteCard,
                 handoffCard: head.handoffCard,
@@ -9569,6 +9586,7 @@ function Workspace({
       onSubmit(sessionId, message.text, message.attachments, {
         followUpBehavior: "steer",
         queuedMessageId: message.id,
+        turnIntent: message.turnIntent,
         noteCard: message.noteCard,
         handoffCard: message.handoffCard,
         intent: message.intent,
@@ -9618,6 +9636,7 @@ function Workspace({
       );
       onSubmit(sessionId, CONTINUE_PROMPT, [], {
         followUpBehavior: "steer",
+        turnIntent: "resume",
       });
     },
     [onSubmit],
@@ -9661,7 +9680,7 @@ function Workspace({
       }
       onUsageLimitDismiss(sessionId);
       try {
-        if (await submitSession(sessionId, CONTINUE_PROMPT)) return true;
+        if (await submitSession(sessionId, CONTINUE_PROMPT, [], { turnIntent: "resume" })) return true;
       } catch { /* The submission path reports its desktop error. */ }
       // A rejected continuation previously cleared the limit entirely. Keep
       // that one-attempt scheduler behavior, but retain a manual retry notice.
@@ -10552,7 +10571,7 @@ function Workspace({
         ) {
           continue;
         }
-        onSubmit(id, CONTINUE_PROMPT);
+        onSubmit(id, CONTINUE_PROMPT, [], { turnIntent: "resume" });
       }
     }, 0);
     return () => window.clearTimeout(timer);

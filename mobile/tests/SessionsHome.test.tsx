@@ -10,6 +10,10 @@ const desk = vi.hoisted(() => ({
   sessions: [] as SessionSummary[],
   composerHeight: 90,
   changed: [] as string[],
+  activity: {
+    working: [] as SessionSummary[],
+    finished: [] as { session: SessionSummary; at: number }[],
+  },
 }));
 
 const project: Project = {
@@ -109,7 +113,18 @@ vi.mock("@/features/background/useEmptyBackground", () => ({
 vi.mock("@/features/sessions/EmptySession", () => ({
   EmptySession: () => <div data-empty="true" />,
 }));
-vi.mock("@/features/sessions/LiveSessions", () => ({ LiveSessions: () => null }));
+vi.mock("@/features/sessions/LiveSessions", () => ({
+  LiveSessions: ({
+    projectId,
+    inView,
+  }: {
+    projectId?: string;
+    inView: boolean;
+  }) => <div data-live-project={projectId ?? "all"} data-live-in-view={String(inView)} />,
+}));
+vi.mock("@/features/sessions/activityStore", () => ({
+  useSessionActivity: () => desk.activity,
+}));
 vi.mock("@/features/sessions/SessionCard", () => ({
   SessionCard: ({ session, onPress }: { session: SessionSummary; onPress: () => void }) => (
     <button onClick={onPress}>{session.title}</button>
@@ -188,6 +203,7 @@ beforeEach(() => {
   root = createRoot(container);
   desk.changed = [];
   desk.composerHeight = 90;
+  desk.activity = { working: [], finished: [] };
   desk.sessions = [
     session("one", "Polish the workspace"),
     session("two", "Review tests", "codex"),
@@ -234,6 +250,23 @@ describe("sessions home", () => {
     render("", { harness: "codex" } as SessionFilter);
     expect(container.textContent).toContain("Review tests");
     expect(container.textContent).not.toContain("Polish the workspace");
+  });
+
+  it("mounts all working sessions above the search bar and reserves list space when active", () => {
+    render();
+    const live = container.querySelector("[data-live-project]");
+    expect(live?.getAttribute("data-live-project")).toBe("all");
+    expect(live?.getAttribute("data-live-in-view")).toBe("true");
+
+    desk.activity = {
+      working: [{ ...session("three", "Another project's"), projectId: "other", busy: true }],
+      finished: [],
+    };
+    render();
+    // Reserves 60px pill + 10px gap above the search bar.
+    expect(container.querySelector("[data-padding-bottom]")!.getAttribute("data-padding-bottom")).toBe(
+      String(20 + 90 + 50 + 16 + 70),
+    );
   });
 
   it("keeps the empty screen, and no search, for a project with nothing in it", () => {

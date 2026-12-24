@@ -55,10 +55,12 @@ const LIFT_FROM = 56;
  * it. A long press puts one away. Opening a session takes it off the deck.
  */
 export function FinishedSessions({
+  projectId,
   entries: given,
   hidden,
   onOpen,
 }: {
+  projectId?: string;
   entries: FinishedSession[];
   hidden: boolean;
   onOpen: (session: SessionSummary) => void;
@@ -142,7 +144,7 @@ export function FinishedSessions({
             hitSlop={8}
             onPress={() => {
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-              if (entries[0]) dismissAllFinished(entries[0].session.projectId);
+              dismissAllFinished(projectId);
             }}
             style={({ pressed }) => [styles.clear, pressed && styles.pressed]}
           >

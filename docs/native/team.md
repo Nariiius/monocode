@@ -36,7 +36,13 @@ shell tool, including OMP, can use the equivalent CLI:
 - **review** starts without room history and supplies a captured tracked Git
   diff plus the review request. Untracked files are currently excluded.
 - **hand_off** queues another agent's working turn and then returns its answer
-  to the requesting agent. The caller must end its turn after requesting it.
+  to the requesting agent. The caller ends its turn after requesting it.
+
+A provider can also request a handoff through its final reply when it has no
+Room tools. Monocode routes that message to the selected participant and
+delivers the answer back to the caller. Nested requests return in order.
+Plan mode follows the request and its return. Handoffs initiated from a web
+provider use read-only access on local participants.
 
 Automatic requests are limited to three between user messages. A waiting
 handoff survives an unsent draft. **Continue handoff** resumes it when the

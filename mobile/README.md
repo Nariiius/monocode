@@ -16,6 +16,48 @@ npm run ios
 
 After the first build, use `npm start` for everyday TypeScript and JavaScript changes. Press `i` or `a` in the Expo terminal to open the installed development build in a simulator or emulator. Rebuild after adding native modules, changing `app.json`, or upgrading Expo. Regenerate native folders with `npx expo prebuild --clean` before rebuilding in those cases. The generated `ios/` and `android/` folders are ignored by Git.
 
+## Rebuild on a connected iPhone
+
+The weekly local rebuild used for the iPhone can be run from Monocode's project
+root with:
+
+```sh
+cd mobile
+npm run rebuild:iphone
+```
+
+The command builds the Rust transport for a physical iPhone, regenerates the
+ignored iOS project from the current Expo config, then builds and installs a
+standalone Release app. The JavaScript bundle is embedded, so Metro is not
+needed after installation. If more than one device is connected, set
+`IOS_DEVICE` to the intended device name or UDID, for example
+`IOS_DEVICE="Sai's iPhone" npm run rebuild:iphone`.
+
+For local signing, it defaults to `com.saitarun.monocode`, the bundle ID used
+by the earlier Personal Team build. This overrides the production bundle ID
+only for this local command; EAS builds continue to use the ID in `app.json`.
+If that Personal Team ID is no longer available, choose one in Xcode that the
+team can register and pass it as `IOS_BUNDLE_IDENTIFIER` when running the
+command. Reusing the installed app's ID updates that app; a different ID
+installs a separate app.
+
+The Live Activity extension has its own provisioning profile under the same
+team. The first build with the extension needs your existing Apple Account
+signed in under **Xcode → Settings → Apple Accounts** so Xcode can provision
+the `.activity` bundle ID.
+
+For a physical install, connect and unlock the iPhone, trust this Mac, and keep
+Developer Mode enabled. Xcode must have a valid Apple development team selected
+for the app's bundle identifier; a free personal team is enough for local
+development signing. The first install may also ask you to trust that developer
+certificate on the phone. The script removes the `aps-environment` entitlement
+that the Expo Notifications plugin adds, because personal teams cannot sign
+APNs. As a result, remote push delivery is unavailable in this local build;
+the app's local notification fallback remains available. TestFlight/App Store
+builds retain the APNs entitlement and use the separate EAS production workflow
+below. The script does not switch to demo mode. It cleans and recreates only the
+generated, Git-ignored `ios/` project; source files and app data are left alone.
+
 The routes are in `src/app/`:
 
 - `_layout.tsx` gates the workspace behind pairing and keeps one navigation stack inside `WorkspaceLayout`. A projects/recent-sessions sidebar appears when the container has at least 740 points of usable width; narrower containers keep compact navigation. This width-based behavior also applies to tablets and wide Android windows.
@@ -36,6 +78,12 @@ Pairing codes expire after 15 minutes and work once. The shared Rust module uses
 Remote connections go directly to the desktop. Automatic NAT-PMP/UPnP router mapping is enabled when mobile access is first enabled. A restrictive router or carrier NAT can require a reachable VPN address or manual UDP forwarding to port **38416**. Configure the remote address before generating a code. The desktop must remain awake and running.
 
 Workspace lists refresh while the phone is active. Opening a conversation reads recent history from the desktop and supports paging back through older turns, active conversation updates, text sending, starting sessions and stopping turns. Updated native hosts expose structured questions that can be answered from the phone; tool approvals still require the desktop. The changes view supports diff inspection, staging, commits, push/pull and pull-request actions when the host advertises them. The app retains the workspace list for offline navigation and keeps failed-send drafts; it does not queue commands offline.
+
+### iPhone session Live Activity
+
+In the rebuilt iPhone app, turn on **Settings → Notifications → Session Live Activity**. The Lock Screen and expanded Dynamic Island show up to four sessions from your selected workspace, with titles, projects, and status. Approval and input requests come first, followed by running and recently ended turns. The counts include every active session and request for attention. Tap the Lock Screen card to open its first session, or tap a specific row in the expanded Dynamic Island.
+
+The activity starts while Monocode is open and keeps the last session status on the Lock Screen. It marks the status stale after about a minute without a refresh. Reopen Monocode to pick up changes from the paired desktop. The Personal Team build has local Live Activities and no Apple push entitlement. Session alert preferences are separate.
 
 The transport is an Expo local native module in `modules/monocode-link`, built by `scripts/build-native-link.mjs`. **Expo Go cannot load it**; rebuild the development app after changing native code. `npm run native:ios` and `npm run native:android` build the library separately. Generated native libraries and platform folders are ignored by Git.
 

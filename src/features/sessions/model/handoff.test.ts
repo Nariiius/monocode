@@ -126,7 +126,7 @@ describe("deterministic handoff", () => {
     expect(brief).not.toContain("add dark mode");
     expect(brief).toContain("hey whats up");
     expect(brief).toContain("src/index.css");
-    expect(brief).not.toContain("CHANGELOG.md");
+    expect(brief).toContain("CHANGELOG.md");
   });
 
   it("labels live task progress separately from an authored plan", () => {
@@ -141,7 +141,7 @@ describe("deterministic handoff", () => {
     expect(brief).toContain("## Current tasks\n[x] Inspect\n[~] Implement");
   });
 
-  it("keeps a short recent recap instead of the whole transcript", () => {
+  it("keeps a short recap plus the full prior transcript", () => {
     const brief = buildDeterministicHandoff(
       sessionWith([
         { id: "u1", role: "user", text: "first" },
@@ -162,8 +162,8 @@ describe("deterministic handoff", () => {
     expect(brief).not.toContain("fourth");
     expect(brief).toContain("third");
     expect(brief).toContain("earlier messages omitted");
-    expect(brief).not.toContain("first");
-    expect(brief.length).toBeLessThan(2_100);
+    expect(brief).toContain("first");
+    expect(brief).toContain("Full conversation record");
   });
 
   it("does not treat a greeting-only chat as having session edits", () => {
@@ -195,7 +195,7 @@ describe("deterministic handoff", () => {
     ).toBe(false);
   });
 
-  it("prefers a long agent recap over the fallback and drops a Goal heading", () => {
+  it("always includes deterministic history and preserves nonduplicate recap goals", () => {
     const agent =
       "## Goal\nadd dark mode\n\n## Session so far\nShipped tokens.\n\n## Files edited in this session\n- src/index.css";
     const session = sessionWith([
@@ -203,10 +203,9 @@ describe("deterministic handoff", () => {
     ]);
     expect(chooseHandoffBrief(agent, session)).toContain("Shipped tokens");
     expect(chooseHandoffBrief(agent, session)).toContain("src/index.css");
-    expect(chooseHandoffBrief(agent, session)).not.toMatch(/##\s*Goal/i);
-    expect(chooseHandoffBrief("too short", session)).toBe(
-      "## Session so far\nUser: fallback packet",
-    );
+    expect(chooseHandoffBrief(agent, session)).toMatch(/##\s*Goal/i);
+    expect(chooseHandoffBrief("too short", session)).toBe(buildDeterministicHandoff(session));
+    expect(chooseHandoffBrief(agent, session)).toContain("fallback packet");
   });
 });
 
@@ -344,7 +343,7 @@ describe("wrapHandoffPrompt", () => {
     );
   });
 
-  it("does not forward a Goal heading in the recap", () => {
+  it("preserves goal content supplied with the deterministic record", () => {
     const prompt = wrapHandoffPrompt(
       "## Goal\nhey whats happening\n\n## Session so far\nUser: hey",
       "cursor",
@@ -352,7 +351,7 @@ describe("wrapHandoffPrompt", () => {
     );
     expect(prompt).toContain("hey whats happening");
     expect(prompt).toContain("Session so far");
-    expect(prompt).not.toMatch(/##\s*Goal/i);
+    expect(prompt).toMatch(/##\s*Goal/i);
   });
 
   it("includes user messages sent after the switch when retrying", () => {

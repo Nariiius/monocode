@@ -3,6 +3,7 @@ import { Fragment, useState } from "react";
 import { Alert, Linking, StyleSheet, Switch, Text, View } from "react-native";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
+import { hasSessionLiveActivity } from "@/features/connection/nativeLink";
 import { MONOS_ENABLED } from "@/features/connection/selection";
 import { useNotificationsBlocked } from "@/features/notifications/useNotificationsBlocked";
 import { useAppearancePreference } from "@/features/settings/appearance";
@@ -13,6 +14,7 @@ import {
 } from "@/features/settings/defaultModel";
 import {
   NOTIFICATION_CATEGORIES,
+  useLiveActivityPreference,
   useNotificationPreferences,
   type NotificationCategory,
 } from "@/features/settings/notifications";
@@ -41,6 +43,7 @@ export default function SettingsScreen() {
   const defaultModel = useDefaultModel();
   const defaultAccess = useDefaultRuntimeMode();
   const notifications = useNotificationPreferences();
+  const [liveActivity, setLiveActivity] = useLiveActivityPreference();
   const [openAfterStarting, setOpenAfterStarting] = useOpenSessionAfterStarting();
   const blocked = useNotificationsBlocked();
   const [monoOnly] = useMonoOnlyLayout();
@@ -128,7 +131,30 @@ export default function SettingsScreen() {
             />
           </Fragment>
         ))}
+        {hasSessionLiveActivity ? (
+          <>
+            <View style={styles.divider} />
+            <SettingsRow
+              icon="terminal"
+              label="Session Live Activity"
+              onPress={() => setLiveActivity(!liveActivity)}
+              accessory={
+                <Switch
+                  accessibilityLabel="Session Live Activity"
+                  value={liveActivity}
+                  onValueChange={setLiveActivity}
+                  trackColor={{ true: colors.accent }}
+                />
+              }
+            />
+          </>
+        ) : null}
       </View>
+      {hasSessionLiveActivity && liveActivity ? (
+        <Text style={styles.note}>
+          Shows session titles on the Lock Screen and Dynamic Island. Open Monocode to refresh when the activity goes stale.
+        </Text>
+      ) : null}
       {blocked ? (
         <Text style={styles.note} onPress={() => void Linking.openSettings()}>
           Notifications are off for this app in system settings.{" "}

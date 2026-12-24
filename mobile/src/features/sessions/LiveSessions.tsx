@@ -60,10 +60,10 @@ const MINI_STAGGER = 45;
 const MINI_SPRING = { damping: 17, stiffness: 210, mass: 0.8 };
 
 /**
- * A project's sessions at work, resting on the composer: the finished ones
+ * Sessions at work, resting on the composer or search bar: the finished ones
  * stacked above (see FinishedSessions), and those still working in a
  * now-playing pill, as in the Music app. Both step aside while the keyboard
- * is up. Out of view (a session pushed over the screen, or the Sessions page
+ * is up. Out of view (a session pushed over the screen, or another page
  * swiped in) they're unmounted once the screen has slid away, so nothing
  * animates or is held behind it; they come back as it does.
  */
@@ -73,7 +73,7 @@ export function LiveSessions({
   inView,
   swiping,
 }: {
-  projectId: string;
+  projectId?: string;
   onOpen: (session: SessionSummary) => void;
   inView: boolean;
   /** True while the screen's pages are moving; the ticker holds still then. */
@@ -102,7 +102,7 @@ function LiveSessionsShown({
   onOpen,
   swiping,
 }: {
-  projectId: string;
+  projectId?: string;
   onOpen: (session: SessionSummary) => void;
   swiping?: SharedValue<boolean>;
 }) {
@@ -124,12 +124,14 @@ function LiveSessionsShown({
   return (
     <View pointerEvents="box-none">
       <FinishedSessions
+        projectId={projectId}
         entries={shownFinished}
         hidden={keyboardUp}
         onOpen={onOpen}
       />
       <NowWorking
         swiping={swiping}
+        projectId={projectId}
         live={live}
         arrivals={arrivals}
         hidden={keyboardUp}
@@ -151,11 +153,13 @@ function LiveSessionsShown({
  */
 function NowWorking({
   swiping,
+  projectId,
   live,
   arrivals,
   hidden,
   onOpen,
 }: {
+  projectId?: string;
   live: SessionSummary[];
   arrivals: Record<string, number>;
   hidden: boolean;
@@ -163,7 +167,11 @@ function NowWorking({
   swiping?: SharedValue<boolean>;
 }) {
   const styles = useStyles();
-  const { stop, rememberSession } = useWorkspace();
+  const { stop, rememberSession, projects = [] } = useWorkspace();
+  const projectNames = useMemo(
+    () => new Map(projects.map((project) => [project.id, project.name])),
+    [projects],
+  );
   const ticker = useRef<TickerHandle>(null);
   const [active, setActive] = useState(0);
   // Keep the entire presentation, including titles, count and arrival subtitle,
@@ -247,6 +255,8 @@ function NowWorking({
         <View style={styles.workingContent} pointerEvents="box-none">
           <MiniPills
             live={displayed}
+            projectId={projectId}
+            projectNames={projectNames}
             open={open}
             height={miniHeight}
             onOpen={openSession}
@@ -285,6 +295,7 @@ function NowWorking({
                   />
                   <Subtitle
                     session={session}
+                    projectName={!projectId ? projectNames.get(session.projectId) : undefined}
                     arrived={session.id in shownArrivals}
                     index={index}
                     count={displayed.length}
@@ -317,12 +328,16 @@ function NowWorking({
  */
 function MiniPills({
   live,
+  projectId,
+  projectNames,
   open,
   height,
   onOpen,
   onStop,
 }: {
   live: SessionSummary[];
+  projectId?: string;
+  projectNames: Map<string, string>;
   open: boolean;
   height: SharedValue<number>;
   onOpen: (session: SessionSummary) => void;
@@ -355,6 +370,7 @@ function MiniPills({
           <MiniPill
             key={session.id}
             session={session}
+            projectName={!projectId ? projectNames.get(session.projectId) : undefined}
             // Counted up from the now-playing pill.
             place={count - 1 - index}
             count={count}
@@ -370,6 +386,7 @@ function MiniPills({
 
 function MiniPill({
   session,
+  projectName,
   place,
   count,
   visible,
@@ -377,6 +394,7 @@ function MiniPill({
   onStop,
 }: {
   session: SessionSummary;
+  projectName?: string;
   /** How many pills down to the now-playing pill. */
   place: number;
   count: number;
@@ -390,7 +408,7 @@ function MiniPill({
   const model = session.modelName || session.model;
   const detail = waiting
     ? statusLabel(session)
-    : [model, session.branch].filter(Boolean).join(" · ") || "Working";
+    : [projectName, model, session.branch].filter(Boolean).join(" · ") || "Working";
 
   const rise = useSharedValue(0);
   useEffect(() => {
@@ -562,11 +580,13 @@ function Artwork({
 /** What the one in front is up to, its model, and its place in the line. */
 function Subtitle({
   session,
+  projectName,
   arrived,
   index,
   count,
 }: {
   session: SessionSummary;
+  projectName?: string;
   /** It started working on the desktop a moment ago. */
   arrived: boolean;
   index: number;
@@ -578,7 +598,7 @@ function Subtitle({
   const waiting = !!session.waiting;
   const detail = waiting
     ? statusLabel(session)
-    : [arrived ? "From desktop" : null, model, session.branch]
+    : [arrived ? "From desktop" : null, projectName, model, session.branch]
         .filter(Boolean)
         .join(" · ") || "Working";
   return (

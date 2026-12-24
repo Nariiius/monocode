@@ -157,8 +157,8 @@ history and resume state; unavailable provider limits are never invented.
 Provider limits refresh approximately every minute for the active account and
 every five minutes in the background. Failed/unavailable checks back off for five
 minutes, concurrent probes coalesce, and manual refresh remains immediate.
-OMP reported thinking appears as readable entries separated from expandable
-search/read/command groups, using the existing transcript presentation.
+Reported thinking uses the same collapsed transcript disclosure across
+providers, grouped with search, read and command activity.
 
 New automatically named sessions can update their title from recent user intent
 after two more messages and a substantive request. Continuations and slash

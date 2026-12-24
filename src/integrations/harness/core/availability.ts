@@ -35,7 +35,6 @@ export {
  * We only ever check whether the binary exists, never whether it is
  * authenticated, so the hint must not blame a login.
  */
-// Native-only browser provider "Qwen Web" uses the embedded website host.
 // Native-only provider "Kiro CLI": curl -fsSL https://cli.kiro.dev/install | bash
 const CLI: Record<HarnessId, { name: string; install?: string }> = {
   claude: { name: "Claude Code CLI" },
@@ -62,7 +61,6 @@ const CLI: Record<HarnessId, { name: string; install?: string }> = {
       ? "irm https://static.devin.ai/cli/setup.ps1 | iex"
       : "curl -fsSL https://cli.devin.ai/install.sh | bash",
   },
-  freebuff: { name: "Freebuff CLI", install: "npm install -g freebuff" },
 };
 
 let inflight: Promise<void> | null = null;

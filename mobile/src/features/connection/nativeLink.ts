@@ -11,6 +11,7 @@ type NativeLink = {
   hideScrollEdgeEffects?(testID: string): Promise<boolean>;
   nativeTranscriptVersion?: number;
   typingPostureVersion?: number;
+  syncSessionLiveActivity?(snapshot: string): Promise<void>;
 };
 const module = requireOptionalNativeModule<NativeLink>("MonocodeLink");
 // Older development builds and Android retain the existing transcript.
@@ -19,6 +20,13 @@ export const hasNativeTranscript =
 
 export const hasTypingPosture =
   Platform.OS === "ios" && module?.typingPostureVersion === 1;
+
+export const hasSessionLiveActivity =
+  Platform.OS === "ios" && typeof module?.syncSessionLiveActivity === "function";
+
+export function syncSessionLiveActivity(snapshot: object) {
+  return module?.syncSessionLiveActivity?.(JSON.stringify(snapshot));
+}
 
 export type Identity = { certificate: string; privateKey: string };
 export type Address = { host: string; port: number };

@@ -20,7 +20,6 @@ let availability: HarnessAvailability = {
   hermes: false,
   antigravity: false,
   devin: false,
-  freebuff: false,
 };
 let version = 0;
 let probedAt = 0;

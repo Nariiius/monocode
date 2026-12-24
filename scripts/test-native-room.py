@@ -19,7 +19,8 @@ for line in sys.stdin:
   elif kind=='get_available_models': data={'models':[model]}
   elif kind=='set_model': data=model
   elif kind=='prompt':
-   addressed='ROOM_ADDRESSED' in v['message']
+   delegated=v['message'].rsplit('END ROOM CONTEXT',1)[-1].strip().endswith('ROOM_DELEGATED_QUESTION')
+   addressed='ROOM_ADDRESSED' in v['message'] or delegated
    if addressed:
     assert '--no-tools' not in sys.argv
    else:
@@ -27,8 +28,10 @@ for line in sys.stdin:
    assert 'plum' in v['message']
    send({'type':'response','id':ident,'command':kind,'success':True})
    send({'type':'message_start','message':{'role':'assistant'}})
-   send({'type':'message_update','assistantMessageEvent':{'type':'text_delta','delta':'ROOM_ADDRESSED plum' if addressed else 'plum'}})
+   reply='ROOM_DELEGATED_REPLY plum' if delegated else ('ROOM_ADDRESSED plum' if addressed else 'plum')
+   send({'type':'message_update','assistantMessageEvent':{'type':'text_delta','delta':reply}})
    send({'type':'agent_end','messages':[]})
+   send({'type':'session_settled'})
    continue
   send({'type':'response','id':ident,'command':kind,'success':True,'data':data})
  elif method=='initialize': send({'id':ident,'result':{}})
@@ -38,7 +41,13 @@ for line in sys.stdin:
   send({'id':ident,'result':{'data':[{'id':'gpt-6-luna','model':'gpt-6-luna','displayName':'GPT-6-Luna','isDefault':True,'supportedReasoningEfforts':[{'reasoningEffort':'low','description':'low'}],'defaultReasoningEffort':'low'}]}})
  elif method=='turn/start':
   prompt=''.join(p.get('text','') for p in v['params']['input'])
-  if 'ROOM_RETURNED' in prompt:
+  current=prompt.rsplit('END ROOM CONTEXT',1)[-1]
+  if 'answered the work you handed over:' in current and 'ROOM_DELEGATED_REPLY plum' in current:
+   answer='ROOM_DELEGATION_COMPLETE plum'
+  elif current.strip().splitlines()[-1].startswith('ROOM_DELEGATE '):
+   target=current.strip().splitlines()[-1].split()[-1]
+   answer='MONOCODE_HANDOFF '+json.dumps({'agent':target,'message':'ROOM_DELEGATED_QUESTION'})
+  elif 'ROOM_RETURNED' in prompt:
    assert 'plum' in prompt and 'ROOM_ADDRESSED' in prompt
    answer='ROOM_RETURNED plum'
   elif 'ROOM_INTEGRATED' in prompt:

@@ -9,6 +9,33 @@ export const INTERRUPT_MESSAGE =
 
 export const CONTINUE_PROMPT = "Continue from where you left off.";
 
+export type TurnIntent = "user" | "retry" | "continue" | "resume";
+
+/** Provider bindings are retained; this supplements native resume with actual
+ * interrupted state when the provider needs a continuation instruction. */
+export function continuationPrompt(session: Session): string {
+  let lastUser = -1;
+  for (let i = session.blocks.length - 1; i >= 0; i--) {
+    if (session.blocks[i].role === "user") { lastUser = i; break; }
+  }
+  const tail = session.blocks.slice(Math.max(0, lastUser))
+    .filter((block) => block.role !== "reasoning" && block.role !== "handoff");
+  return "System-generated recovery request. Continue the interrupted task. " +
+    "Check pending tool calls and current file state; do not repeat completed " +
+    "operations or already delivered text. Original request and recorded state:\n\n" +
+    JSON.stringify(tail);
+}
+
+/** Begin a generated recovery without adding a user turn or changing its title. */
+export function beginContinuation(session: Session, queuedMessageId?: string): Session {
+  return {
+    ...stopStreaming(session),
+    busy: true,
+    turnReady: false,
+    queuedMessages: session.queuedMessages?.filter((m) => m.id !== queuedMessageId),
+  };
+}
+
 export type InFlightRef = {
   sessionId: string;
   cwd: string;

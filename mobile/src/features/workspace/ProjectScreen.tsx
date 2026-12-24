@@ -276,10 +276,10 @@ export function ProjectScreen({
     }
   };
 
-  function openSession(id: string) {
+  function openSession(id: string, targetProjectId = project.id) {
     router.push({
       pathname: "/project/[projectId]/session/[sessionId]",
-      params: { projectId: project.id, sessionId: id },
+      params: { projectId: targetProjectId, sessionId: id },
     });
   }
 
@@ -513,7 +513,7 @@ export function ProjectScreen({
                     worktree={
                       workspace.mode === "existing" ? workspace.worktree : undefined
                     }
-                    onOpen={(session) => openSession(session.id)}
+                    onOpen={(session) => openSession(session.id, session.projectId)}
                     query={sessionQuery}
                     onQueryChange={setSessionQuery}
                     filter={sessionFilter}

@@ -588,6 +588,32 @@ describe("remote host API", () => {
     expect((await run("git_commit_file_diff", {
       cwd: root, sha: history.head, relative: "src/app.ts",
     })).result).toMatchObject({ original: "", current: "after\n", status: "added" });
+    writeFileSync(join(root, "outside.txt"), "outside\n");
+    git("add", "outside.txt");
+    git("commit", "-qm", "outside only", "--", "outside.txt");
+    writeFileSync(join(root, "outside.txt"), "outside edit\n");
+    const folder = join(root, "src");
+    const scopedHistory = (await run("git_history", { cwd: folder, limit: 10 })).result;
+    expect(scopedHistory.commits.map((commit: { subject: string }) => commit.subject))
+      .toEqual(["initial"]);
+    expect((await run("git_diff_index", { cwd: folder })).result).toMatchObject({
+      repoPrefix: "src/",
+      files: [expect.objectContaining({ relative: "app.ts", staged: true })],
+    });
+    expect((await run("git_file_diff", { cwd: folder, relative: "app.ts", staged: true })).result)
+      .toMatchObject({ original: "after\n", current: "changed\n" });
+    expect((await run("git_commit_files", { cwd: folder, sha: history.head })).result)
+      .toContainEqual(expect.objectContaining({ relative: "app.ts", additions: 1 }));
+    expect((await run("git_commit_file_diff", {
+      cwd: folder, sha: history.head, relative: "app.ts",
+    })).result).toMatchObject({ original: "", current: "after\n", status: "added" });
+    expect((await run("git_stage_contents", {
+      cwd: folder, relative: "app.ts", contents: "partially staged\n",
+    })).error).toBeUndefined();
+    expect((await run("git_file_diff", { cwd: folder, relative: "app.ts", staged: true })).result)
+      .toMatchObject({ original: "after\n", current: "partially staged\n" });
+    expect((await run("git_diff_index", { cwd: root })).result.files)
+      .toHaveLength(2);
     expect((await run("git_worktrees", { cwd: root })).result.worktrees)
       .toContainEqual(expect.objectContaining({ path: project.cwd, isMain: true }));
 

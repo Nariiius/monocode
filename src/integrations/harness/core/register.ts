@@ -24,8 +24,6 @@ export function registerBuiltinHarnesses(): void {
   ensureAntigravityRegistered();
   ensureDevinRegistered();
   // ../providers/kiro/ is implemented by the native ACP V3 transport.
-  // ../providers/freebuff/
   // ../providers/claude-web/ is hosted by the native app's embedded browser.
 }
 
-// ../providers/qwen-web/ is hosted by the native embedded browser.

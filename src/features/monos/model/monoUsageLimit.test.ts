@@ -40,6 +40,8 @@ describe("Mono usage recovery", () => {
     expect(resumed.usageLimit).toBeUndefined();
     expect(resumed.queuedMessages).toHaveLength(1);
     expect(resumed.queuedMessages?.[0].text).toBe(CONTINUE_PROMPT);
+    expect(resumed.queuedMessages?.[0].turnIntent).toBe("resume");
+    expect(resumed.blocks).toEqual(original.blocks);
     expect(resumed.blocks.slice(0, 2)).toEqual(original.blocks);
     expect(canDispatchQueuedHead(resumed)).toBe(true);
     expect(resumeMonoUsageLimit(resumed)).toBe(resumed);

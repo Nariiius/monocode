@@ -113,7 +113,7 @@ it("saves second-opinion CI context for a later handoff and another opinion", ()
 });
 
 it("preserves a large selected-check list and session recap in a deterministic handoff", () => {
-  const { checks, request, session } = largeRepair();
+  const { checks, session } = largeRepair();
   const brief = buildDeterministicHandoff(session);
   for (const check of checks) expect(brief).toContain(`CI/${check.name}`);
   expect(brief).toContain("PR: https://github.com/acme/web/pull/42");
@@ -124,7 +124,7 @@ it("preserves a large selected-check list and session recap in a deterministic h
   expect(brief).toContain("Fixed the imports; test failures remain.");
   expect(brief).toContain("[CI evidence truncated]");
   expect(brief.length).toBeGreaterThan(1_800);
-  expect(brief.length).toBeLessThan(request.prompt.length);
+  expect(brief).toContain("Full conversation record");
 });
 
 it.each([
@@ -229,7 +229,9 @@ it("does not carry an earlier CI repair into a later handoff", () => {
   };
   const handoff = buildDeterministicHandoff(session);
   expect(handoff).toContain("Review the settings screen.");
-  expect(handoff).not.toContain("Checked commit: abc123");
+  // Earlier evidence remains in the historical record, outside the active recap.
+  expect(handoff.split("## Full conversation record")[0]).not.toContain("Checked commit: abc123");
+  expect(handoff).toContain("Checked commit: abc123");
 });
 
 it.each([1, 20])(

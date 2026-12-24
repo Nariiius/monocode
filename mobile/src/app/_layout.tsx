@@ -48,6 +48,9 @@ import {
 const SessionNotifications = lazy(async () => ({
   default: (await import("@/features/notifications/SessionNotifications")).SessionNotifications,
 }));
+const SessionLiveActivities = lazy(async () => ({
+  default: (await import("@/features/notifications/SessionLiveActivities")).SessionLiveActivities,
+}));
 
 // Light or dark as set in settings, or as the phone is.
 applySavedAppearance();
@@ -157,6 +160,7 @@ export default function RootLayout() {
         <ThemeProvider value={useNavigationLook().navigation}>
           <SafeAreaProvider>
             <ConnectionProvider>
+              {!DEMO_MODE && <Suspense fallback={null}><SessionLiveActivities /></Suspense>}
               <StatusBar style={scheme === "dark" ? "light" : "dark"} />
               <WorkspaceGate>
                 <LinkedWorkspace />

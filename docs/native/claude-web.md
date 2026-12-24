@@ -134,9 +134,9 @@ with the next requested turn.
   captures the completed answer as Markdown once completion and a stable
   rendered response are observed. This preserves code fences when the website
   replaces nodes while formatting its response. Explicitly identified visible
-  thinking and tool activity appear separately; hidden reasoning is never
-  inferred. A response must match the submitted prompt before its thread can
-  be saved to the local conversation.
+  thinking uses the shared transcript disclosure alongside tool activity.
+  A response must match the submitted prompt before its thread can be saved to
+  the local conversation.
 - Local shell/file tools, task/visual capabilities and coding-agent access
   modes are not offered to the website. Use Claude Code or another coding
   provider when those are needed.

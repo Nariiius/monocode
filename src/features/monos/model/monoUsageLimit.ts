@@ -16,6 +16,7 @@ export function resumeMonoUsageLimit(session: Session): Session {
     : enqueueMonoMessage(resumed, {
         id: crypto.randomUUID(),
         text: CONTINUE_PROMPT,
+        turnIntent: "resume",
         attachments: [],
       });
 }

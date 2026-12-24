@@ -221,7 +221,6 @@ export const DEFAULT_MODEL_ID: Record<HarnessId, string> = {
   hermes: "hermes:default",
   antigravity: "antigravity:gemini-3.8-flash-high",
   devin: "devin:adaptive",
-  freebuff: "freebuff:deepseek-v4.1-flash",
 };
 
 const FAVORITES_KEY = "monocode.favoriteModels";

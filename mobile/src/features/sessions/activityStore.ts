@@ -20,11 +20,13 @@ type Activity = {
   /** Sessions that stopped working since the app saw them at it, newest
    *  first, until opened or put away. */
   finished: FinishedSession[];
+  /** Turns that ended, even if their chat was open or their shelf card was dismissed. */
+  recentlyEnded: FinishedSession[];
   /** Sessions that started working away from this phone, by when. */
   arrivals: Record<string, number>;
 };
 
-const EMPTY: Activity = { working: [], finished: [], arrivals: {} };
+const EMPTY: Activity = { working: [], finished: [], recentlyEnded: [], arrivals: {} };
 
 let activity = EMPTY;
 /** Each session as last seen; null until the first list, which is no news. */
@@ -92,10 +94,10 @@ export function dismissFinished(sessionId: string) {
   });
 }
 
-export function dismissAllFinished(projectId: string) {
-  const finished = activity.finished.filter(
-    (entry) => entry.session.projectId !== projectId,
-  );
+export function dismissAllFinished(projectId?: string) {
+  const finished = projectId
+    ? activity.finished.filter((entry) => entry.session.projectId !== projectId)
+    : [];
   if (finished.length !== activity.finished.length) publish({ ...activity, finished });
 }
 
@@ -124,6 +126,7 @@ export function trackSessions(sessions: SessionSummary[], now = Date.now()) {
 
   const arrivals = { ...activity.arrivals };
   let finished = activity.finished;
+  let recentlyEnded = activity.recentlyEnded;
   const started: SessionSummary[] = [];
   for (const session of sessions) {
     const last = before.get(session.id);
@@ -132,6 +135,7 @@ export function trackSessions(sessions: SessionSummary[], now = Date.now()) {
       started.push(session);
       // Back at work, it's off the shelf.
       finished = finished.filter((entry) => entry.session.id !== session.id);
+      recentlyEnded = recentlyEnded.filter((entry) => entry.session.id !== session.id);
       if (!startedHere.has(session.id)) {
         arrivals[session.id] = now;
         clearTimeout(arrivalTimers.get(session.id));
@@ -143,7 +147,12 @@ export function trackSessions(sessions: SessionSummary[], now = Date.now()) {
     } else if (!isWorking(session) && wasWorking) {
       startedHere.delete(session.id);
       delete arrivals[session.id];
-      if (stoppedHere.delete(session.id) || viewing.has(session.id)) continue;
+      if (stoppedHere.delete(session.id)) continue;
+      recentlyEnded = [
+        { session, at: now },
+        ...recentlyEnded.filter((entry) => entry.session.id !== session.id),
+      ].slice(0, FINISHED_KEPT);
+      if (viewing.has(session.id)) continue;
       finished = [
         { session, at: now },
         ...finished.filter((entry) => entry.session.id !== session.id),
@@ -179,12 +188,13 @@ export function trackSessions(sessions: SessionSummary[], now = Date.now()) {
 
   const changed =
     !sameList(working, activity.working) ||
+    recentlyEnded !== activity.recentlyEnded ||
     !sameList(
       finished.map((entry) => entry.session),
       activity.finished.map((entry) => entry.session),
     ) ||
     Object.keys(arrivals).join() !== Object.keys(activity.arrivals).join();
-  if (changed) publish({ working, finished, arrivals });
+  if (changed) publish({ working, finished, recentlyEnded, arrivals });
 }
 
 function sameList(a: SessionSummary[], b: SessionSummary[]) {
@@ -208,17 +218,28 @@ export function sessionActivity() {
   return activity;
 }
 
-/** A project's sessions at work, finished, and newly arrived. */
-export function useSessionActivity(projectId: string) {
+/** Active and finished sessions across all projects, or narrowed to `projectId`. */
+export function useSessionActivity(projectId?: string) {
   const current = useSyncExternalStore(subscribe, () => activity);
   return useMemo(
     () => ({
-      working: current.working.filter((session) => session.projectId === projectId),
-      finished: current.finished.filter(
-        (entry) => entry.session.projectId === projectId,
-      ),
+      working: projectId
+        ? current.working.filter((session) => session.projectId === projectId)
+        : current.working,
+      finished: projectId
+        ? current.finished.filter((entry) => entry.session.projectId === projectId)
+        : current.finished,
       arrivals: current.arrivals,
     }),
     [current, projectId],
   );
+}
+
+export function useLiveActivitySessions() {
+  const current = useSyncExternalStore(subscribe, () => activity);
+  return {
+    ready: current !== EMPTY,
+    working: current.working,
+    recentlyEnded: current.recentlyEnded,
+  };
 }

@@ -60,6 +60,7 @@
     "start": "expo start",
     "android": "npm run native:android && expo run:android",
     "ios": "npm run native:ios && expo run:ios",
+    "rebuild:iphone": "sh scripts/rebuild-iphone.sh",
     "web": "expo start --web",
     "lint": "expo lint",
     "eas-build-pre-install": "node scripts/eas-build-pre-install.mjs",

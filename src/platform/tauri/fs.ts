@@ -194,6 +194,7 @@ export type GitChangedFile = {
 };
 
 export type GitDiffIndex = {
+  repoPrefix?: string;
   branch: string | null;
   head: string | null;
   files: GitChangedFile[];

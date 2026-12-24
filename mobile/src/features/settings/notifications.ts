@@ -53,3 +53,27 @@ export function useNotificationPreferences() {
   };
   return { enabled, setEnabled };
 }
+
+const LIVE_ACTIVITY_KEY = "notifications.liveActivity";
+let liveActivityEnabled: boolean | undefined;
+
+function getLiveActivityPreference() {
+  try {
+    return liveActivityEnabled ??= Storage.getItemSync(LIVE_ACTIVITY_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setLiveActivityPreference(enabled: boolean) {
+  liveActivityEnabled = enabled;
+  void Storage.setItem(LIVE_ACTIVITY_KEY, enabled ? "1" : "0");
+  listeners.forEach((listener) => listener());
+}
+
+export function useLiveActivityPreference() {
+  return [
+    useSyncExternalStore(subscribe, getLiveActivityPreference),
+    setLiveActivityPreference,
+  ] as const;
+}

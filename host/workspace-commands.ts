@@ -643,6 +643,7 @@ export class WorkspaceCommands {
     const output = await this.gitCommand(cwd, [
       "log", "--topo-order", "--decorate=short", `--max-count=${count}`,
       "--format=%H%x00%h%x00%P%x00%an%x00%at%x00%D%x00%s%x1e", ...tips,
+      ...(index.repoPrefix ? ["--parents", "--", "."] : []),
     ]).catch(() => "");
     const remotes = remoteNames.split("\n").map((name) => name.trim()).filter(Boolean);
     const commits = output.split("\x1e").flatMap((record) => {
@@ -664,31 +665,43 @@ export class WorkspaceCommands {
 
   private async gitCommitFiles(cwd: unknown, shaInput: unknown) {
     const sha = await this.gitCommitSha(cwd, shaInput);
+    const diff = [
+      "diff-tree", "-z", "--root", "--diff-merges=first-parent", "--relative",
+      "--no-commit-id", "--no-renames", "-r",
+    ];
     const [names, stats] = await Promise.all([
-      this.gitCommand(cwd, ["diff-tree", "--root", "--no-commit-id", "--no-renames", "--name-status", "-r", sha]),
-      this.gitCommand(cwd, ["diff-tree", "--root", "--no-commit-id", "--no-renames", "--numstat", "-r", sha]),
+      this.gitCommand(cwd, [...diff, "--name-status", sha, "--", "."]),
+      this.gitCommand(cwd, [...diff, "--numstat", sha, "--", "."]),
     ]);
-    const counts = new Map(stats.split("\n").filter(Boolean).map((line) => {
-      const [added, removed, path] = line.split("\t");
-      return [path, { additions: Number(added) || 0, deletions: Number(removed) || 0 }] as const;
-    }));
-    return names.split("\n").filter(Boolean).map((line) => {
-      const [code, relativePath] = line.split("\t");
-      return { path: relativePath, relative: relativePath,
+    const counts = new Map<string, { additions: number; deletions: number }>();
+    for (const record of stats.split("\0")) {
+      const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record);
+      if (match) counts.set(match[3], { additions: Number(match[1]) || 0, deletions: Number(match[2]) || 0 });
+    }
+    const fields = names.split("\0");
+    const files = [];
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const [code, relativePath] = [fields[i], fields[i + 1]];
+      files.push({ path: relativePath, relative: relativePath,
         status: code === "A" ? "added" : code === "D" ? "deleted" : "modified",
         ...(counts.get(relativePath) ?? { additions: 0, deletions: 0 }),
-        staged: false, unstaged: false };
-    });
+        staged: false, unstaged: false });
+    }
+    return files;
   }
 
   private async gitCommitFileDiff(cwd: unknown, shaInput: unknown, input: unknown) {
     const sha = await this.gitCommitSha(cwd, shaInput);
     const root = await this.gitRoot(cwd);
     const path = relative(root, workspacePath(root, input)).replace(/\\/g, "/");
-    const parent = await this.gitCommand(root, ["rev-parse", "--verify", `${sha}^`]).catch(() => "");
+    const [parent, prefix] = await Promise.all([
+      this.gitCommand(root, ["rev-parse", "--verify", `${sha}^`]).catch(() => ""),
+      this.gitCommand(root, ["rev-parse", "--show-prefix"]),
+    ]);
+    const gitPath = prefix.slice(0, -1) + path;
     const [original, current] = await Promise.all([
-      parent ? this.gitBlob(root, `${parent.trim()}:${path}`) : Promise.resolve({ bytes: Buffer.alloc(0), tooLarge: false }),
-      this.gitBlob(root, `${sha}:${path}`),
+      parent ? this.gitBlob(root, `${parent.trim()}:${gitPath}`) : Promise.resolve({ bytes: Buffer.alloc(0), tooLarge: false }),
+      this.gitBlob(root, `${sha}:${gitPath}`),
     ]);
     const binary = original.bytes.includes(0) || current.bytes.includes(0);
     const tooLarge = original.tooLarge || current.tooLarge ||

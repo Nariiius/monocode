@@ -6,17 +6,24 @@ module.exports = ({ config }) => {
       ...(config.plugins ?? []),
       "expo-video",
       "react-native-blob-util",
+      "./plugins/with-session-live-activity",
+      "./plugins/with-spaces-safe-updates",
     ],
   };
+  if (process.env.IOS_BUNDLE_IDENTIFIER) {
+    config = {
+      ...config,
+      ios: {
+        ...config.ios,
+        bundleIdentifier: process.env.IOS_BUNDLE_IDENTIFIER,
+      },
+    };
+  }
   return process.env.EXPO_PUBLIC_DEMO_MODE === "1"
     ? {
         ...config,
         name: "Monocode Demo",
         scheme: "monocode-demo",
-        plugins: [
-          ...(config.plugins ?? []),
-          "./plugins/with-spaces-safe-updates",
-        ],
         ios: {
           ...config.ios,
           bundleIdentifier: "dev.usemono.mobile.demo",

@@ -79,6 +79,7 @@ describe("session activity", () => {
     const leave = markViewing("b");
     trackSessions([session("a"), session("b")]);
     expect(sessionActivity().finished).toEqual([]);
+    expect(sessionActivity().recentlyEnded.map((entry) => entry.session.id)).toEqual(["b"]);
     leave();
   });
 
@@ -87,6 +88,7 @@ describe("session activity", () => {
     trackSessions([session("a")]);
     trackSessions([session("a", true)]);
     expect(sessionActivity().finished).toEqual([]);
+    expect(sessionActivity().recentlyEnded).toEqual([]);
     expect(ids(sessionActivity().working)).toEqual(["a"]);
   });
 });
@@ -161,6 +163,8 @@ describe("session activity, missing from the list", () => {
     expect(vi.getTimerCount()).toBe(2);
     dismissAllFinished("p");
     expect(vi.getTimerCount()).toBe(1);
+    dismissAllFinished();
+    expect(vi.getTimerCount()).toBe(0);
     resetSessionActivity();
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(60_000);

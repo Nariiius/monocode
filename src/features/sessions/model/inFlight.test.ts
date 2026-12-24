@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { newTab } from "../../workspace/model/layout";
 import {
   CONTINUE_PROMPT,
+  continuationPrompt,
+  beginContinuation,
   INTERRUPT_MESSAGE,
   canAutoContinue,
   hasInFlightSessions,
@@ -275,5 +277,35 @@ describe("shouldWriteInFlightSnapshot", () => {
     expect(
       shouldWriteInFlightSnapshot("a", [{ sessionId: "a", cwd: "/tmp" }], "a", true),
     ).toBe(false);
+  });
+});
+
+describe("typed recovery", () => {
+  it("uses the interrupted request, partial response and tool state", () => {
+    const session = chat("/tmp/a", { blocks: [
+      { id: "u", role: "user", text: "Fix build" },
+      { id: "a", role: "assistant", text: "Partial answer" },
+      { id: "t", role: "tool", text: "pending tool 123" },
+      { id: "r", role: "reasoning", text: "PRIVATE_REASONING" },
+    ] });
+    const prompt = continuationPrompt(session);
+    for (const text of ["Fix build", "Partial answer", "pending tool 123"])
+      expect(prompt).toContain(text);
+    expect(prompt).not.toContain("PRIVATE_REASONING");
+  });
+  it("retains title, binding and user count and consumes only the recovery queue entry", () => {
+    const session = chat("/tmp/a", {
+      title: "Original title", providerSessionId: "native-binding",
+      queuedMessages: [
+        { id: "resume", text: CONTINUE_PROMPT, attachments: [], turnIntent: "resume" },
+        { id: "next", text: "Next task", attachments: [] },
+      ],
+    });
+    const resumed = beginContinuation(session, "resume");
+    expect(resumed.blocks.filter((b) => b.role === "user")).toEqual(session.blocks);
+    expect(resumed.title).toBe(session.title);
+    expect(resumed.providerSessionId).toBe("native-binding");
+    expect(resumed.queuedMessages?.map((m) => m.id)).toEqual(["next"]);
+    expect(resumed.busy).toBe(true);
   });
 });

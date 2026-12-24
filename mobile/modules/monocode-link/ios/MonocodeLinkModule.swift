@@ -6,6 +6,9 @@ public class MonocodeLinkModule: Module {
     Name("MonocodeLink")
     Constant("nativeTranscriptVersion") { 1 }
     Constant("typingPostureVersion") { 1 }
+    AsyncFunction("syncSessionLiveActivity") { (snapshot: String) async throws in
+      try await SessionLiveActivity.shared.sync(snapshot)
+    }
     View(NativeTranscriptView.self) {
       Events("onStatus", "onAction", "onScrollState")
       Prop("configuration") { (view: NativeTranscriptView, value: String) in

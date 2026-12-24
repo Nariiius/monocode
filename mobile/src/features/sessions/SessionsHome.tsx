@@ -22,6 +22,7 @@ import { themedStyles, useColors } from "@/ui/theme";
 import { EmptySession } from "./EmptySession";
 import { LiveSessions } from "./LiveSessions";
 import { SessionCard } from "./SessionCard";
+import { useSessionActivity } from "./activityStore";
 import {
   filterSessions,
   NO_FILTER,
@@ -33,16 +34,23 @@ import { ARRIVE_MS, useArrivals } from "./useArrivals";
 import { REMOVE_MS, useSessionActions } from "./useSessionActions";
 import { useSessionPages, visibleSessions } from "./useSessionPages";
 
+const SEARCH_GAP = 8;
+const LIVE_GAP = 10;
+const LIVE_PILL = 60;
+const FINISHED_CARD = 48;
+const FINISHED_PEEK = 7;
+const FINISHED_PEEKING = 2;
+
 /**
  * A project's home: its sessions, newest first and paged in as the list
  * scrolls, above the composer that starts a new one. Each row swipes left to
  * rename or delete, as on the desktop sidebar. The search field sits over the
  * composer, between the list and what is being typed, so searching and
- * filtering never takes the composer away. A project with nothing in it keeps
- * the empty screen, its working sessions resting on the composer. The query
- * and filter are the screen's, kept across opening a session and coming back.
- * `active` while the page is in view: it reads the list then, and its
- * spinners only run then.
+ * filtering never takes the composer away, with working sessions resting above
+ * it. A project with nothing in it keeps the empty screen, its working
+ * sessions resting on the composer. The query and filter are the screen's,
+ * kept across opening a session and coming back. `active` while the page is in
+ * view: it reads the list then, and its spinners only run then.
  */
 export function SessionsHome({
   project,
@@ -72,9 +80,20 @@ export function SessionsHome({
   const colors = useColors();
   const styles = useStyles();
   const { sessions, edited, rememberSession } = useWorkspace();
+  const { working, finished } = useSessionActivity();
   const { pageTop, dockBottom, composerHeight } = useSessionLayout();
-  // Room for the search bar over the composer, and the blur under it.
-  const bottom = dockBottom + composerHeight + SEARCH_BAR + 16;
+  const searchOffset = composerHeight + SEARCH_GAP;
+  // Room for the search bar over the composer, the blur under it, and any
+  // working/finished pills resting above search.
+  const baseBottom = dockBottom + searchOffset + SEARCH_BAR + 8;
+  const liveReserve =
+    (working.length > 0 ? LIVE_PILL + LIVE_GAP : 0) +
+    (finished.length > 0
+      ? FINISHED_CARD +
+        Math.min(finished.length - 1, FINISHED_PEEKING) * FINISHED_PEEK +
+        LIVE_GAP
+      : 0);
+  const bottom = baseBottom + liveReserve;
   const needle = query.trim().toLowerCase();
   const recent = sessions.filter((session) => session.projectId === project.id);
   const empty = recent.length === 0;
@@ -182,13 +201,13 @@ export function SessionsHome({
               scrollIndicatorInsets={{ top: pageTop, bottom }}
               showsVerticalScrollIndicator={false}
             />
-            <GradualBlur edge="bottom" height={bottom} color={colors.background} />
+            <GradualBlur edge="bottom" height={baseBottom} color={colors.background} />
             <FileSearchBar
               value={query}
               onChange={onQueryChange}
               placeholder="Search sessions"
               // Over the composer, and riding up with it as it grows.
-              offset={composerHeight + 8}
+              offset={searchOffset}
               accessory={
                 <SessionFilterMenu
                   value={filter}
@@ -197,6 +216,19 @@ export function SessionsHome({
                 />
               }
             />
+            <View
+              pointerEvents="box-none"
+              style={[
+                styles.live,
+                { bottom: dockBottom + searchOffset + SEARCH_BAR + LIVE_GAP },
+              ]}
+            >
+              <LiveSessions
+                onOpen={onOpen}
+                inView={inView}
+                swiping={swiping}
+              />
+            </View>
           </>
         )}
       </View>
@@ -229,7 +261,6 @@ function ProjectEmptySession({
       hasPhoto={!!settings.image}
       accessory={
         <LiveSessions
-          projectId={project.id}
           onOpen={onOpen}
           inView={inView}
           swiping={swiping}
@@ -319,6 +350,11 @@ const SessionRow = memo(function SessionRow({
 const useStyles = themedStyles((colors) => ({
   page: {
     flex: 1,
+  },
+  live: {
+    position: "absolute",
+    left: 0,
+    right: 0,
   },
   list: {
     paddingHorizontal: 10,

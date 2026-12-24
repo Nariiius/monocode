@@ -27,8 +27,7 @@ export type HarnessId =
   | "fx"
   | "hermes"
   | "antigravity"
-  | "devin"
-  | "freebuff";
+  | "devin";
 
 export const HARNESSES: HarnessId[] = [
   "claude",
@@ -42,7 +41,6 @@ export const HARNESSES: HarnessId[] = [
   "hermes",
   "antigravity",
   "devin",
-  "freebuff",
   "claude-web",
 ];
 
@@ -276,6 +274,7 @@ export type MonoSessionCompletion = {
 };
 
 export type QueuedMessage = {
+  turnIntent?: "continue" | "resume";
   id: string;
   /** User bubble already shown optimistically in a Mono's conversation. */
   blockId?: string;
@@ -555,7 +554,6 @@ export const HARNESS_LABEL: Record<HarnessId, string> = {
   hermes: "hermes",
   antigravity: "antigravity",
   devin: "devin",
-  freebuff: "freebuff",
 };
 
 export const HARNESS_TITLE: Record<HarnessId, string> = {
@@ -571,7 +569,6 @@ export const HARNESS_TITLE: Record<HarnessId, string> = {
   hermes: "Hermes Agent",
   antigravity: "Antigravity",
   devin: "Devin",
-  freebuff: "Freebuff",
 };
 
 /** fx ACP rejects attachment prompt blocks. */

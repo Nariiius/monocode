@@ -4,7 +4,6 @@ import codex from "../../../assets/providers/codex.svg";
 import cursor from "../../../assets/providers/cursor.svg";
 import devin from "../../../assets/providers/devin.svg";
 import fx from "../../../assets/providers/fx.svg";
-import freebuff from "../../../assets/providers/freebuff.svg";
 import grok from "../../../assets/providers/grok.svg";
 import hermes from "../../../assets/providers/hermes.svg";
 import omp from "../../../assets/providers/omp.svg";
@@ -26,7 +25,6 @@ export const HARNESS_ICONS: Record<HarnessId, string> = {
   hermes,
   antigravity,
   devin,
-  freebuff,
 };
 
 /** White marks that must follow `currentColor` so they stay visible in light mode. */
@@ -38,7 +36,6 @@ export const MONOCHROME_HARNESSES = new Set<HarnessId>([
   "fx",
   "hermes",
   "devin",
-  "freebuff",
 ]);
 
 function MonoIcon({
@@ -86,7 +83,7 @@ export function HarnessIcon({
       </MonoIcon>
     );
   }
-  if (harness === "hermes" || harness === "devin" || harness === "freebuff") {
+  if (harness === "hermes" || harness === "devin") {
     const mark = HARNESS_ICONS[harness];
     return (
       <span
