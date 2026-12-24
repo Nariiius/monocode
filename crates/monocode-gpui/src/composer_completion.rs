@@ -159,6 +159,9 @@ impl Completion {
                 "/export",
                 "/delegate",
                 "/review",
+                "/send-at",
+                "/send-list",
+                "/send-cancel",
             ]
             .map(str::to_owned)
             .into_iter()
@@ -240,6 +243,9 @@ impl Completion {
             "/export",
             "/delegate",
             "/review",
+            "/send-at",
+            "/send-list",
+            "/send-cancel",
         ]
         .map(str::to_owned)
         .into_iter()
@@ -622,6 +628,9 @@ impl Completion {
                     "/export",
                     "/delegate",
                     "/review",
+                    "/send-at",
+                    "/send-list",
+                    "/send-cancel",
                 ]
                 .map(str::to_owned)
                 .into_iter()
@@ -1175,6 +1184,9 @@ mod tests {
                         "/export",
                         "/delegate",
                         "/review",
+                        "/send-at",
+                        "/send-list",
+                        "/send-cancel",
                         "/alpha",
                         "/zebra",
                     ]

@@ -34,6 +34,9 @@ pub(super) struct State {
     /// the Needs You outcome rows.
     pub(super) delegate_transcripts: HashMap<String, String>,
     pub(super) delegate_titles: HashMap<String, String>,
+    /// Delayed-send delivery timer armed + last queue-file check (ms).
+    pub(super) scheduled_armed: bool,
+    pub(super) scheduled_last_check_ms: i64,
     pub(super) file_claims: monocode_core::delegation::Claims,
 }
 

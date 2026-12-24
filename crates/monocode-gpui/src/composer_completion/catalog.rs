@@ -307,6 +307,21 @@ fn complete_commands(
             "Review changes",
             "Fresh read-only review by another provider: /review <provider> <model> [request]",
         ),
+        (
+            "send-at",
+            "Send later",
+            "Queue this message for later: /send-at +30m <message>, /send-at 18:30 <message>, or /send-at 2026-01-02 09:00 <message>",
+        ),
+        (
+            "send-list",
+            "List scheduled",
+            "Show messages scheduled with /send-at for this session",
+        ),
+        (
+            "send-cancel",
+            "Cancel scheduled",
+            "Cancel a scheduled message by id prefix: /send-cancel <id>",
+        ),
     ]
     .into_iter()
     .enumerate()

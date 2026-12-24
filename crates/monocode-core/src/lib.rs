@@ -44,6 +44,7 @@ pub mod resilience;
 pub mod resources;
 pub mod response;
 pub mod room;
+pub mod scheduled;
 pub mod scm;
 pub mod session_filters;
 pub mod session_groups;

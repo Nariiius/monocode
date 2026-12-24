@@ -16,6 +16,9 @@ pub(super) enum LocalCommand<'a> {
     Export,
     Delegate(&'a str),
     Review(&'a str),
+    SendAt(&'a str),
+    SendList,
+    SendCancel(&'a str),
 }
 
 impl Conversation {
@@ -61,6 +64,15 @@ impl Conversation {
         }
         if let Some(args) = monocode_core::composer::consume_command(text, "review") {
             return Some(LocalCommand::Review(args));
+        }
+        if let Some(args) = monocode_core::composer::consume_command(text, "send-at") {
+            return Some(LocalCommand::SendAt(args));
+        }
+        if let Some(args) = monocode_core::composer::consume_command(text, "send-cancel") {
+            return Some(LocalCommand::SendCancel(args));
+        }
+        if text.eq_ignore_ascii_case("/send-list") {
+            return Some(LocalCommand::SendList);
         }
         text.eq_ignore_ascii_case("/compact")
             .then_some(LocalCommand::Compact)
@@ -124,6 +136,17 @@ impl Conversation {
                 if !self.input.read(cx).is_composing() {
                     self.delegate_command(args, true, cx);
                 }
+            }
+            LocalCommand::SendAt(args) => {
+                let args = args.to_owned();
+                if !self.input.read(cx).is_composing() {
+                    self.schedule_command(&args, cx);
+                }
+            }
+            LocalCommand::SendList => self.send_list_command(cx),
+            LocalCommand::SendCancel(args) => {
+                let args = args.to_owned();
+                self.send_cancel_command(&args, cx);
             }
         }
         true

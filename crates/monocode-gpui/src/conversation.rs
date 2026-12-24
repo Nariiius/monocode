@@ -25,6 +25,7 @@ mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
 mod room;
+mod scheduled_send;
 pub(crate) mod session_fork;
 #[cfg(test)]
 mod submission_tests;
@@ -4763,6 +4764,7 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.load_room(cx);
         self.restore_goal();
+        self.arm_scheduled_if_pending(cx);
         if self._input_focus.is_none() {
             let focus = self.input.focus_handle(cx);
             self._input_focus = Some([
