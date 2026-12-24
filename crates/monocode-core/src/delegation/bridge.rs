@@ -458,4 +458,80 @@ mod tests {
         assert_eq!(reply["result"]["outcome"], "completed");
         let _ = CommandSpec::new(&["true"]);
     }
+
+    /// Live round-trip: bridge client -> capability server -> a handler that
+    /// runs a real Codex worker via `provider::run` (the same call the GPUI
+    /// handler makes) -> structured reply. Opt-in because it spends a real
+    /// subscription turn: `cargo test -p monocode-core live_codex_delegate -- --ignored`
+    #[test]
+    #[ignore = "live provider: spends a real Codex subscription turn"]
+    fn live_codex_delegate_round_trip() {
+        use crate::provider::{Event, Kind, Request};
+        use std::sync::{atomic::AtomicBool, Arc};
+        let model = std::env::var("MONOCODE_CODEX_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
+        let (server, calls) = Server::start().unwrap();
+        let env = server.environment("session:live", "/usr/bin/monocode-gpui");
+        let address: std::net::SocketAddr = env["MONOCODE_DELEGATE_ENDPOINT"].parse().unwrap();
+        let token = env["MONOCODE_DELEGATE_TOKEN"].clone();
+        let handler_model = model.clone();
+        let handler = std::thread::spawn(move || {
+            let call = calls.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(call.action, "delegate_task");
+            let req: DelegateRequest =
+                serde_json::from_value(call.input.clone()).unwrap();
+            let v = crate::delegation::validate_delegate(&req).unwrap();
+            assert_eq!(v.kind, Kind::Codex);
+            let mut settings = crate::agent::Settings::default();
+            settings.access = crate::agent::AccessMode::ReadOnly;
+            settings.text_only = true;
+            let request = Request {
+                kind: v.kind,
+                binary: crate::provider::resolve(v.kind).expect("codex installed"),
+                cwd: std::env::temp_dir(),
+                prompt: crate::delegation::delegate_prompt(
+                    &v,
+                    None,
+                ),
+                provider_id: None,
+                model: Some(handler_model),
+                settings,
+            };
+            let mut answer = String::new();
+            let result = crate::provider::run(
+                request,
+                Arc::new(AtomicBool::new(false)),
+                |events| {
+                    for event in events {
+                        if let Event::Text(text) = event {
+                            answer.push_str(&text);
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let reply = match result {
+                Ok(()) => Ok(json!({"outcome":"completed","provider":"codex","answer":answer})),
+                Err(error) => Err(error),
+            };
+            let _ = call.reply.send(reply);
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"actor":"session:live","token":token,"id":"live-1","action":"delegate_task","input":{"provider":"codex","model":model,"mode":"read_only","task":"Reply with exactly: DELEGATE_OK"}})
+        )
+        .unwrap();
+        let mut raw = String::new();
+        BufReader::new(&stream)
+            .take(1024 * 1024)
+            .read_line(&mut raw)
+            .unwrap();
+        handler.join().unwrap();
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["outcome"], "completed");
+        let answer = reply["result"]["answer"].as_str().unwrap_or("");
+        assert!(answer.contains("DELEGATE_OK"), "worker answer: {answer}");
+    }
 }
