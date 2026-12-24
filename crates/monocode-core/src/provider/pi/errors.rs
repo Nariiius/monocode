@@ -2,7 +2,7 @@
 //! or a mention of its Terms in ordinary provider/assistant text.
 use serde_json::Value;
 
-pub(super) fn google_account_restriction(raw: &str) -> Option<String> {
+pub(crate) fn google_account_restriction(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let payload = raw
         .strip_prefix("Cloud Code Assist API error (403):")

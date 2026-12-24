@@ -6,7 +6,7 @@ pub(super) use crate::workspace::AppView;
 
 impl Shell {
     pub(super) fn open_computer_use(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prepare_app_view(window, cx);
+        self.prepare_tool_pane(window, cx);
         if self.computer_use.is_none() {
             let root = locked(&self.store)
                 .map(|store| store.discovery_data_dir())
@@ -37,7 +37,7 @@ impl Shell {
             self.open_view_pane(pane, window, cx);
             return;
         }
-        self.prepare_app_view(window, cx);
+        self.prepare_tool_pane(window, cx);
         if self.browser.is_none() {
             let root = locked(&self.store)
                 .map(|store| store.discovery_data_dir())
@@ -67,7 +67,6 @@ impl Shell {
     ) {
         let lower = action.url.to_ascii_lowercase();
         if lower.starts_with("mailto:") {
-            self.web_link_revision += 1;
             cx.open_url(&action.url);
             return;
         }
@@ -77,44 +76,94 @@ impl Shell {
         let Ok(url) = monocode_core::browser::address(&action.url) else {
             return;
         };
-        let cwd = action.cwd.clone().unwrap_or_else(|| {
-            self.workspace
-                .active
-                .and_then(|id| self.sessions.get(&id))
-                .filter(|chat| chat.read(cx).summary.cwd == self.workspace.project)
-                .map(|chat| chat.read(cx).execution_cwd().to_owned())
-                .unwrap_or_else(|| self.workspace.project.clone())
-        });
-        let root = locked(&self.store)
-            .map(|store| store.discovery_data_dir())
-            .unwrap_or_else(|_| crate::data_dir());
-        let revision = self.navigation_revision;
-        self.web_link_revision += 1;
-        let link_revision = self.web_link_revision;
-        let action = action.clone();
-        let work_cwd = cwd.clone();
-        let work = cx.background_executor().spawn(async move {
-            action.embedded.unwrap_or_else(|| {
-                monocode_core::browser::link_destination(&root, &work_cwd).unwrap_or(false)
-            }) ^ action.invert
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let embedded = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.navigation_revision != revision || this.web_link_revision != link_revision {
-                    return;
+        if action.external {
+            cx.open_url(&url);
+            return;
+        }
+        self.open_browser(window, cx);
+        if let Some(browser) = &self.browser {
+            browser.update(cx, |browser, cx| browser.open_url(&url, true, cx));
+        }
+    }
+    fn browser_context_target(
+        &self,
+        project: &str,
+        cx: &App,
+    ) -> Result<Entity<Conversation>, String> {
+        let matches = |id: i64| {
+            self.sessions
+                .get(&id)
+                .filter(|chat| chat.read(cx).execution_cwd() == project)
+                .cloned()
+        };
+        if let Some(chat) = self
+            .workspace
+            .active
+            .map(|id| self.workspace.session_for_pane(id))
+            .and_then(matches)
+        {
+            return Ok(chat);
+        }
+        let browser_tab = self
+            .workspace
+            .view_pane(&TitleTab::App(AppView::Browser))
+            .and_then(|pane| self.workspace.tab_of(pane))
+            .or_else(|| self.workspace.active_tab());
+        let mut sibling_cwd = None;
+        if let Some(tab) = browser_tab {
+            let leaves: Vec<i64> = self
+                .workspace
+                .layout(tab)
+                .leaf_ids()
+                .into_iter()
+                .map(|id| self.workspace.session_for_pane(id))
+                .collect();
+            let preferred = [
+                self.workspace.project_focus.get(project).copied(),
+                self.workspace
+                    .project_focus
+                    .get(&self.workspace.project)
+                    .copied(),
+                Some(self.workspace.tab_focus(tab)),
+            ];
+            for id in preferred.into_iter().flatten() {
+                if leaves.contains(&id)
+                    && let Some(chat) = matches(id)
+                {
+                    return Ok(chat);
                 }
-                if embedded {
-                    this.open_browser_project(cwd, window, cx);
-                    if let Some(browser) = &this.browser {
-                        browser.update(cx, |browser, cx| browser.open_url(url.as_str(), true, cx));
-                    }
-                } else {
-                    cx.open_url(url.as_str());
+            }
+            for id in leaves {
+                if let Some(chat) = matches(id) {
+                    return Ok(chat);
                 }
-            });
-        })
-        .detach();
+                if sibling_cwd.is_none()
+                    && let Some(chat) = self.sessions.get(&id)
+                {
+                    sibling_cwd = Some(chat.read(cx).execution_cwd().to_owned());
+                }
+            }
+        }
+        for key in [project, self.workspace.project.as_str()] {
+            if let Some(chat) = self.workspace.project_focus.get(key).copied().and_then(matches) {
+                return Ok(chat);
+            }
+        }
+        let name = |path: &str| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| path.to_owned())
+        };
+        if let Some(chat_cwd) = sibling_cwd {
+            return Err(format!(
+                "This browser is on \"{}\", while the chat beside it is in \"{}\".",
+                name(project),
+                name(&chat_cwd),
+            ));
+        }
+        Err("Open a conversation in this browser project before sending its context.".into())
     }
     fn browser_context(
         &mut self,
@@ -124,23 +173,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let project = browser.read(cx).project().to_owned();
-        let session = self
-            .workspace
-            .active
-            .and_then(|id| self.sessions.get(&id).cloned())
-            .filter(|chat| chat.read(cx).execution_cwd() == project);
-        let Some(session) = session else {
-            browser.update(cx, |view, cx| {
-                view.acknowledge_annotation(
-                    false,
-                    Some(
-                        "Open a conversation in this browser project before sending its context."
-                            .into(),
-                    ),
-                    cx,
-                )
-            });
-            return;
+        let session = match self.browser_context_target(&project, cx) {
+            Ok(session) => session,
+            Err(message) => {
+                browser.update(cx, |view, cx| {
+                    view.acknowledge_annotation(false, Some(message), cx)
+                });
+                return;
+            }
         };
         let expected = match session.read(cx).external_context_attachments(cx) {
             Ok(paths) => paths,
@@ -189,6 +229,9 @@ impl Shell {
 
     pub(super) fn app_view_label(&self) -> Option<&'static str> {
         self.active_app_view.map(|view| match view {
+            AppView::Project => "Project",
+            AppView::Genome => "Genome",
+            AppView::Attention => "Needs You",
             AppView::Inbox => "Inbox",
             AppView::Notes => "Notes",
             AppView::Automations => "Automations",
@@ -385,15 +428,273 @@ impl Shell {
         cx.notify();
     }
 
+    /// Watches for agents asking to use the browser or Computer Use, and asks
+    /// the user. Nothing is granted until the user answers Allow.
+    pub(crate) fn watch_access_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(700))
+                    .await;
+                let Ok(root) = this.update(cx, |this, _| {
+                    locked(&this.store).map(|store| store.discovery_data_dir())
+                }) else {
+                    break;
+                };
+                let Ok(root) = root else { continue };
+                let scan = root.clone();
+                let open = cx
+                    .background_executor()
+                    .spawn(async move { monocode_core::access_request::pending(&scan) })
+                    .await;
+                if open.is_empty() {
+                    continue;
+                }
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.present_access_request(root, open, window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Keeps public model facts and prices current. Usage costs and the model
+    /// pickers read these rates, so a stale cache would misprice new usage.
+    /// The refresh is a no-op while the cache is under six hours old, and a
+    /// failed fetch keeps the last good copy.
+    pub(crate) fn watch_model_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(test) {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let path = crate::data_dir().join("model-metadata.json");
+            let warm = path.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = monocode_core::catalog::online::load_cached(&warm);
+                })
+                .await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(30))
+                .await;
+            loop {
+                let target = path.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = monocode_core::catalog::online::refresh(&target, false);
+                    })
+                    .await;
+                if this.update(cx, |_, _| ()).is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2 * 60 * 60))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Keeps the stored usage current in the background. Scans resume from saved
+    /// file offsets, so each pass reads only what changed since the last one and
+    /// the Usage page can open on stored data without scanning first.
+    pub(crate) fn watch_usage_ledger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            // Leave start-up alone: the first pass can read a lot of history.
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(20))
+                .await;
+            loop {
+                let Ok(setup) = this.update(cx, |this, _| {
+                    locked(&this.store).ok().map(|store| {
+                        (
+                            store.discovery_data_dir().join("usage-history.sqlite"),
+                            monocode_core::session_discovery::default_sources(&store)
+                                .unwrap_or_default(),
+                        )
+                    })
+                }) else {
+                    break;
+                };
+                if let Some((path, sources)) = setup
+                    && !sources.is_empty()
+                {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let cancel = std::sync::atomic::AtomicBool::new(false);
+                            monocode_core::usage_import::refresh(&path, &sources, &cancel);
+                        })
+                        .await;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(300))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn present_access_request(
+        &mut self,
+        root: std::path::PathBuf,
+        open: Vec<monocode_core::access_request::Request>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use monocode_core::access_request::BROWSER;
+        if self.access_prompt_open {
+            return;
+        }
+        let Some(request) = open
+            .into_iter()
+            .find(|request| !self.access_seen.contains(&request.id))
+        else {
+            return;
+        };
+        if self.access_seen.len() > 256 {
+            self.access_seen.clear();
+        }
+        self.access_seen.insert(request.id.clone());
+        self.access_prompt_open = true;
+        let folder = std::path::Path::new(&request.cwd)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| request.cwd.clone());
+        let (title, scope) = if request.kind == BROWSER {
+            (
+                "Let an agent use the browser?",
+                "It can read and operate pages in this worktree’s embedded Browser pane, including its open tabs and sign-ins. You can take control or stop it at any time."
+                    .to_owned(),
+            )
+        } else if matches!(
+            request.target.trim().to_lowercase().as_str(),
+            "" | "full" | "desktop" | "all"
+        ) {
+            (
+                "Let an agent control your whole computer?",
+                "It can see and operate every desktop app, not one chosen app. Stop revokes it at once."
+                    .to_owned(),
+            )
+        } else {
+            (
+                "Let an agent control an app?",
+                format!(
+                    "It asks for control of \"{}\" only. Stop revokes it at once.",
+                    request.target
+                ),
+            )
+        };
+        let reason = if request.reason.is_empty() {
+            "No reason given.".to_owned()
+        } else {
+            format!("Reason: {}", request.reason)
+        };
+        let detail =
+            format!("An agent working in \"{folder}\" asks for access.\n\n{reason}\n\n{scope}");
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            title,
+            Some(&detail),
+            &["Allow", "Deny"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.access_prompt_open = false;
+                // Anything but an explicit Allow, including dismissal, denies.
+                let allowed = matches!(answer, Ok(0));
+                this.answer_access_request(&root, &request, allowed, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn answer_access_request(
+        &mut self,
+        root: &std::path::Path,
+        request: &monocode_core::access_request::Request,
+        allowed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use monocode_core::access_request::{BROWSER, respond};
+        if !allowed {
+            let _ = respond(root, &request.id, false, "The user rejected the request");
+            return;
+        }
+        if request.kind == BROWSER {
+            let result = (|| {
+                let profile = std::path::Path::new(&request.profile);
+                let cwd = self
+                    .sessions
+                    .values()
+                    .map(|chat| chat.read(cx).execution_cwd().to_owned())
+                    .chain(std::iter::once(self.workspace.project.clone()))
+                    .find(|cwd| monocode_core::browser::project_directory(root, cwd) == profile)
+                    .ok_or("Start a new turn to get this worktree’s browser profile")?;
+                self.open_browser_project(cwd.clone(), window, cx);
+                let browser = self
+                    .browser
+                    .clone()
+                    .ok_or("Browser pane could not open")?;
+                browser.update(cx, |browser, cx| {
+                    browser.set_project(cwd, cx);
+                    browser.allow_agent_access(cx)
+                })
+            })();
+            let _ = match result {
+                Ok(()) => respond(
+                    root,
+                    &request.id,
+                    true,
+                    "Browser access is on for this worktree. Run browser tabs with the supplied profile path.",
+                ),
+                Err(error) => respond(root, &request.id, false, &error),
+            };
+        } else {
+            self.open_computer_use(window, cx);
+            if let Some(manager) = self.computer_use.clone() {
+                let (id, target) = (request.id.clone(), request.target.clone());
+                manager.update(cx, |view, cx| view.approve_agent_request(id, target, cx));
+            } else {
+                let _ = respond(root, &request.id, false, "Computer Use could not open");
+            }
+        }
+    }
+
     fn prepare_app_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view_inner(true, window, cx);
+    }
+
+    /// Tool panes (Browser, Computer Use) open beside the current surface:
+    /// they must not close the Monos manager, whose active Mono is remembered
+    /// state (a Mono PR card opening its browser used to forget it).
+    fn prepare_tool_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view_inner(false, window, cx);
+    }
+
+    fn prepare_app_view_inner(
+        &mut self,
+        close_monos: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.leave_app_search(cx);
         self.close_preview(cx);
         self.close_menu(cx);
         if self.settings.is_some() {
             self.close_settings(window, cx);
         }
-        if let Some(monos) = self.monos.clone() {
-            monos.update(cx, |monos, cx| monos.close(cx));
+        if close_monos {
+            if let Some(monos) = self.monos.clone() {
+                monos.update(cx, |monos, cx| monos.close(cx));
+            }
         }
         self.navigation_revision += 1;
         self.review_focused = false;
@@ -439,6 +740,9 @@ impl Shell {
     pub(super) fn body_for_app_view(&self, view: AppView) -> Option<AnyElement> {
         match view {
             AppView::Notes => self.notes.clone().map(IntoElement::into_any_element),
+            AppView::Project => self.project.clone().map(IntoElement::into_any_element),
+            AppView::Genome => self.genome.clone().map(IntoElement::into_any_element),
+            AppView::Attention => self.attention.clone().map(IntoElement::into_any_element),
             AppView::Inbox => self.inbox.clone().map(IntoElement::into_any_element),
             AppView::Automations => self.automations.clone().map(IntoElement::into_any_element),
             AppView::Usage => self
@@ -472,6 +776,11 @@ impl Shell {
     ) -> bool {
         let focus = match Some(view) {
             Some(AppView::Notes) => self.notes.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::Project) => self.project.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::Genome) => self.genome.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::Attention) => {
+                self.attention.as_ref().map(|view| view.focus_handle(cx))
+            }
             Some(AppView::Inbox) => self.inbox.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Automations) => {
                 self.automations.as_ref().map(|view| view.focus_handle(cx))
@@ -543,6 +852,100 @@ impl Shell {
             inbox.update(cx, |inbox, cx| inbox.refresh(cx));
         }
         self.show_app_view(AppView::Inbox, window, cx);
+    }
+
+    pub(super) fn open_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        self.ensure_attention(window, cx);
+        self.show_app_view(AppView::Attention, window, cx);
+    }
+
+    pub(super) fn open_project_ops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        self.ensure_project_ops(window, cx);
+        self.show_app_view(AppView::Project, window, cx);
+    }
+
+    pub(super) fn ensure_project_ops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            let view = cx.new(|cx| project::ProjectView::new(cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &project::Event, window, cx| match event {
+                    project::Event::Close => this.close_app_view(window, cx),
+                    project::Event::OpenUrl(url) => {
+                        this.open_browser(window, cx);
+                        if let Some(browser) = &this.browser {
+                            browser.update(cx, |browser, cx| browser.open_url(url, true, cx));
+                        }
+                    }
+                },
+            ));
+            self.project = Some(view);
+        }
+        let project_root = self.workspace.project.clone();
+        if let Some(view) = &self.project {
+            view.update(cx, |view, cx| view.refresh(project_root, cx));
+        }
+    }
+
+    pub(super) fn open_genome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        self.ensure_genome(window, cx);
+        self.show_app_view(AppView::Genome, window, cx);
+    }
+
+    pub(super) fn ensure_genome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.genome.is_none() {
+            let view = cx.new(|cx| genome::GenomeView::new(cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &genome::Event, window, cx| match event {
+                    genome::Event::Close => this.close_app_view(window, cx),
+                    genome::Event::OpenPath(path) => {
+                        let cwd = this.workspace.project.clone();
+                        this.open_review(
+                            crate::review::ReviewTab::File {
+                                cwd,
+                                path: path.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ));
+            self.genome = Some(view);
+        }
+        let project = self.workspace.project.clone();
+        if let Some(view) = &self.genome {
+            view.update(cx, |view, cx| view.refresh(project, cx));
+        }
+    }
+
+    pub(super) fn ensure_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attention.is_none() {
+            let view = cx.new(|cx| attention::AttentionView::new(cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &attention::Event, window, cx| match event {
+                    attention::Event::Close => this.close_app_view(window, cx),
+                    attention::Event::OpenSession(id) => this.open(*id, window, cx),
+                },
+            ));
+            self.attention = Some(view);
+        }
+        let items: Vec<monocode_core::resilience::AttentionItem> = self
+            .sessions
+            .values()
+            .flat_map(|conv| conv.read(cx).attention_items())
+            .collect();
+        if let Some(view) = &self.attention {
+            view.update(cx, |view, cx| view.refresh(items, cx));
+        }
     }
 
     pub(super) fn ensure_background_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -652,7 +1055,7 @@ impl Shell {
             .map(|store| store.discovery_data_dir().join("usage-history.sqlite"));
         let sources = locked(&self.store)
             .ok()
-            .and_then(|store| monocode_core::session_discovery::default_sources(&store).ok())
+            .and_then(|store| monocode_core::usage_import::default_sources(&store).ok())
             .unwrap_or_default();
         if self.usage_dashboard.is_none() {
             let view = cx.new(|cx| {
@@ -711,6 +1114,13 @@ impl Shell {
                 window,
                 |this, _, event: &crate::limits_dashboard::Event, window, cx| match event {
                     crate::limits_dashboard::Event::Close => this.close_app_view(window, cx),
+                    crate::limits_dashboard::Event::Providers(providers) => {
+                        this.workspace.preferences.limits_providers = providers.clone();
+                        cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                            prefs.limits_providers = providers.clone();
+                        });
+                        this.save_state(cx);
+                    }
                 },
             ));
             self.limits_dashboard = Some(view);
@@ -901,6 +1311,26 @@ mod tool_navigation_tests {
             .unwrap();
     }
     #[gpui::test]
+    fn limits_provider_selection_is_saved_in_workspace_state(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let (view, store) = window
+            .update(cx, |shell, window, cx| {
+                shell.open_limits(window, cx);
+                (shell.limits_dashboard.clone().unwrap(), shell.store.clone())
+            })
+            .unwrap();
+        for selection in [Some(vec!["codex".to_owned()]), Some(vec![]), None] {
+            view.update(cx, |_, cx| {
+                cx.emit(crate::limits_dashboard::Event::Providers(selection.clone()));
+            });
+            cx.run_until_parked();
+            let saved = locked(&store).unwrap().ui_state().unwrap().unwrap();
+            let restored: crate::workspace::Workspace = serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored.preferences.limits_providers, selection);
+        }
+    }
+
+    #[gpui::test]
     fn browser_and_computer_use_follow_title_navigation_without_replacing_chats(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -946,38 +1376,181 @@ mod tool_navigation_tests {
             .unwrap();
         cx.run_until_parked();
     }
+    #[cfg(target_os = "macos")]
     #[gpui::test]
-    fn web_links_discard_superseded_and_departed_requests(cx: &mut gpui::TestAppContext) {
+    fn approval_enables_agent_access_on_the_embedded_browser_without_a_new_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use monocode_core::{access_request, browser};
+
+        cx.executor().allow_parking();
+        let profile = std::env::temp_dir().join(format!(
+            "monocode-browser-approval-{}",
+            monocode_core::mono::new_id()
+        ));
+        let root = profile.as_path();
+        let (window, agent_session, active_session) = crate::shell::tests::window(cx);
+        let windows_before = cx.windows().len();
+        let (cwd, user_browser) = window
+            .update(cx, |shell, window, cx| {
+                shell.open(agent_session, window, cx);
+                let cwd = shell.sessions[&agent_session]
+                    .read(cx)
+                    .execution_cwd()
+                    .to_owned();
+                shell.open(active_session, window, cx);
+                let user_browser =
+                    cx.new(|cx| crate::browser::Browser::new(cwd.clone(), root.to_path_buf(), cx));
+                shell.browser = Some(user_browser.clone());
+                let dir = browser::project_directory(root, &cwd);
+                let stale = access_request::Request {
+                    id: "11111111-1111-4111-8111-111111111111".into(),
+                    kind: access_request::BROWSER.into(),
+                    reason: String::new(),
+                    target: String::new(),
+                    cwd: cwd.clone(),
+                    profile: root
+                        .join("browser-agents")
+                        .join(format!("{agent_session}-stale"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    created_ms: 0,
+                };
+                shell.answer_access_request(root, &stale, true, window, cx);
+                assert!(!dir.join("agent-access.json").exists());
+
+                let request = access_request::Request {
+                    id: "75850481-5f51-4f51-bbfa-a17203705a4d".into(),
+                    kind: access_request::BROWSER.into(),
+                    reason: String::new(),
+                    target: String::new(),
+                    cwd: cwd.clone(),
+                    profile: dir.to_string_lossy().into_owned(),
+                    created_ms: 0,
+                };
+                shell.answer_access_request(root, &request, true, window, cx);
+                assert_eq!(shell.browser.as_ref(), Some(&user_browser));
+                assert!(
+                    shell
+                        .workspace
+                        .view_pane(&TitleTab::App(AppView::Browser))
+                        .is_some()
+                );
+                assert!(dir.join("agent-access.json").is_file());
+                (cwd, user_browser)
+            })
+            .unwrap();
+        assert_eq!(cx.windows().len(), windows_before);
+        cx.run_until_parked();
+
+        let directory = browser::project_directory(root, &cwd);
+        let request = std::thread::spawn(move || {
+            browser::request(
+                &directory,
+                serde_json::json!({"action":"claim","owner":"agent-test"}),
+            )?;
+            browser::request(
+                &directory,
+                serde_json::json!({
+                    "action":"open","owner":"agent-test","url":"https://example.invalid/agent"
+                }),
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !request.is_finished() {
+            cx.run_until_parked();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Embedded Browser transport did not answer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(request.join().unwrap().unwrap()["tab"].is_string());
+        user_browser.update(cx, |browser, cx| {
+            assert_eq!(browser.selected_url(), "https://example.invalid/agent");
+            browser.emergency_stop(cx);
+        });
+        assert!(
+            !browser::project_directory(root, &cwd)
+                .join("agent-access.json")
+                .exists()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn web_links_open_in_monocode_unless_the_system_is_requested(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = crate::shell::tests::window(cx);
-        let request = |url: &str| crate::web_links::Open {
+        let request = |url: &str, external| crate::web_links::Open {
             url: url.into(),
-            cwd: None,
-            invert: false,
-            embedded: Some(false),
+            external,
         };
         window
             .update(cx, |shell, window, cx| {
-                shell.route_web_link(&request("https://first.example"), window, cx);
-                shell.route_web_link(&request("HTTPS://latest.example"), window, cx);
+                shell.route_web_link(&request("https://first.example", false), window, cx);
+                shell.route_web_link(&request("https://example.com", false), window, cx);
+                assert!(
+                    shell
+                        .workspace
+                        .view_pane(&TitleTab::App(AppView::Browser))
+                        .is_some()
+                );
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(cx.opened_url().as_deref(), Some("https://latest.example/"));
         window
             .update(cx, |shell, window, cx| {
-                shell.route_web_link(&request("https://departed.example"), window, cx);
-                shell.navigation_revision += 1;
+                assert_eq!(
+                    shell.browser.as_ref().unwrap().read(cx).selected_url(),
+                    "https://example.com/"
+                );
+                shell.route_web_link(&request("HTTPS://system.example", true), window, cx);
             })
             .unwrap();
-        cx.run_until_parked();
-        assert_eq!(cx.opened_url().as_deref(), Some("https://latest.example/"));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://system.example/"));
         window
             .update(cx, |shell, window, cx| {
-                shell.route_web_link(&request("https://superseded.example"), window, cx);
-                shell.route_web_link(&request("MAILTO:test@example.com"), window, cx);
+                assert_eq!(
+                    shell.browser.as_ref().unwrap().read(cx).selected_url(),
+                    "https://example.com/"
+                );
+                shell.route_web_link(&request("MAILTO:test@example.com", false), window, cx);
             })
             .unwrap();
-        cx.run_until_parked();
         assert_eq!(cx.opened_url().as_deref(), Some("MAILTO:test@example.com"));
+    }
+
+    #[gpui::test]
+    fn browser_context_targets_sibling_chat_when_browser_pane_is_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, other_session, chat_session) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.open(other_session, window, cx);
+                shell.open(chat_session, window, cx);
+                let chat_cwd = shell.sessions[&chat_session]
+                    .read(cx)
+                    .execution_cwd()
+                    .to_owned();
+                shell.open_browser(window, cx);
+                let browser_pane = shell
+                    .workspace
+                    .view_pane(&TitleTab::App(AppView::Browser))
+                    .unwrap();
+                // Simulate clicking inside the Browser pane before hitting Send.
+                shell.workspace.active = Some(browser_pane);
+                assert_ne!(shell.workspace.active, Some(chat_session));
+                let target = shell.browser_context_target(&chat_cwd, cx).unwrap();
+                assert_eq!(target.read(cx).summary.id, chat_session);
+
+                // A different browser project reports both folder names instead of claiming no chat is open.
+                let err = shell
+                    .browser_context_target("/work/other-repo", cx)
+                    .unwrap_err();
+                assert!(err.contains("other-repo"), "{err}");
+                assert!(err.contains("monocode"), "{err}");
+            })
+            .unwrap();
     }
 }

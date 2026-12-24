@@ -45,53 +45,6 @@ impl Shell {
                     }
                 }
             }
-            "freebuff-smoke" => {
-                // Explicit live-provider audit, confined to a caller-supplied fixture.
-                let Some(cwd) = std::env::var_os("MONOCODE_FREEBUFF_SMOKE_CWD") else {
-                    return;
-                };
-                let cwd = std::path::PathBuf::from(cwd);
-                let result = (|| {
-                    let store = locked(&self.store)?;
-                    let summary = store.create("freebuff", &cwd.to_string_lossy())?;
-                    store.title(summary.id, "Freebuff live verification")?;
-                    Ok::<_, String>(summary)
-                })();
-                match result {
-                    Ok(summary) => {
-                        let id = summary.id;
-                        self.add(summary, cx);
-                        self.activate_session(id, window, cx);
-                        if let Some(chat) = self.sessions.get(&id) {
-                            chat.update(cx, |chat, cx| chat.quick_submit(
-                                "Read smoke.txt using your file or shell tool. Explain briefly what you are checking, then report the exact marker from the file. Do not change any files.".into(),
-                                monocode_core::agent::Settings::default(), cx));
-                        }
-                    }
-                    Err(error) => self.error = Some(error),
-                }
-            }
-            "freebuff-follow-up" => {
-                let Some(cwd) = std::env::var_os("MONOCODE_FREEBUFF_SMOKE_CWD") else {
-                    return;
-                };
-                if let Some(chat) = self
-                    .workspace
-                    .active
-                    .map(|pane| self.workspace.session_for_pane(pane))
-                    .and_then(|id| self.sessions.get(&id))
-                    .filter(|chat| {
-                        let chat = chat.read(cx);
-                        chat.summary.provider == "freebuff"
-                            && chat.summary.cwd == cwd.to_string_lossy()
-                    })
-                    .cloned()
-                {
-                    chat.update(cx, |chat, cx| chat.quick_submit(
-                        "What exact marker did you just read from smoke.txt? Answer from our conversation without using tools.".into(),
-                        monocode_core::agent::Settings::default(), cx));
-                }
-            }
             "browser" => self.open_browser(window, cx),
             "computer" => self.open_computer_use(window, cx),
             "minimize-browser" | "minimize-computer" => {
@@ -209,9 +162,9 @@ impl Shell {
             return;
         }
         let target = if self.app_view_open() || self.search_page() {
-            self.resolve_mono_target(super::mono_panes::APP_VIEW, cx)
+            self.resolve_mono_target(super::mono_panes::APP_VIEW, super::mono_panes::MonoFinalize::Close, cx)
         } else if self.mono_active(cx) {
-            self.resolve_mono_target(super::mono_panes::MONO_VIEW, cx)
+            self.resolve_mono_target(super::mono_panes::MONO_VIEW, super::mono_panes::MonoFinalize::Preserve, cx)
         } else if let Some(pane) = self.workspace.active {
             pane
         } else {
@@ -370,7 +323,11 @@ impl Shell {
                         .id(close_id)
                         .debug_selector(move || format!("close-minimized-tool-{label}"))
                         .role(Role::Button)
-                        .aria_label(format!("Close {label} and revoke agent access"))
+                        .aria_label(if view == app_views::AppView::ComputerUse {
+                            "Close Computer Use and revoke agent access"
+                        } else {
+                            "Close Browser"
+                        })
                         .size(px(14.))
                         .flex_shrink_0()
                         .rounded(px(2.))

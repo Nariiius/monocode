@@ -18,15 +18,22 @@ pub(super) struct State {
     finishing: bool,
     generation: u64,
     accepted: bool,
-    prepared: Option<(usize, u64)>,
+    prepared_exchanges: Option<u64>,
     working: Option<String>,
+    working_row: Option<usize>,
     server: Option<room::bridge::Server>,
     sides: HashMap<String, Arc<AtomicBool>>,
+    pub(super) delegate_server: Option<monocode_core::delegation::bridge::Server>,
+    pub(super) delegates: HashMap<String, Arc<AtomicBool>>,
+    pub(super) file_claims: monocode_core::delegation::Claims,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         for cancel in self.sides.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for cancel in self.delegates.values() {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -262,17 +269,13 @@ impl Conversation {
                         this.settings = settings;
                         this.catalog.clear();
                         this.resolved_model = None;
-                        this.room.working = Some(selected);
-                        this.room.accepted = false;
-                        this.room.prepared = Some((
-                            state.turns.last().map_or(0, |t| t.row),
-                            state
-                                .exchanges
-                                .iter()
-                                .take_while(|e| e.status != "working")
-                                .last()
-                                .map_or(0, |e| e.sequence),
-                        ));
+                        let working_row = state.turns.last().map(|turn| turn.row);
+                        let seen_exchanges = state
+                            .exchanges
+                            .iter()
+                            .take_while(|exchange| exchange.status != "working")
+                            .last()
+                            .map_or(0, |exchange| exchange.sequence);
                         let mut state = state;
                         if let Some(selected) =
                             this.room.saved.as_ref().map(|s| s.recipient.clone())
@@ -288,12 +291,19 @@ impl Conversation {
                             this.follow_ups.sending = None;
                             return;
                         }
+                        this.room.working = Some(selected);
+                        this.room.accepted = false;
+                        this.room.working_row = working_row;
+                        this.room.prepared_exchanges = Some(seen_exchanges);
                         let id = message.id.clone();
                         message.prepared_prompt = Some(prompt);
                         this.settings.mono_message_id = Some(id.clone());
                         this.launch_message(message, cx);
                         this.settings.mono_message_id = None;
                         if !this.busy {
+                            this.room.working = None;
+                            this.room.working_row = None;
+                            this.room.prepared_exchanges = None;
                             this.fail_follow_up(&id, this.status.clone(), cx);
                         }
                         this.refresh_catalog(cx);
@@ -307,10 +317,9 @@ impl Conversation {
         .detach();
     }
     pub(super) fn room_turn_environment(&self, settings: &mut Settings) {
-        let Some(state) = &self.room.saved else {
+        let Some(actor) = self.room.working.as_deref() else {
             return;
         };
-        let actor = self.room.working.as_deref().unwrap_or(&state.working);
         if let (Some(server), Ok(executable)) = (&self.room.server, std::env::current_exe()) {
             #[cfg(test)]
             let executable = std::env::var_os("MONOCODE_ROOM_TEST_EXE")
@@ -325,70 +334,85 @@ impl Conversation {
         if self.room.accepted || self.room.saved.is_none() {
             return;
         }
-        self.room.accepted = true;
-        let actor = self
-            .room
-            .working
-            .clone()
-            .unwrap_or_else(|| self.room.saved.as_ref().unwrap().working.clone());
-        let session = self.summary.id;
-        let store = self.store.clone();
-        let provider_id = self.summary.provider_id.clone();
-        let (rows, exchanges) = self.room.prepared.take().unwrap_or((0, 0));
-        cx.background_executor()
-            .spawn(async move {
-                let _ = locked(&store).and_then(|s| {
-                    s.room_delivered(session, &actor, provider_id, rows, Some(exchanges))
-                });
-            })
-            .detach();
+        self.room.accepted = self.room.working.is_some();
+        cx.notify();
     }
     pub(super) fn room_finished(&mut self, success: bool, cx: &mut Context<Self>) {
-        if self.room.saved.is_none() {
+        let Some(epoch) = self.room.saved.as_ref().map(|state| state.epoch) else {
             return;
-        }
+        };
+        let Some(actor) = self.room.working.take() else {
+            return;
+        };
         self.room.finishing = true;
-        let actor = self
-            .room
-            .working
-            .clone()
-            .unwrap_or_else(|| self.room.saved.as_ref().unwrap().working.clone());
+        let generation = self.room.generation;
+        let read_only = self.app_read_only || Kind::from_id(&self.summary.provider).is_web();
+        let start = self.room.working_row.take();
         let session = self.summary.id;
         let store = self.store.clone();
         let provider_id = self.summary.provider_id.clone();
-        let answer = monocode_core::response::final_prose(self.transcript.read(cx).source_rows());
-        let rows = self
-            .room
-            .accepted
-            .then(|| self.transcript.read(cx).source_rows().len());
+        let transcript = self.transcript.read(cx).source_rows();
+        let answer = start
+            .and_then(|start| transcript.get(start..))
+            .map(monocode_core::response::final_prose)
+            .unwrap_or_default();
+        // Some adapters settle a turn without a separate Ready event. A
+        // completed turn or fresh assistant reply also confirms delivery.
+        let accepted = self.room.accepted || success || !answer.is_empty();
+        let rows = accepted.then_some(transcript.len());
+        let accepted_exchange = self.room.prepared_exchanges.take().filter(|_| accepted);
         let work = cx.background_executor().spawn(async move {
             let store = locked(&store)?;
-            // Preserve the exact cursor accepted earlier, including on failure.
+            // Commit the delivered cursor before advancing the handoff, so the
+            // next turn cannot consume a pending leg ahead of its receipt.
             if let Some(state) = store.room(session)? {
+                if state.epoch != epoch {
+                    return Ok((Some(state), None, None));
+                }
                 let a = state.actor(&actor)?;
                 store.room_delivered(
                     session,
                     &actor,
                     provider_id,
                     rows.unwrap_or(a.seen_rows),
-                    None,
+                    accepted_exchange,
                 )?;
             }
+            let mut routing_error = None;
             let next = if success {
-                store.take_room_handoff(session, &answer)?
+                if let Some(request) = room::text_handoff(&answer)
+                    && let Some(state) = store.room(session)?
+                    && !state.handoffs.iter().any(|handoff| !handoff.returning)
+                {
+                    let id = monocode_core::mono::new_id();
+                    if let Err(error) = state.actor(&request.agent).and_then(|target| {
+                        store.queue_room_handoff(session, &actor, &target.id, &request.message, &id)
+                    }) {
+                        routing_error = Some(error);
+                    }
+                }
+                store.take_room_handoff(session, &answer, read_only)?
             } else {
-                store.stop_room(session, false)?;
+                if rows.is_some() {
+                    store.stop_room(session, false)?;
+                }
                 None
             };
-            Ok::<_, String>((store.room(session)?, next))
+            Ok::<_, String>((store.room(session)?, next, routing_error))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.room.finishing = false;
                 match result {
-                    Ok((Some(state), next)) => {
+                    Ok((Some(state), next, routing_error)) => {
+                        if this.room.generation != generation {
+                            return;
+                        }
                         this.install_room(state, cx);
+                        if let Some(error) = routing_error {
+                            this.status = format!("Room handoff failed: {error}");
+                        }
                         if let Some(next) = next {
                             // User messages always take priority. Keep their draft.
                             if this.busy
@@ -447,7 +471,11 @@ impl Conversation {
     fn continue_room_handoff(&mut self, next: room::HandOff, cx: &mut Context<Self>) {
         if self.busy
             || self.stopping
-            || self.room.preparing
+            || self.room_pending()
+            || self.account_switching
+            || self.settings.usage_limit.is_some()
+            || self.settings.worktree_removed
+            || self.follow_ups.state.paused
             || !self.follow_ups.state.messages.is_empty()
             || !self.input.read(cx).content.trim().is_empty()
             || !self.attachments.is_empty()
@@ -458,7 +486,18 @@ impl Conversation {
             cx.notify();
             return;
         }
+        let Some(state) = &self.room.saved else {
+            return;
+        };
+        if !state
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|pending| pending.id == next.id && pending.returning == next.returning)
+        {
+            return;
+        }
         let mut message = self.message(next.message, vec![], None, cx);
+        message.mode = next.read_only.then(|| "plan".into());
         message.room_actor = Some(next.to.clone());
         self.launch_room_message(message, next.to, Some(next.from), cx);
     }
@@ -468,7 +507,7 @@ impl Conversation {
             state.actor(&call.actor)?;
             if !self.busy
                 || self.stopping
-                || self.room.working.as_deref().unwrap_or(&state.working) != call.actor
+                || self.room.working.as_deref() != Some(call.actor.as_str())
             {
                 return Err("This capability belongs to an inactive room turn".into());
             }
@@ -556,7 +595,7 @@ impl Conversation {
             let state = self.room.saved.as_ref().ok_or("Room is unavailable")?;
             let actor = state.resolve(to)?.clone();
             if !room::can_answer(&actor.provider) {
-                return Err("This provider needs the next working turn to answer; select it in the conversation".into());
+                return Err("This provider needs a working turn to answer. Use room_hand_off to send it your request.".into());
             }
             if self.busy && Some(actor.id.as_str()) == self.room.working.as_deref() {
                 return Err("That agent already has the working turn".into());
@@ -588,9 +627,20 @@ impl Conversation {
         let request_id = id.clone();
         cx.background_executor().spawn(async move{
             let result=(||{
-                let (state,exchange)=locked(&store)?.begin_room_exchange(session, room::ExchangeInput { id: &request_id, from: from.as_deref(), to: &actor.id, question: &question, kind: &kind, anchor: rows.len() })?;
+                let (state, exchange) = {
+                    let store = locked(&store)?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Room reply stopped".into());
+                    }
+                    store.begin_room_exchange(session, room::ExchangeInput { id: &request_id, from: from.as_deref(), to: &actor.id, question: &question, kind: &kind, anchor: rows.len() })?
+                };
                 let _=send.send_blocking(SideUpdate::Started(Box::new(state.clone())));
-                if exchange.status!="working"{return Ok(());}
+                if exchange.status != "working" {
+                    if let Some(call) = &call {
+                        let _ = call.reply.send(Ok(json!({"outcome":exchange.status,"agent":actor.id,"answer":exchange.answer})));
+                    }
+                    return Ok(());
+                }
                 let context=if kind=="review"{
                     let output=std::process::Command::new("git").args(["-C",&cwd,"--no-pager","diff","--no-ext-diff","--no-textconv","HEAD","--"]).output().map_err(|e|e.to_string())?;
                     if !output.status.success(){return Err("Could not capture tracked Git changes for review".into());}
@@ -759,29 +809,6 @@ impl Conversation {
                 ),
             );
         }
-        bar = bar.child(
-            workspace_button("room-add-agent", "square-plus", "Add agent".into(), true).on_click(
-                cx.listener(|this, _, window, cx| {
-                    let turn = this
-                        .transcript
-                        .read(cx)
-                        .source_rows()
-                        .len()
-                        .saturating_sub(1);
-                    let token = Instant::now();
-                    let kind = monocode_core::response::TransferKind::Team;
-                    this.response_request = Some((turn, kind, token));
-                    this.open_response_menu(
-                        turn,
-                        kind,
-                        token,
-                        this.team.anchor.clone(),
-                        window,
-                        cx,
-                    );
-                }),
-            ),
-        );
         if !self.room.sides.is_empty() {
             bar = bar.child(
                 div()
@@ -830,7 +857,7 @@ mod tests {
             )
             .unwrap();
         let next = store
-            .take_room_handoff(session.id, "lead answer")
+            .take_room_handoff(session.id, "lead answer", false)
             .unwrap()
             .unwrap();
         let db = Arc::new(Mutex::new(store));
@@ -1188,5 +1215,41 @@ mod tests {
             assert_eq!(chat.settings.effort.as_deref(), Some("low"));
             assert!(chat.follow_ups.state.messages.is_empty());
         });
+        if !live {
+            chat.update(cx, |chat, cx| {
+                let other = chat.room.saved.as_ref().unwrap().actors[1].id.clone();
+                chat.room.saved.as_mut().unwrap().recipient = "primary".into();
+                chat.input.update(cx, |input, cx| {
+                    input.set_text(format!("ROOM_DELEGATE {other}"), cx);
+                });
+                chat.send(cx);
+            });
+            cx.run_until_parked();
+            chat.update(cx, |chat, cx| {
+                let transcript = chat.transcript.read(cx).source_rows();
+                let answer = monocode_core::response::final_prose(transcript);
+                assert_eq!(answer, "ROOM_DELEGATION_COMPLETE plum", "{}", chat.status);
+                assert!(
+                    transcript
+                        .iter()
+                        .any(|row| row.text.contains("ROOM_DELEGATED_REPLY plum"))
+                );
+                assert_eq!(chat.summary.provider, "codex");
+                let state = locked(&db).unwrap().room(id).unwrap().unwrap();
+                assert!(state.pending_handoff.is_none());
+                assert!(state.handoffs.is_empty());
+                assert_eq!(state.requests, 1);
+                assert_eq!(
+                    state
+                        .turns
+                        .iter()
+                        .rev()
+                        .take(3)
+                        .map(|turn| turn.actor.as_str())
+                        .collect::<Vec<_>>(),
+                    ["primary", state.actors[1].id.as_str(), "primary"]
+                );
+            });
+        }
     }
 }

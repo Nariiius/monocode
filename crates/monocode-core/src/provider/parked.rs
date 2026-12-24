@@ -5,9 +5,20 @@ use std::sync::{atomic::AtomicUsize, OnceLock};
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 pub(super) struct Input {
     sender: Option<mpsc::Sender<WriteRequest>>,
+    pub failed: bool,
 }
 impl Write for Input {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let result = self.write_to_child(bytes);
+        self.failed |= result.is_err();
+        result
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Input {
+    fn write_to_child(&self, bytes: &[u8]) -> std::io::Result<usize> {
         let (reply, result) = mpsc::channel();
         self.sender
             .as_ref()
@@ -31,9 +42,6 @@ impl Write for Input {
                 )
             })??;
         Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 pub(super) struct Wire {
@@ -135,6 +143,7 @@ impl Wire {
             child,
             stdin: Input {
                 sender: Some(writes),
+                failed: false,
             },
             rx,
             buffered: Default::default(),
@@ -314,6 +323,9 @@ pub(super) fn key(request: &Request) -> String {
             .as_ref()
             .map(|mono| (&mono.root, &mono.mono.id)),
         request.settings.disable_claude_hooks,
+        request.settings.provider_configuration_revision.unwrap_or_else(|| {
+            CONFIGURATION_REVISION.load(Ordering::Relaxed)
+        }),
         crate::accounts::claude_entrypoint()
     ])
     .to_string()
@@ -797,14 +809,14 @@ pub fn set_cache_warming(request: &Request, mode: &str) -> Result<bool, String> 
 fn idle_lifetime(protocol: &Protocol) -> Duration {
     // OMP schedules short-cache refreshes after the ordinary 3-minute child
     // budget. Keep an explicitly opted-in idle warmer for its bounded 30-minute
-    // horizon; normal process-count/memory eviction still applies.
-    Duration::from_secs(
-        if protocol.request.kind == Kind::Omp
-            && protocol.request.settings.cache_warming.as_deref() == Some("idle")
-        {
-            30 * 60
-        } else {
-            180
-        },
-    )
+    // horizon; normal process-count/memory eviction still applies. Background
+    // text jobs retire sooner (see `hibernation::Policy`).
+    let warmer = protocol.request.kind == Kind::Omp
+        && protocol.request.settings.cache_warming.as_deref() == Some("idle");
+    let state = if protocol.request.settings.text_only {
+        crate::hibernation::SessionState::BackgroundText
+    } else {
+        crate::hibernation::SessionState::Idle
+    };
+    crate::hibernation::Policy::default().lifetime(state, warmer)
 }

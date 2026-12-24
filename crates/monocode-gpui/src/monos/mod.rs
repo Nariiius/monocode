@@ -790,16 +790,15 @@ impl Monos {
                 let source = id.clone();
                 this.observations.push(cx.subscribe(
                     &view,
-                    move |this, _, _: &crate::conversation::UsageResumed, cx| {
+                    move |this, view, _: &crate::conversation::UsageResumed, cx| {
                         let empty = this.roster.get(&source).is_none_or(|m| m.outbox.is_empty());
                         if empty {
-                            this.enqueue(
-                                &source,
-                                "Continue from where you left off.".into(),
-                                Vec::new(),
-                                false,
-                                cx,
-                            );
+                            view.update(cx, |view, cx| {
+                                view.launch_continuation(
+                                    monocode_core::agent::TurnIntent::Resume,
+                                    cx,
+                                );
+                            });
                         } else {
                             if let Some(mono) = this.roster.get_mut(&source) {
                                 for message in &mut mono.outbox {
@@ -1136,6 +1135,21 @@ impl Monos {
         self.hide_html(cx);
         self.remember_panel_view();
         if self.active.take().is_some() {
+            self.details.update(cx, |details, cx| details.reset(cx));
+            self.settings = None;
+            self.picker = None;
+            self.save(cx);
+        }
+    }
+    /// The Mono's tab became a pane (a tool pane was placed over it, or it
+    /// was dragged onto a pane): finalize the overlay like `close`, but keep
+    /// the Mono active so its remembered panel view and habits survive.
+    pub(crate) fn suspend_for_pane(&mut self, cx: &mut Context<Self>) {
+        self.save_open_file(cx);
+        self.pause_changes(cx);
+        self.hide_html(cx);
+        self.remember_panel_view();
+        if self.active.is_some() {
             self.details.update(cx, |details, cx| details.reset(cx));
             self.settings = None;
             self.picker = None;

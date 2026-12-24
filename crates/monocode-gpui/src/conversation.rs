@@ -23,6 +23,7 @@ pub(crate) mod omp_tasks;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
+mod delegation;
 mod room;
 pub(crate) mod session_fork;
 #[cfg(test)]
@@ -1139,6 +1140,31 @@ impl Conversation {
             },
         )
     }
+    pub(crate) fn launch_continuation(
+        &mut self,
+        intent: monocode_core::agent::TurnIntent,
+        cx: &mut Context<Self>,
+    ) {
+        // A second click or a late resume notification must not queue another turn.
+        if self.busy || self.stopping || self.account_switching || self.fork_pending {
+            return;
+        }
+        if !self.history_ready() {
+            self.defer_history_action(move |this, cx| this.launch_continuation(intent, cx), cx);
+            return;
+        }
+        let previous = self.settings.turn_intent;
+        let draft_attachments = std::mem::take(&mut self.attachments);
+        let turn_attachments = std::mem::take(&mut self.settings.attachments);
+        let prepared = self.settings.prepared_prompt.take();
+        self.settings.turn_intent = intent;
+        self.launch_prompt(String::new(), cx);
+        self.settings.turn_intent = previous;
+        self.attachments = draft_attachments;
+        self.settings.attachments = turn_attachments;
+        self.settings.prepared_prompt = prepared;
+    }
+
     fn launch_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         if self.fork_pending {
             self.status = "Wait for session duplication to finish".into();
@@ -1203,7 +1229,9 @@ impl Conversation {
             if !self.summary.has_messages {
                 self.generate_worktree_branch(&worktree_message, cx);
             }
-            self.generate_title(&prompt, cx);
+            if !self.settings.turn_intent.is_continuation() {
+                self.generate_title(&prompt, cx);
+            }
         }
         let model_label = self.model_label();
         self.sync_tool_paths(cx);
@@ -1231,6 +1259,8 @@ impl Conversation {
             || self.settings.access == AccessMode::ReadOnly;
         let mut settings = self.settings.clone();
         self.room_turn_environment(&mut settings);
+        self.delegation_turn_environment(&mut settings, cx);
+        settings.skill_catalog = crate::settings::skill_catalog(cx, &self.summary.cwd);
         if let Some(model) = self.model_info() {
             for control in &model.controls {
                 settings
@@ -1884,6 +1914,7 @@ impl Conversation {
                 let kind = *kind;
                 let token = Instant::now();
                 let anchor = anchor.clone();
+                self.close_monitor(cx);
                 self.menu = None;
                 self.git_picker = None;
                 self.response_request = Some((turn, kind, token));
@@ -1943,6 +1974,71 @@ impl Conversation {
         self.settings = settings;
         self.context = None;
         self.status = "Worktree deleted".into();
+        self.refresh_git(cx);
+        cx.emit(SessionChanged);
+        cx.notify();
+    }
+    pub(crate) fn can_move(&self, cx: &gpui::App) -> bool {
+        !self.loading
+            && !self.busy
+            && !self.stopping
+            && !self.account_switching
+            && !self.attaching
+            && !self.preparing_worktree
+            && !self.fork_pending
+            && !self.editing_last_turn.pending()
+            && !self.goal.active()
+            && !self.is_remote()
+            && self.settings.mono.is_none()
+            && self.settings.pending_provider_switch.is_none()
+            && !self.planning_orchestration
+            && self.orchestration_progress.is_none()
+            && !self.needs_approval()
+            && self.questions.is_empty()
+            && self.controls.is_none()
+            && self.background.tasks.is_empty()
+            && self.follow_ups.sending.is_none()
+            && self.follow_ups.requested.is_none()
+            && !self.in_room()
+            && !self.input.read(cx).is_composing()
+    }
+    pub(crate) fn moved_to_project(
+        &mut self,
+        summary: Session,
+        settings: Settings,
+        cx: &mut Context<Self>,
+    ) {
+        let provider_reset = self.summary.provider_id.is_some() && summary.provider_id.is_none();
+        let account_changed = self.settings.account.id != settings.account.id;
+        if let Some(cancel) = self.worktree_name_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.summary = summary;
+        self.settings = settings;
+        self.attach_account(cx);
+        if provider_reset {
+            self.context = None;
+        }
+        self.session_git = Default::default();
+        self.session_unpushed = false;
+        self.session_edits_generation = self.session_edits_generation.wrapping_add(1);
+        self.git_picker = None;
+        self.git_events = None;
+        self.menu = None;
+        self.completion.update(cx, |completion, cx| {
+            completion.set_cwd(&self.summary.cwd, &self.summary.cwd, cx);
+        });
+        if account_changed {
+            self.catalog.clear();
+            self.resolved_model = None;
+            self.refresh_catalog(cx);
+        }
+        let name = crate::workspace::project_name(&self.summary.cwd);
+        self.status = if name.is_empty() {
+            "Moved to project".into()
+        } else {
+            format!("Moved to {name}")
+        };
         self.refresh_git(cx);
         cx.emit(SessionChanged);
         cx.notify();
@@ -2700,7 +2796,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.in_room() && self.summary.provider != picked.0.id() {
-            self.status = "Use Add agent to bring another provider into this conversation.".into();
+            self.status = "Open Agents and choose Add agent to bring another provider into this conversation.".into();
             cx.notify();
             return false;
         }
@@ -2883,9 +2979,8 @@ impl Conversation {
             })
             .flatten();
         let provider = Kind::from_id(&self.summary.provider);
-        let web = (matches!(kind, ComposerMenu::Model | ComposerMenu::Setting(0))
-            && provider.is_web())
-            || (kind == ComposerMenu::Add && provider == Kind::QwenWeb);
+        let web = matches!(kind, ComposerMenu::Model | ComposerMenu::Setting(0))
+            && provider.is_web();
         let provider_items = if web { items.clone() } else { Vec::new() };
         let menu = cx.new(|cx| {
             let menu = Menu::new(label, items, window, cx)
@@ -3133,10 +3228,6 @@ impl Conversation {
                             .disabled(self.busy || self.follow_ups.state.draft.is_some()),
                     ]
                     .into_iter()
-                    .filter(|action| {
-                        provider != Kind::QwenWeb
-                            || matches!(action.id.as_ref(), "upload" | "draft")
-                    })
                     .map(|action| {
                         let checked = match action.id.as_ref() {
                             "plan" => self.settings.plan,
@@ -3313,6 +3404,7 @@ impl Conversation {
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.stop_room(cx);
+        self.cancel_delegates();
         self.queue_native_goal_pause();
         self.pause_goal("Stopped by you", cx);
         if !self.busy || self.stopping {
@@ -3402,6 +3494,7 @@ impl Conversation {
                     .worktree_cwd
                     .as_deref()
                     .unwrap_or(&self.summary.cwd),
+                &self.summary.cwd,
                 cx,
             )
         });
@@ -3428,11 +3521,13 @@ impl Conversation {
             .children(menu)
             .children(self.model_list_popover(cx))
             .children(self.orchestration_card(cx))
-            .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
             .child(self.changes_shelf(window, cx))
             .child(self.background_shelf(window, cx))
             .child(self.message_queue(window, cx))
             .children(if self.is_remote() { None } else { self.auth_notice(cx) })
+            .children(self.remote_notice(cx))
+            .children(self.turn_status_shelf(cx))
+            .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
             .when(self.settings.worktree_removed,|d|d.child(div().mb_2().p_3().rounded_lg().border_1().border_color(content(0.1)).flex().items_center().gap_3().text_size(px(12.)).child(div().flex_1().child("Worktree deleted. Select a branch or worktree to continue this conversation.")).child(tool_pill("reattach-worktree","Select worktree").child("Select worktree").on_click(cx.listener(|this,_,window,cx|this.open_git(GitMode::Worktree,window,cx))))))
             .when_some(self.settings.handoff.clone(), |d, handoff| {
                 d.child(
@@ -3666,7 +3761,6 @@ impl Conversation {
             .children(runner.map(|runner| {
                 runner.cached(crate::composer_runner::Runner::placement())
             }))
-            .children(self.remote_notice(cx))
             .child(self.workspace_bar(cx))
             .into_any_element()
     }
@@ -3746,39 +3840,9 @@ impl Conversation {
             .pt(px(4.))
             .px(px(15.))
             .child(workspace)
-            .when(self.summary.has_messages, |d| {
-                let available = self.can_duplicate(cx);
-                let native = monocode_core::provider::supports_session_fork(Kind::from_id(
-                    &self.summary.provider,
-                ));
-                d.child(
-                    workspace_button(
-                        "composer-fork-session",
-                        "git-branch-2",
-                        "Fork".into(),
-                        available,
-                    )
-                    .debug_selector(|| "composer-fork-session".into())
-                    .aria_label("Fork session")
-                    .aria_description(if !available {
-                        "Finish or stop the current turn and resolve pending work before forking"
-                    } else if native {
-                        "Create an independent provider session from this conversation"
-                    } else {
-                        "Create a new session with copied conversation context"
-                    })
-                    .when(!available, |button| button.opacity(0.4))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if available {
-                            this.duplicate_session(monocode_core::store::ForkBoundary::Whole, cx);
-                        }
-                    })),
-                )
-            })
             .child(self.monitor_button(cx))
             .child(self.omp_tasks_button(cx))
             .child(self.tree_button(cx))
-            .child(self.team_button(cx))
             .when_some(branch, |d, branch| {
                 let detached = !new && self.git.as_ref().is_some_and(|s| s.detached);
                 let label = if detached {
@@ -3814,50 +3878,153 @@ impl Conversation {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .when(self.editing_last_turn.pending(), |d| {
-                        d.child(
-                            div()
-                                .id("cancel-edit-last-turn")
-                                .role(Role::Button)
-                                .aria_label("Cancel editing")
-                                .text_size(px(11.))
-                                .text_color(content(0.6))
-                                .child("Cancel edit")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_edit_last_turn(cx);
-                                })),
-                        )
-                    })
-                    .when(
-                        self.status != "Ready"
-                            && !self.busy
-                            && !self.loading
-                            && self.settings.usage_limit.is_none(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .id("provider-status")
-                                    .debug_selector(|| "provider-status".into())
-                                    .role(Role::Status)
-                                    .aria_label(self.status.clone())
-                                    .max_w(px(220.))
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(content(0.45))
-                                    .child(self.status.clone())
-                                    .tooltip({
-                                        let status = self.status.clone();
-                                        move |_, cx| {
-                                            cx.new(|_| StatusTooltip(status.clone())).into()
-                                        }
-                                    }),
-                            )
-                        },
-                    )
                     .when(show_context, |d| {
                         d.child(self.context_control("context-meter", cx))
                     }),
             )
+    }
+
+    fn response_picker(&self, cx: &gpui::App) -> Option<AnyElement> {
+        let menu = self
+            .response_menu
+            .as_ref()
+            .filter(|_| !self.add_agent_picker_open())?;
+        let panel = menu_popover(&menu.menu, Anchor::Slot(menu.anchor.clone()), cx).side(Side::Top);
+        Some(
+            menu.regions
+                .iter()
+                .fold(panel, |panel, region| panel.ignore(region.clone()))
+                .into_any_element(),
+        )
+    }
+
+    fn dismiss_workspace_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.inspector.open {
+            self.close_inspector(cx);
+        } else if self.omp_tasks.open {
+            self.close_omp_tasks(cx);
+        } else if self.tree.open {
+            self.close_tree(cx);
+        } else if self.monitor.open {
+            self.close_monitor(cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Status text and recovery actions (`Retry`, `Continue`, `Cancel edit`)
+    /// displayed directly above the composer box instead of cramped into the
+    /// bottom workspace bar.
+    fn turn_status_shelf(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cancel_edit = self.editing_last_turn.pending();
+        let status = (self.status != "Ready"
+            && !self.busy
+            && !self.loading
+            && self.settings.usage_limit.is_none())
+        .then(|| self.status.clone());
+        let interrupted =
+            !self.busy && !self.loading && !self.stopping && self.has_interrupted_turn(cx);
+        if !cancel_edit && status.is_none() && !interrupted {
+            return None;
+        }
+        let card = composer_shelf::card("turn-status-card", self.classic_layout)
+            .min_h(px(32.))
+            .py(px(6.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().map(|d| {
+                if let Some(status_text) = status.clone() {
+                    d.child(
+                        div()
+                            .id("provider-status")
+                            .debug_selector(|| "provider-status".into())
+                            .role(Role::Status)
+                            .aria_label(status_text.clone())
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(content(0.75))
+                            .child(status_text.clone())
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| StatusTooltip(status_text.clone())).into()
+                            }),
+                    )
+                } else if interrupted {
+                    d.text_size(px(12.))
+                        .text_color(content(0.55))
+                        .child("Turn stopped before finishing")
+                } else {
+                    d.text_size(px(12.))
+                        .text_color(content(0.55))
+                        .child("Editing previous message")
+                }
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(cancel_edit, |d| {
+                        d.child(
+                            chip_button(
+                                "cancel-edit-last-turn",
+                                Some("close"),
+                                "Cancel edit",
+                                Chip::Quiet,
+                            )
+                            .aria_label("Cancel editing")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_edit_last_turn(cx);
+                            })),
+                        )
+                    })
+                    .when(interrupted, |d| {
+                        d.child(
+                            chip_button(
+                                "retry-failed-turn",
+                                Some("refresh-cw"),
+                                "Retry",
+                                Chip::Quiet,
+                            )
+                            .debug_selector(|| "retry-failed-turn".into())
+                            .aria_label("Retry failed turn")
+                            .tooltip(|_, cx| {
+                                cx.new(|_| StatusTooltip("Run the failed request again".into()))
+                                    .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_last_turn(cx))),
+                        )
+                        .child(
+                            chip_button(
+                                "continue-interrupted-turn",
+                                Some("play"),
+                                "Continue",
+                                Chip::Primary,
+                            )
+                            .debug_selector(|| "continue-interrupted-turn".into())
+                            .aria_label("Continue interrupted turn")
+                            .tooltip(|_, cx| {
+                                cx.new(|_| StatusTooltip("Pick up where the turn stopped".into()))
+                                    .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.launch_continuation(
+                                    monocode_core::agent::TurnIntent::Continue,
+                                    cx,
+                                );
+                            })),
+                        )
+                    }),
+            );
+        Some(
+            composer_shelf::shelf("turn-status-shelf")
+                .debug_selector(|| "turn-status-shelf".into())
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     // ComposerAction: a solid submit, dimmed while empty; Stop while busy.
@@ -3967,6 +4134,11 @@ impl Conversation {
         let narrow = self.narrow;
         let docked = narrow && self.beside_pane;
         self.attachment_drop_target("empty-session", cx)
+            .capture_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                if this.dismiss_workspace_popover(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -4024,6 +4196,10 @@ impl Conversation {
                         d.child(div().flex_grow(1.).flex_shrink(1.).flex_basis(px(18.)))
                     }),
             )
+            .children(self.response_picker(cx))
+            .children(self.monitor_panel(cx))
+            .children(self.omp_tasks_panel(cx))
+            .children(self.tree_panel(cx))
             .children(self.inspector_panel(cx))
             .children(self.image_crop_panel(cx))
             .into_any()
@@ -4169,44 +4345,6 @@ async fn load_web_controls(
                 }
             }
         }
-    }
-    if provider == Kind::QwenWeb {
-        // Mutate only the explicitly chosen website control, then gather the
-        // current model's choices. Never reuse another model's thinking/tools.
-        if !matches!(
-            action,
-            "open_model_menu" | "open_effort_menu" | "open_tools_menu"
-        ) {
-            let opening = match action {
-                "select_model" => "open_model_menu",
-                "set_effort" => "open_effort_menu",
-                _ => "open_tools_menu",
-            };
-            call(cx, provider, account, opening, &input).await?;
-            settle(cx, provider, account).await?;
-            call(cx, provider, account, action, &input).await?;
-            settle(cx, provider, account).await?;
-        }
-        // Qwen uses separate popovers. Keep only the options observed for
-        // this account and the now-selected model in each current popover.
-        call(cx, provider, account, "open_model_menu", &input).await?;
-        let model_value = settle(cx, provider, account).await?;
-        let models = model_value["controls"]["modelOptions"].clone();
-        let mut efforts = serde_json::Value::Null;
-        if model_value["controls"]["effortMenuAvailable"] == true {
-            call(cx, provider, account, "open_effort_menu", &input).await?;
-            efforts = settle(cx, provider, account).await?["controls"]["effortOptions"].clone();
-        }
-        let mut tools = serde_json::Value::Null;
-        if model_value["controls"]["toolsMenuAvailable"] == true {
-            call(cx, provider, account, "open_tools_menu", &input).await?;
-            tools = settle(cx, provider, account).await?["controls"]["toolOptions"].clone();
-        }
-        let mut value = settle(cx, provider, account).await?;
-        value["controls"]["modelOptions"] = models;
-        value["controls"]["effortOptions"] = efforts;
-        value["controls"]["toolOptions"] = tools;
-        return Ok(value);
     }
     call(cx, provider, account, "open_model_menu", &input).await?;
     let mut value = settle(cx, provider, account).await?;
@@ -4691,30 +4829,11 @@ impl Render for Conversation {
             .relative()
             .capture_action(
                 cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
-                    if this.team.open {
-                        this.team.open = false;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if this.inspector.open {
-                        this.close_inspector(cx);
+                    if this.dismiss_workspace_popover(cx) {
                         cx.stop_propagation();
                         return;
                     }
                     if this.image_crop.take().is_some() {
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if this.omp_tasks.open {
-                        this.close_omp_tasks(cx);
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if this.monitor.open {
-                        this.monitor.open = false;
                         cx.notify();
                         cx.stop_propagation();
                         return;
@@ -4735,15 +4854,7 @@ impl Render for Conversation {
             .flex_col()
             .size_full()
             .min_w_0()
-            .when_some(self.response_menu.as_ref(), |d, menu| {
-                let panel =
-                    menu_popover(&menu.menu, Anchor::Slot(menu.anchor.clone()), cx).side(Side::Top);
-                d.child(
-                    menu.regions
-                        .iter()
-                        .fold(panel, |panel, region| panel.ignore(region.clone())),
-                )
-            })
+            .children(self.response_picker(cx))
             .child({
                 let git = self.git_action_pill(cx);
                 let changes = self.changes_pill(cx);
@@ -4803,6 +4914,8 @@ impl Render for Conversation {
                             .px(px(10.))
                             .pb(px(6.))
                             .children(self.room_bar(cx))
+                            .children(self.goal_bar(cx))
+                            .children(self.navigation_hint(cx))
                             .child({
                                 let composer = self
                                     .composer_motion
@@ -4816,11 +4929,8 @@ impl Render for Conversation {
                             }),
                     ),
             )
-            .children(self.navigation_hint(cx))
-            .children(self.goal_bar(cx))
             .children(self.monitor_panel(cx))
             .children(self.omp_tasks_panel(cx))
-            .children(self.team_panel(cx))
             .children(self.tree_panel(cx))
             .children(self.inspector_panel(cx))
             .children(self.image_crop_panel(cx))
@@ -4922,22 +5032,6 @@ fn send_button(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 // Reuse Monocode's existing secondary button, including its sizing and states.
-pub(super) fn composer_button(
-    id: &'static str,
-    glyph: &'static str,
-    label: SharedString,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    crate::settings::widgets::secondary_button(id, label.clone(), false, !enabled)
-        .h(px(24.))
-        .py_0()
-        .px(px(8.))
-        .text_size(px(12.))
-        .bg(content(0.06))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(icon(glyph, 14.))
-        .child(label)
-}
 // Workspace actions stay quiet beside the branch until the pointer reaches them.
 pub(super) fn workspace_button(
     id: &'static str,
@@ -5102,43 +5196,6 @@ mod menu_tests {
             MenuItem::Action(action) => action.disabled,
             _ => true,
         }));
-    }
-
-    #[test]
-    fn qwen_picker_preserves_observed_modes_and_tool_availability() {
-        let rows = web_model_items(&serde_json::json!({
-            "modelLabel":"Qwen3.7-Plus", "modelOptions":["Qwen3.7-Plus","Qwen4-Max-Preview","Qwen3.8-Max"],
-            "thinkingAvailable":false,
-            "effortOptions":[{"label":"Auto","selected":true},{"label":"Thinking","selected":false},{"label":"Fast","selected":false}],
-            "toolOptions":[{"label":"Web search","selected":true,"enabled":true},{"label":"Create Video","selected":false,"enabled":false}],
-            "toolsEnabled":true
-        }));
-        let actions: Vec<_> = rows
-            .iter()
-            .filter_map(|row| match row {
-                MenuItem::Action(a) => Some(a),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(actions[0].submenu.len(), 3);
-        assert_eq!(
-            actions[1]
-                .submenu
-                .iter()
-                .map(|a| (a.id.as_ref(), a.checked))
-                .collect::<Vec<_>>(),
-            [
-                ("web-effort:Auto", true),
-                ("web-effort:Thinking", false),
-                ("web-effort:Fast", false)
-            ]
-        );
-        assert_eq!(actions[2].submenu[0].id.as_ref(), "web-tool:Web search");
-        assert!(actions[2].submenu[0].checked);
-        assert!(!actions[2].submenu[0].disabled);
-        assert!(actions[2].submenu[1].disabled);
-        assert_eq!(actions[3].id.as_ref(), "web-tools:false");
-        assert!(actions[3].checked);
     }
 
     #[gpui::test]
@@ -5601,7 +5658,63 @@ mod menu_tests {
             })
             .unwrap();
         visual.refresh().unwrap();
-        assert!(visual.debug_bounds("provider-status").is_some());
+        let status = visual.debug_bounds("provider-status").unwrap();
+        let composer = visual.debug_bounds("composer-box").unwrap();
+        assert!(
+            status.bottom() <= composer.top(),
+            "status message should appear above the composer"
+        );
+    }
+
+    #[gpui::test]
+    fn status_recovery_browse_and_goal_bars_appear_above_the_composer(cx: &mut TestAppContext) {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/work").unwrap();
+        let mut history = monocode_core::transcript::Transcript::default();
+        history.begin("user");
+        history.append("Run checks");
+        history.begin("error");
+        history.append("Error: stopped early");
+        store.write_rows(summary.id, 0, &history.rows).unwrap();
+        summary.has_messages = true;
+        let db = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut c = Conversation::new(summary, db, cx);
+                    c.loaded = true;
+                    c.status = "Provider stopped early".into();
+                    c.transcript
+                        .update(cx, |view, cx| view.patch(0, history.rows.clone(), cx));
+                    c
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let composer = visual.debug_bounds("composer-box").unwrap();
+        let status = visual.debug_bounds("provider-status").unwrap();
+        let retry = visual.debug_bounds("retry-failed-turn").unwrap();
+        let cont = visual.debug_bounds("continue-interrupted-turn").unwrap();
+        assert!(status.bottom() <= composer.top());
+        assert!(retry.bottom() <= composer.top());
+        assert!(cont.bottom() <= composer.top());
+
+        window
+            .update(visual, |c, window, cx| {
+                c.browse(-1, false, window, cx);
+                c.goal_command("Keep everything green", cx);
+                c.pause_goal("Paused", cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let composer = visual.debug_bounds("composer-box").unwrap();
+        let browse = visual.debug_bounds("browse-previous").unwrap();
+        let goal = visual.debug_bounds("local-goal-progress").unwrap();
+        assert!(browse.bottom() <= composer.top());
+        assert!(goal.bottom() <= composer.top());
     }
 
     #[gpui::test]
@@ -5746,6 +5859,182 @@ mod menu_tests {
         window
             .update(cx, |c, w, cx| c.input.focus_handle(cx).is_focused(w))
             .unwrap()
+    }
+
+    #[gpui::test]
+    fn workspace_toolbar_combines_agents_and_previews_tasks_and_tree(cx: &mut TestAppContext) {
+        use monocode_core::tool::{
+            ToolCall, ToolState,
+            tasks::{Panel, TaskList},
+        };
+
+        let directory = std::env::temp_dir().join(format!(
+            "monocode-workspace-toolbar-{}",
+            monocode_core::mono::new_id()
+        ));
+        let store = Store::open(&directory.join("monocode.db")).unwrap();
+        let summary = store.create("codex", "/work/monocode").unwrap();
+        let window = cx.update(|cx| {
+            input::bind(cx);
+            crate::popover::bind(cx);
+            cx.set_reduce_motion(true);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    cx.on_release(move |_, _| {
+                        let _ = std::fs::remove_dir_all(directory);
+                    })
+                    .detach();
+                    Conversation::new(summary, Arc::new(Mutex::new(store)), cx)
+                })
+            })
+            .unwrap()
+        });
+        let mut todo = ToolCall::new("plan", "update_plan");
+        todo.state = ToolState::Completed;
+        todo.panel = Some(Panel::Tasks(
+            TaskList::from_value(&serde_json::json!({
+                "plan": [
+                    { "step": "Read the files", "status": "completed" },
+                    { "step": "Pending 1", "status": "pending" },
+                    { "step": "Pending 2", "status": "pending" },
+                    { "step": "Pending 3", "status": "pending" },
+                    { "step": "Pending 4", "status": "pending" },
+                    { "step": "Verify the changes", "status": "in_progress" }
+                ]
+            }))
+            .unwrap(),
+        ));
+        window
+            .update(cx, |chat, _, cx| {
+                let store = locked(&chat.store).unwrap();
+                let branch = store.create("codex", &chat.summary.cwd).unwrap();
+                store
+                    .save_setting(
+                        &format!("fork-source:{}", branch.id),
+                        &serde_json::json!({"session": chat.summary.id}).to_string(),
+                    )
+                    .unwrap();
+                drop(store);
+                chat.set_team_members(
+                    vec![team::Member {
+                        id: branch.id,
+                        title: "Review changes".into(),
+                        provider: "codex".into(),
+                        model: "Codex".into(),
+                        state: "Working".into(),
+                    }],
+                    cx,
+                );
+                chat.summary.has_messages = true;
+                chat.loaded = true;
+                let mut history = monocode_core::transcript::Transcript::default();
+                history.begin("user");
+                history.append("Check the project");
+                history.begin("tool");
+                history.append(&serde_json::to_string(&todo).unwrap());
+                chat.transcript
+                    .update(cx, |view, cx| view.patch(0, history.rows, cx));
+                chat.sync_tasks_from_history(cx);
+                assert_eq!(
+                    chat.omp_tasks.snapshot.as_ref().unwrap().items[5].text,
+                    "Verify the changes"
+                );
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        assert!(visual.debug_bounds("composer-fork-session").is_none());
+        assert!(visual.debug_bounds("team-add-agent").is_none());
+        assert!(visual.debug_bounds("running-task-label").is_some());
+        let tasks = visual.debug_bounds("omp-tasks-trigger").unwrap();
+        visual.simulate_mouse_move(tasks.center(), None, Default::default());
+        visual.run_until_parked();
+        let tasks_preview = visual.debug_bounds("tasks-preview-content").unwrap();
+        assert!(visual.debug_bounds("preview-task-5").is_some());
+        assert!(visual.debug_bounds("preview-task-4").is_none());
+        visual.simulate_click(tasks.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tasks-preview-content").is_none());
+        assert!(
+            visual
+                .debug_bounds("conversation-tasks-readonly")
+                .unwrap()
+                .size
+                .height
+                > tasks_preview.size.height
+        );
+        visual.simulate_click(tasks.center(), Default::default());
+        visual.run_until_parked();
+
+        window
+            .update(visual, |chat, _, cx| {
+                let Some(Panel::Tasks(list)) = todo.panel.as_mut() else {
+                    unreachable!();
+                };
+                list.items[5].status = monocode_core::tool::tasks::TaskStatus::Completed;
+                chat.transcript.update(cx, |view, cx| {
+                    let index = view.source_rows().len() - 1;
+                    let mut row = view.source_rows()[index].clone();
+                    row.text = serde_json::to_string(&todo).unwrap();
+                    view.patch(index, vec![row], cx);
+                });
+                chat.sync_tasks_from_history(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("running-task-label").is_none());
+
+        let tree = visual.debug_bounds("conversation-branch-tree").unwrap();
+        visual.simulate_mouse_move(tree.center(), None, Default::default());
+        visual.run_until_parked();
+        let tree_preview = visual.debug_bounds("tree-preview-content").unwrap();
+        assert!(visual.debug_bounds("tree-preview-current").is_some());
+        assert!(visual.debug_bounds("tree-preview-branch").is_some());
+        visual.simulate_mouse_move(point(px(1.), px(1.)), None, Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("tree-preview-content").is_none());
+        visual.simulate_click(tree.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds("conversation-branch-tree-content")
+                .unwrap()
+                .size
+                .height
+                > tree_preview.size.height
+        );
+
+        let agents = visual.debug_bounds("live-agent-monitor").unwrap();
+        visual.simulate_click(agents.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds("conversation-branch-tree-content")
+                .is_none()
+        );
+        assert!(visual.debug_bounds("agent-monitor-content").is_some());
+        assert!(visual.debug_bounds("linked-agents").is_some());
+        let add = visual.debug_bounds("team-add-agent").unwrap();
+        visual.simulate_click(add.center(), Default::default());
+        visual.run_until_parked();
+        let panel = visual.debug_bounds("agent-monitor-content").unwrap();
+        let picker = visual.debug_bounds("inline-agent-picker").unwrap();
+        assert!(picker.is_contained_within(&panel));
+        window
+            .update(visual, |chat, _, _| {
+                assert!(chat.monitor.open);
+                assert!(chat.response_menu.is_some());
+                assert!(matches!(
+                    chat.response_request,
+                    Some((_, monocode_core::response::TransferKind::Team, _))
+                ));
+            })
+            .unwrap();
+        visual.simulate_click(add.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("agent-monitor-content").is_some());
+        assert!(visual.debug_bounds("inline-agent-picker").is_none());
     }
 
     #[gpui::test]

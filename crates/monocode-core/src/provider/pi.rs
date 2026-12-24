@@ -1,7 +1,7 @@
 //! Pi/omp's NDJSON RPC. Kept separate from JSON-RPC: acknowledgements are not
 //! turn completion, and retries/compaction can outlive an individual agent_end.
 use super::*;
-mod errors;
+pub(crate) mod errors;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -58,6 +58,13 @@ pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
             },
             id,
         ]);
+    }
+    if !probe && !request.settings.text_only {
+        if let Some(text) = crate::delegation::bridge::pi_instructions(
+            &request.settings.environment,
+        ) {
+            command.arg(format!("--append-system-prompt={text}"));
+        }
     }
     if let Some(model) = request.model.as_ref().filter(|model| {
         (request.kind == Kind::Omp && !model.trim().is_empty())
@@ -1013,6 +1020,49 @@ mod tests {
                 .collect();
             assert!(args.windows(2).any(|pair| pair == ["--model", selector]));
         }
+    }
+    #[test]
+    fn omp_lead_gets_delegation_instructions_without_secrets() {
+        let mut p = protocol(Kind::Omp);
+        p.request.settings.environment.insert(
+            "MONOCODE_DELEGATE_EXE".into(),
+            "/usr/local/bin/monocode-gpui".into(),
+        );
+        p.request.settings.environment.insert(
+            "MONOCODE_DELEGATE_TOKEN".into(),
+            "topsecret-token-value".into(),
+        );
+        let mut command = Command::new("unused");
+        configure(&mut command, &p.request, false);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let appended: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("--append-system-prompt="))
+            .collect();
+        assert_eq!(appended.len(), 1, "{args:?}");
+        assert!(appended[0].contains("delegate_task"));
+        assert!(appended[0].contains("review_changes"));
+        assert!(
+            !appended[0].contains("topsecret-token-value"),
+            "capability secret must never enter the prompt"
+        );
+        // Text-only background jobs have no shell to delegate from: no noise.
+        let mut p = protocol(Kind::Pi);
+        p.request.settings.text_only = true;
+        p.request.settings.environment.insert(
+            "MONOCODE_DELEGATE_EXE".into(),
+            "/usr/local/bin/monocode-gpui".into(),
+        );
+        let mut command = Command::new("unused");
+        configure(&mut command, &p.request, false);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a.starts_with("--append-system-prompt=")));
     }
     #[test]
     fn structured_todo_state_does_not_swallow_the_omp_handshake() {

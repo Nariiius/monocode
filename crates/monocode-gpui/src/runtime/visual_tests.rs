@@ -67,8 +67,8 @@ for line in sys.stdin:
         send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'before', 'delta': 'Before the visual.'}})
         time.sleep(0.05)
         address, port = os.environ['MONOCODE_VISUAL_ENDPOINT'].rsplit(':', 1)
-        with socket.create_connection((address, int(port)), timeout=4) as connection:
-            connection.settimeout(4)
+        with socket.create_connection((address, int(port)), timeout=15) as connection:
+            connection.settimeout(15)
             request = {
                 'session': int(os.environ['MONOCODE_VISUAL_SESSION']),
                 'token': os.environ['MONOCODE_VISUAL_TOKEN'],
@@ -86,7 +86,7 @@ for line in sys.stdin:
             assert response['result']['saved'] is True, response
             with open('acknowledged.json', 'w') as output:
                 json.dump(response, output)
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + 15
         while not os.path.exists('saved-observed'):
             assert time.monotonic() < deadline, 'Live visual update never arrived'
             time.sleep(0.01)

@@ -160,12 +160,18 @@ fn command(request: &Request) -> Result<Command, String> {
     let mut command = Command::new(&request.binary);
     crate::scm::shell::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
+    if let Some(content) =
+        crate::delegation::bridge::opencode_config_content(&request.settings.environment)
+    {
+        command.env("OPENCODE_CONFIG_CONTENT", content);
+    }
     request.settings.account.apply(request.kind, &mut command)?;
     command
         .current_dir(&request.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    process::prefer_ipv4_dns(&mut command);
     process::isolate(&mut command);
     Ok(command)
 }
@@ -415,16 +421,19 @@ pub(super) fn run(
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
     }
-    request.prompt = commands::prepare_prompt(
-        Kind::OpenCode,
-        request
-            .settings
-            .prepared_prompt
-            .as_deref()
-            .unwrap_or(&request.prompt),
-        &request.cwd.to_string_lossy(),
-        &request.settings.attachments,
-    )?;
+    if !request.settings.prompt_has_context {
+        request.prompt = commands::prepare_prompt_with_catalog(
+            Kind::OpenCode,
+            request
+                .settings
+                .prepared_prompt
+                .as_deref()
+                .unwrap_or(&request.prompt),
+            &request.cwd.to_string_lossy(),
+            &request.settings.attachments,
+            &request.settings.skill_catalog,
+        )?;
+    }
     let (client, mut server) = connect(&request, &cancel, v2)?;
     let session = client.session(&request)?;
     if request.provider_id.is_some() {
@@ -477,11 +486,15 @@ pub(super) fn run(
                     let send = send.clone();
                     thread::spawn(move || {
                         request.settings.attachments = message.attachments.clone();
-                        let result = commands::prepare_prompt(
+                        let result = commands::prepare_prompt_with_catalog(
                             Kind::OpenCode,
                             message.prepared_prompt.as_deref().unwrap_or(&message.text),
                             &request.cwd.to_string_lossy(),
                             &message.attachments,
+                            message
+                                .skill_catalog
+                                .as_ref()
+                                .unwrap_or(&request.settings.skill_catalog),
                         )
                         .and_then(|prompt| {
                             request.prompt = prompt;
@@ -842,6 +855,71 @@ mod tests {
             .environment
             .insert("MONOCODE_APP_ENDPOINT".into(), "127.0.0.1:1".into());
         assert!(!shared_service(&request, true));
+    }
+
+    #[test]
+    fn delegate_mcp_is_merged_into_opencode_config_content() {
+        let mut request = Request {
+            kind: Kind::OpenCode,
+            binary: PathBuf::from("opencode"),
+            cwd: PathBuf::from("/project"),
+            prompt: "hello".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings::default(),
+        };
+        request.settings.environment.insert(
+            "MONOCODE_DELEGATE_EXE".into(),
+            "/usr/local/bin/monocode-gpui".into(),
+        );
+        request.settings.environment.insert(
+            "MONOCODE_DELEGATE_TOKEN".into(),
+            "tok-123".into(),
+        );
+        request.settings.environment.insert(
+            "MONOCODE_DELEGATE_ENDPOINT".into(),
+            "127.0.0.1:9".into(),
+        );
+        request.settings.environment.insert(
+            "MONOCODE_DELEGATE_ACTOR".into(),
+            "session:7".into(),
+        );
+        // A user's own config content must survive the merge.
+        request
+            .settings
+            .environment
+            .insert("OPENCODE_CONFIG_CONTENT".into(), "{\"theme\":\"dark\"}".into());
+        let cmd = command(&request).unwrap();
+        let sent = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+            .and_then(|(_, value)| value)
+            .map(|v| v.to_string_lossy().into_owned())
+            .expect("delegate config injected");
+        let parsed: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        let server = &parsed["mcp"]["monocode_delegate"];
+        assert_eq!(server["type"], "local");
+        assert_eq!(server["command"][1], "delegate-mcp");
+        assert_eq!(server["environment"]["MONOCODE_DELEGATE_TOKEN"], "tok-123");
+        assert_eq!(server["enabled"], true);
+
+        // Without a delegation capability nothing is injected.
+        let plain = Request {
+            kind: Kind::OpenCode,
+            binary: PathBuf::from("opencode"),
+            cwd: PathBuf::from("/project"),
+            prompt: "hello".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings::default(),
+        };
+        let cmd = command(&plain).unwrap();
+        assert!(
+            !cmd
+                .get_envs()
+                .any(|(key, _)| key.to_string_lossy() == "OPENCODE_CONFIG_CONTENT")
+        );
     }
 
     #[test]

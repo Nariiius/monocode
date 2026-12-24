@@ -7,7 +7,7 @@ use crate::{
     input,
     shell::*,
 };
-use gpui::{App, KeyBinding, Menu, MenuItem, actions};
+use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, actions};
 
 actions!(application, [Hide, HideOthers, ShowAll]);
 
@@ -22,7 +22,7 @@ pub(crate) fn bind(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|action: &OpenUrl, cx| cx.open_url(action.0));
+    cx.on_action(|action: &OpenUrl, cx| crate::web_links::request_active(action.0, false, cx));
     if cfg!(target_os = "macos") {
         cx.bind_keys([
             KeyBinding::new("cmd-h", Hide, None),
@@ -80,6 +80,7 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Split Terminal Right", SplitTerminal),
             MenuItem::action("Split Pane Right", SplitRight),
             MenuItem::action("Split Pane Down", SplitDown),
+            MenuItem::action("Maximize Pane", ToggleMaximizePane),
             MenuItem::action("Close Pane", CloseTab),
             MenuItem::action("Close Other Tabs", CloseOtherTabs),
             MenuItem::action("Close All Tabs", CloseAllTabs),
@@ -94,7 +95,7 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Redo", input::Redo),
             MenuItem::separator(),
             MenuItem::action("Cut", input::Cut),
-            MenuItem::action("Copy", input::Copy),
+            MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
             MenuItem::action("Paste", input::Paste),
             MenuItem::action("Select All", input::SelectAll),
             MenuItem::separator(),
@@ -113,6 +114,9 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Toggle Session Sidebar", ToggleRightPanel),
             MenuItem::action("Toggle Layout", ToggleLayout),
             MenuItem::action("Toggle Workspace Style", ToggleWorkspaceStyle),
+            MenuItem::action("Needs You", OpenAttention),
+            MenuItem::action("Genome", OpenGenome),
+            MenuItem::action("Project", OpenProjectOps),
             MenuItem::action("Inbox", OpenInbox),
             MenuItem::action("Notes", OpenNotes),
             MenuItem::action("Emergency Stop Automation", EmergencyStopAutomation),

@@ -54,6 +54,22 @@ npm run check
 
 That runs what CI runs: vitest, `tsc --noEmit`, `cargo fmt`, `cargo clippy`, and `cargo test`. If it’s green locally it should be green on GitHub. `npm run check:web` and `npm run check:rust` run the two halves separately when you only touched one side.
 
+### Running the GPUI test suite
+
+The GPUI suite (~1,180 tests) contains wall-clock-sensitive animation and
+deadline tests (editor JS budgets, mock-provider handshakes, frame
+timing). At default parallelism (one thread per core) a handful of those
+tests intermittently exceed their deadlines on busy machines while passing
+reliably in isolation. For a trustworthy full-suite result, cap
+parallelism:
+
+```sh
+cargo test --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-gpui -- --test-threads=2
+```
+
+The core suite (`-p monocode-core`) and web suite (`npm run check:web`)
+are not affected and run fine at default parallelism.
+
 For transcript layout and scrolling changes, also run the real-browser tests:
 
 ```bash

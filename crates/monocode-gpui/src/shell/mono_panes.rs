@@ -8,6 +8,15 @@ use super::*;
 pub(super) const MONO_VIEW: i64 = i64::MIN + 1;
 pub(super) const APP_VIEW: i64 = i64::MIN + 2;
 
+/// What happens to the Monos manager when a drop/tool lands on the visible
+/// Mono and it becomes a pane: `Close` forgets the active Mono (drag drops),
+/// `Preserve` keeps it active (tool panes like the browser opening over it).
+#[derive(Clone, Copy)]
+pub(super) enum MonoFinalize {
+    Preserve,
+    Close,
+}
+
 impl Shell {
     pub(super) fn mono_pane_id(&self, id: i64) -> Option<&str> {
         match self.workspace.mono_panes.get(&id)? {
@@ -38,7 +47,12 @@ impl Shell {
 
     /// A drop on the visible Mono first turns it into a lone pane in its own
     /// tab, so the drop can split beside it like any other pane.
-    pub(super) fn resolve_mono_target(&mut self, target: i64, cx: &mut Context<Self>) -> i64 {
+    pub(super) fn resolve_mono_target(
+        &mut self,
+        target: i64,
+        finalize: MonoFinalize,
+        cx: &mut Context<Self>,
+    ) -> i64 {
         if target == APP_VIEW {
             let Some(view) = self
                 .active_title_tab(cx)
@@ -59,7 +73,10 @@ impl Shell {
             return target;
         };
         if let Some(monos) = self.monos.clone() {
-            monos.update(cx, |m, cx| m.close(cx));
+            monos.update(cx, |m, cx| match finalize {
+                MonoFinalize::Preserve => m.suspend_for_pane(cx),
+                MonoFinalize::Close => m.close(cx),
+            });
         }
         self.workspace.mono_tab_pane(mono)
     }
@@ -75,7 +92,7 @@ impl Shell {
             return;
         };
         self.tabs_frame.update(cx, |_, cx| cx.notify());
-        let target = self.resolve_mono_target(target, cx);
+        let target = self.resolve_mono_target(target, MonoFinalize::Close, cx);
         let before = self.active_leaves();
         let Some(pane) = self.workspace.place_mono(mono, target, edge) else {
             return;
@@ -117,6 +134,7 @@ impl Shell {
         self.leave_app_views(cx);
         self.leave_app_search(cx);
         self.close_preview(cx);
+        self.reveal_pane_in_tab(pane, cx);
         self.history.record(pane);
         self.workspace.open(pane);
         self.review_focused = false;
@@ -303,7 +321,12 @@ impl Shell {
         self.workspace.view_pane(view).is_some_and(|pane| {
             self.workspace
                 .active_tab()
-                .is_some_and(|tab| self.workspace.layout(tab).contains(pane))
+                .is_some_and(|tab| {
+                    self.workspace
+                        .visible_leaves(tab)
+                        .iter()
+                        .any(|leaf| leaf.id == pane)
+                })
         }) && self.active_app_view.is_none()
     }
     pub(super) fn open_view_pane(
@@ -323,7 +346,7 @@ impl Shell {
         self.leave_app_views(cx);
         self.leave_app_search(cx);
         if let Some(monos) = &self.monos {
-            monos.update(cx, |m, cx| m.close(cx));
+            monos.update(cx, |m, cx| m.suspend_for_pane(cx));
         }
         self.close_preview(cx);
         if let Some(owner) = self.workspace.tab_of(pane).and_then(|tab| {
@@ -336,6 +359,7 @@ impl Shell {
         }) {
             self.workspace.project = self.session_metadata(owner, cx).summary.cwd.clone();
         }
+        self.reveal_pane_in_tab(pane, cx);
         self.workspace.open(pane);
         self.review_focused = false;
         let tab = self.workspace.tab_of(pane).unwrap();

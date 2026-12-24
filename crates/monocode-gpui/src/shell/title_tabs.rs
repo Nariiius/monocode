@@ -189,6 +189,9 @@ impl Shell {
         match tab {
             TitleTab::Search => self.open_app_search(window, cx),
             TitleTab::App(view) => match view {
+                app_views::AppView::Project => self.open_project_ops(window, cx),
+                app_views::AppView::Genome => self.open_genome(window, cx),
+                app_views::AppView::Attention => self.open_attention(window, cx),
                 app_views::AppView::Inbox => self.open_inbox(window, cx),
                 app_views::AppView::Notes => self.open_notes(window, cx),
                 app_views::AppView::Automations => self.open_automations(window, cx),
@@ -263,9 +266,9 @@ impl Shell {
             _ => None,
         } {
             let target = if self.app_view_open() || self.search_page() {
-                self.resolve_mono_target(super::mono_panes::APP_VIEW, cx)
+                self.resolve_mono_target(super::mono_panes::APP_VIEW, super::mono_panes::MonoFinalize::Close, cx)
             } else if self.mono_active(cx) {
-                self.resolve_mono_target(super::mono_panes::MONO_VIEW, cx)
+                self.resolve_mono_target(super::mono_panes::MONO_VIEW, super::mono_panes::MonoFinalize::Close, cx)
             } else {
                 self.workspace.active.unwrap_or(0)
             };

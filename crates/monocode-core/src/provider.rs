@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 mod acp;
 mod commands;
 pub use commands::{
-    compact, discover_commands, native_invocation, native_prompt, prepare_prompt, supports_compact,
+    compact, discover_commands, native_invocation, native_prompt, prepare_prompt,
+    prepare_prompt_with_catalog, supports_compact,
     NativeCommand, NativeSubcommand,
 };
 mod attachments;
@@ -28,18 +29,17 @@ mod compaction;
 pub(crate) mod devin;
 mod discovery;
 mod follow_up;
-pub(crate) mod freebuff;
 mod kind;
 mod lifecycle;
 mod native_goal;
 mod notices;
-pub mod qwen_web;
 pub use native_goal::{supports_native_goal, NativeGoalAction, NativeGoalUpdate};
 mod limits;
 mod opencode;
 mod parked;
 pub use parked::set_cache_warming;
 mod pi;
+pub(crate) use pi::errors::google_account_restriction;
 pub fn configure_idle_agents(limit: usize) {
     parked::configure(limit);
     opencode::configure(limit);
@@ -57,6 +57,17 @@ pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Pat
         opencode::forget_session(provider_id, account_id, cwd);
     }
 }
+static CONFIGURATION_REVISION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn configuration_changed() {
+    CONFIGURATION_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn configuration_revision() -> u64 {
+    CONFIGURATION_REVISION.load(Ordering::Relaxed)
+}
+
 mod questions;
 mod rewind;
 mod session_fork;
@@ -168,6 +179,11 @@ fn codex_error(error: &Value, fallback: &str) -> String {
     let message = error["message"].as_str().unwrap_or(fallback);
     if error["codexErrorInfo"] == "usageLimitExceeded" {
         format!("Usage limit reached: {message}")
+    } else if let Some(detail) = error["additionalDetails"]
+        .as_str()
+        .filter(|detail| acp::certificate_failure(detail))
+    {
+        format!("{message}\n{detail}")
     } else {
         message.into()
     }
@@ -318,6 +334,8 @@ struct Protocol {
     previous_turn: Option<String>,
     interrupt_id: Option<String>,
     codex_reconnect: Option<lifecycle::CodexReconnect>,
+    codex_retryable_disconnect: bool,
+    codex_prompt_sent: bool,
     claude_prompt_sent: bool,
     claude_result_seen: bool,
     claude_usage_limit: Option<crate::usage::Limit>,
@@ -362,6 +380,8 @@ impl Protocol {
             previous_turn: None,
             interrupt_id: None,
             codex_reconnect: None,
+            codex_retryable_disconnect: false,
+            codex_prompt_sent: false,
             claude_prompt_sent: false,
             claude_result_seen: false,
             claude_usage_limit: None,
@@ -561,6 +581,7 @@ impl Protocol {
             Kind::Codex => {
                 if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
                     let message = codex_error(error, "RPC request failed");
+                    self.codex_retryable_disconnect = lifecycle::codex_stream_disconnected(error);
                     if v["id"] == 2
                         && self.request.provider_id.is_some()
                         && self.request.required_session_id().is_none()
@@ -715,6 +736,7 @@ impl Protocol {
                             params["model"] = model.clone().into();
                         }
                         write_json(stdin, json!({"id":3,"method":"turn/start","params":params}))?;
+                        self.codex_prompt_sent = true;
                     }
                     _ => {}
                 }
@@ -832,6 +854,8 @@ impl Protocol {
                     "turn/completed" | "turn/aborted" => {
                         let status = p["turn"]["status"].as_str().unwrap_or("completed");
                         if status == "failed" {
+                            self.codex_retryable_disconnect =
+                                lifecycle::codex_stream_disconnected(&p["turn"]["error"]);
                             return Err(codex_error(&p["turn"]["error"], "Codex turn failed"));
                         }
                         let interrupted =
@@ -867,6 +891,8 @@ impl Protocol {
                         if p["willRetry"] != true
                             || p["error"]["codexErrorInfo"] == "usageLimitExceeded" =>
                     {
+                        self.codex_retryable_disconnect =
+                            lifecycle::codex_stream_disconnected(&p["error"]);
                         return Err(codex_error(&p["error"], "Codex stream error"));
                     }
                     "error" => {
@@ -1075,6 +1101,7 @@ impl Protocol {
                             output_tokens: output,
                             cache_read_tokens: read,
                             cache_write_tokens: write,
+                            kiro_credits: None,
                             cache_hit_percent: ((usage.get("cache_read_input_tokens").is_some()
                                 || usage.get("cache_creation_input_tokens").is_some())
                                 && input + read + write > 0)
@@ -1537,13 +1564,104 @@ fn run_process(
     run_operation(request, cancel, controls, probe, false, false, emit)
 }
 
+struct Reconnect {
+    session: Option<String>,
+    continue_turn: bool,
+}
+
 fn run_operation(
-    request: Request,
+    mut request: Request,
     cancel: Arc<AtomicBool>,
-    controls: Option<mpsc::Receiver<Control>>,
+    mut controls: Option<mpsc::Receiver<Control>>,
     probe: bool,
     compact: bool,
     command_probe: bool,
+    mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
+) -> Result<Option<Value>, String> {
+    request.settings.provider_configuration_revision = Some(configuration_revision());
+    let mut retries = 0;
+    let mut attempt = None;
+    let max_retries = match request.kind {
+        Kind::Cursor => acp::PROMPT_RETRIES,
+        // Codex has already exhausted its own transport retries. A fresh
+        // process then resumes the same thread with a short continuation,
+        // which is a small request instead of another upload of the whole turn.
+        Kind::Codex => 4,
+        // Kiro reports the drop after its own client gives up. A new process
+        // opens a new connection; the loaded session keeps the turn.
+        Kind::Kiro => 3,
+        // OpenCode's Bun client retries the same broken address family.
+        Kind::OpenCode => 2,
+        _ => 0,
+    };
+    if max_retries == 0
+        || probe
+        || command_probe
+        || compact
+        || request.settings.text_only
+        || request.settings.native_goal.is_some()
+    {
+        return run_attempt(
+            request,
+            cancel,
+            &mut controls,
+            probe,
+            compact,
+            command_probe,
+            &mut attempt,
+            emit,
+        );
+    }
+    loop {
+        let result = run_attempt(
+            request.clone(),
+            cancel.clone(),
+            &mut controls,
+            probe,
+            compact,
+            command_probe,
+            &mut attempt,
+            &mut emit,
+        );
+        let Some(recovery) = attempt.take() else {
+            return result;
+        };
+        if retries == max_retries || cancel.load(Ordering::Relaxed) {
+            return result;
+        }
+        request.provider_id = recovery.session.or(request.provider_id);
+        if recovery.continue_turn && !request.settings.turn_intent.is_continuation() {
+            request.prompt = format!(
+                "The connection dropped during the previous request. Continue from the work already recorded in this session. Check current state before repeating any operation. Here is the original request for reference:\n\n{}",
+                request.prompt
+            );
+            request.settings.turn_intent = crate::agent::TurnIntent::Continue;
+        }
+        retries += 1;
+        let delay = acp::prompt_retry_delay(retries);
+        emit(vec![Event::Status(format!(
+            "{} connection dropped. Reconnecting in {}s ({retries}/{max_retries})…",
+            request.kind.label(),
+            delay.as_secs(),
+        ))])?;
+        let end = Instant::now() + delay;
+        while Instant::now() < end {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Stopped".into());
+            }
+            thread::sleep(TICK.min(end.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+fn run_attempt(
+    request: Request,
+    cancel: Arc<AtomicBool>,
+    controls: &mut Option<mpsc::Receiver<Control>>,
+    probe: bool,
+    compact: bool,
+    command_probe: bool,
+    recovery: &mut Option<Reconnect>,
     mut emit: impl FnMut(Vec<Event>) -> Result<(), String>,
 ) -> Result<Option<Value>, String> {
     if cancel.load(Ordering::Relaxed) {
@@ -1606,16 +1724,48 @@ fn run_operation(
         }
     }
     if request.kind == Kind::OpenCode {
-        return opencode::run(request, cancel, controls, probe, compact, emit);
-    }
-    if request.kind == Kind::Freebuff {
-        return freebuff::run(request, cancel, controls, probe, emit);
-    }
-    if request.kind == Kind::QwenWeb {
-        return qwen_web::run(request, cancel, controls, probe, emit);
+        let resumed = Arc::new(Mutex::new(request.provider_id.clone()));
+        let slot = resumed.clone();
+        let text_only = request.settings.text_only;
+        let result = opencode::run(
+            request,
+            cancel.clone(),
+            controls.take(),
+            probe,
+            compact,
+            move |events| {
+                for event in &events {
+                    if let Event::SessionId(id) = event {
+                        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(id.clone());
+                    }
+                }
+                emit(events)
+            },
+        );
+        if result.is_err()
+            && !probe
+            && !compact
+            && !text_only
+            && !cancel.load(Ordering::Relaxed)
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|error| acp::transient_connection(error))
+        {
+            let session = resumed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let continue_turn = session.is_some();
+            *recovery = Some(Reconnect {
+                session,
+                continue_turn,
+            });
+        }
+        return result;
     }
     if request.kind == Kind::ClaudeWeb {
-        return claude_web::run(request, cancel, controls, probe, emit);
+        return claude_web::run(request, cancel, controls.take(), probe, emit);
     }
     let claude_new_session = (request.kind == Kind::Claude
         && request.provider_id.is_none()
@@ -1635,6 +1785,9 @@ fn run_operation(
     let mut command = Command::new(&request.binary);
     let _goal_overlay = native_goal::omp_overlay(&mut command, &request)?;
     crate::scm::shell::apply_gui_env(&mut command);
+    if matches!(request.kind, Kind::Cursor | Kind::Codex) {
+        crate::scm::shell::apply_gui_network_env(&mut command);
+    }
     command.envs(&request.settings.environment);
     request.settings.account.apply(request.kind, &mut command)?;
     // Imported source bindings take precedence over a UI account's derived home.
@@ -1651,6 +1804,10 @@ fn run_operation(
             command.arg("app-server");
             crate::visual_bridge::configure_codex(&mut command, &request.settings.environment);
             crate::room::bridge::configure_codex(&mut command, &request.settings.environment);
+            crate::delegation::bridge::configure_codex(
+                &mut command,
+                &request.settings.environment,
+            );
             crate::mono::bridge::configure_codex(
                 &mut command,
                 request.settings.mono.as_ref(),
@@ -1721,6 +1878,13 @@ fn run_operation(
             {
                 servers.insert("monocode_room".into(), server);
                 allowed.push("mcp__monocode_room");
+            }
+            if let Some(server) = (!settings.text_only)
+                .then(|| crate::delegation::bridge::mcp_server(&settings.environment))
+                .flatten()
+            {
+                servers.insert("monocode_delegate".into(), server);
+                allowed.push("mcp__monocode_delegate");
             }
             if let Some(server) = app_server {
                 servers.insert(crate::mono::bridge::MCP_SERVER.into(), server);
@@ -1807,6 +1971,7 @@ fn run_operation(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    process::prefer_ipv4_dns(&mut command);
     process::isolate(&mut command);
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
@@ -1849,6 +2014,7 @@ fn run_operation(
         pending.push(Event::SessionId(id));
     }
     let mut stop_confirmed = false;
+    let mut wire_disconnected = false;
     let result = (|| {
         protocol.probe = probe;
         protocol.compact = compact;
@@ -1900,7 +2066,7 @@ fn run_operation(
                 }
             }
             if !interrupted {
-                if let Some(controls) = &controls {
+                if let Some(controls) = controls.as_ref() {
                     while let Ok(control) = controls.try_recv() {
                         if let Decision::Steer(message) = control.decision {
                             let id = message.id.clone();
@@ -2040,7 +2206,10 @@ fn run_operation(
                         pending.push(event);
                     }
                 }
-                Ok(Err(error)) => return Err(error),
+                Ok(Err(error)) => {
+                    wire_disconnected = true;
+                    return Err(error);
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if interrupted {
                         return Err("Stopped".into());
@@ -2052,6 +2221,7 @@ fn run_operation(
                         }
                         return Ok(protocol.catalog_result.take());
                     }
+                    wire_disconnected = true;
                     return Err(format!(
                         "Provider exited before completing the turn. {}",
                         String::from_utf8_lossy(&tail.lock().unwrap())
@@ -2109,6 +2279,94 @@ fn run_operation(
             }
         }
     })();
+    let result = if protocol.request.kind == Kind::Cursor
+        && result.is_err()
+        && !probe
+        && !command_probe
+        && !cancel.load(Ordering::Relaxed)
+    {
+        let detail = protocol.cursor_pending_stream_error().map(str::to_owned);
+        let wire_failed = wire_disconnected || wire.stdin.failed;
+        if let Some(attempt_error) = detail
+            .as_deref()
+            .or_else(|| result.as_ref().err().map(String::as_str))
+            .filter(|error| wire_failed && acp::certificate_failure(error))
+        {
+            Err(acp::cursor_certificate_error(attempt_error))
+        } else {
+            if protocol.acp.cursor_reconnect || wire_failed {
+                let session = protocol.cursor_interrupted_session().map(str::to_owned);
+                let continue_turn = protocol.acp.turn_output
+                    || (wire_failed && protocol.acp_active_session().is_some());
+                *recovery = Some(Reconnect {
+                    session,
+                    continue_turn,
+                });
+            }
+            detail.map_or(result, |detail| Err(format!("Cursor: {detail}")))
+        }
+    } else {
+        result
+    };
+    if protocol.request.kind == Kind::Codex
+        && result.is_err()
+        && !probe
+        && !command_probe
+        && !compact
+        && protocol.request.settings.native_goal.is_none()
+        && !cancel.load(Ordering::Relaxed)
+        && !result
+            .as_ref()
+            .err()
+            .is_some_and(|error| acp::certificate_failure(error))
+        && (protocol.codex_retryable_disconnect
+            || protocol.codex_prompt_sent && (wire_disconnected || wire.stdin.failed))
+    {
+        *recovery = Some(Reconnect {
+            session: protocol.request.provider_id.clone(),
+            continue_turn: protocol.codex_prompt_sent || protocol.active_turn.is_some(),
+        });
+    }
+    if protocol.request.kind == Kind::Kiro
+        && result.is_err()
+        && !probe
+        && !command_probe
+        && !compact
+        && protocol.request.settings.native_goal.is_none()
+        && !cancel.load(Ordering::Relaxed)
+        && result.as_ref().err().is_some_and(|error| {
+            let error = error.to_lowercase();
+            acp::transient_connection(&error)
+                && !error.contains("timed out")
+                && !error.contains("timeout")
+        })
+    {
+        let session = protocol
+            .cursor_interrupted_session()
+            .map(str::to_owned)
+            .or_else(|| protocol.request.provider_id.clone());
+        *recovery = Some(Reconnect {
+            session,
+            continue_turn: protocol.acp.turn_output,
+        });
+    }
+    if recovery.is_some() {
+        pending.extend(protocol.finish_unconfirmed_steers());
+        pending.extend(
+            protocol
+                .approvals
+                .keys()
+                .cloned()
+                .map(Event::ApprovalResolved),
+        );
+        pending.extend(
+            protocol
+                .questions
+                .keys()
+                .cloned()
+                .map(Event::QuestionResolved),
+        );
+    }
     // Cancellation can arrive while publishing an event batch. Its callback
     // then returns Stopped before the next receive-loop iteration can interrupt.
     if cancel.load(Ordering::Relaxed) && protocol.interrupt_id.is_none() {
@@ -2128,13 +2386,14 @@ fn run_operation(
     if eligible
         && cancel.load(Ordering::Relaxed)
         && !protocol.done
-        && protocol.request.kind != Kind::Antigravity
+        && !matches!(protocol.request.kind, Kind::Antigravity | Kind::Cursor)
         && protocol.interrupt_id.is_some()
     {
         parked::settle_cancelled(wire, protocol);
     } else if eligible
         && ((result.is_ok() && !cancel.load(Ordering::Relaxed))
-            || (stop_confirmed && protocol.request.kind != Kind::Antigravity))
+            || (stop_confirmed
+                && !matches!(protocol.request.kind, Kind::Antigravity | Kind::Cursor)))
     {
         parked::put(wire, protocol);
     }
@@ -2144,6 +2403,105 @@ fn run_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn cursor_reloads_the_same_session_after_stream_error_and_process_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (failure, expected) in [
+            ("stream", "original prompt"),
+            ("exit", "Continue from the work already recorded"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("cursor-agent");
+            let script = r#"#!/bin/sh
+while IFS= read -r line; do
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    case "$line" in
+        *'"method":"initialize"'*|*'"method":"authenticate"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+        *'"method":"session/new"'*)
+            [ ! -f first-prompt ] || exit 1
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"saved"}}\n' "$id" ;;
+        *'"method":"session/load"'*)
+            case "$line" in *'"sessionId":"saved"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"historical replay"}}}}'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"saved"}}\n' "$id" ;;
+        *'"method":"session/prompt"'*)
+            if [ ! -f first-prompt ]; then
+                printf '%s\n' 'sent' > first-prompt
+                if [ "$MONOCODE_TEST_CURSOR_FAILURE" = exit ]; then
+                    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial "}}}}'
+                    exit 1
+                fi
+                printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nError: RetriableError: [aborted] read ECONNRESET"}}}}'
+            else
+                printf '%s\n' "$line" > resumed-prompt
+                printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"complete"}}}}'
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    esac
+done
+"#;
+            std::fs::write(&binary, script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut events = Vec::new();
+            run(
+                Request {
+                    kind: Kind::Cursor,
+                    binary,
+                    cwd: dir.path().into(),
+                    provider_id: None,
+                    model: None,
+                    prompt: "original prompt".into(),
+                    settings: Settings {
+                        environment: HashMap::from([(
+                            "MONOCODE_TEST_CURSOR_FAILURE".into(),
+                            failure.into(),
+                        )]),
+                        ..Default::default()
+                    },
+                },
+                Arc::new(AtomicBool::new(false)),
+                |batch| {
+                    events.extend(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(events.iter().filter(|e| **e == Event::Done).count(), 1);
+            assert!(events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s.contains("Reconnecting"))));
+            let streamed: String = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                streamed,
+                if failure == "exit" {
+                    "partial complete"
+                } else {
+                    "complete"
+                }
+            );
+            let resent = std::fs::read_to_string(dir.path().join("resumed-prompt")).unwrap();
+            let frame: Value = serde_json::from_str(&resent).unwrap();
+            let prompt = frame["params"]["prompt"][0]["text"].as_str().unwrap();
+            if failure == "stream" {
+                assert_eq!(prompt, expected);
+            } else {
+                assert!(prompt.contains(expected));
+                assert!(prompt.contains("original prompt"));
+            }
+            forget_session(Kind::Cursor, "saved", crate::accounts::DEFAULT, dir.path());
+        }
+    }
+
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
             kind,
@@ -2704,6 +3062,80 @@ mod process_tests {
             settings: Default::default(),
         };
         (tmp, request)
+    }
+    #[test]
+    fn codex_reopens_the_thread_only_after_the_provider_exhausts_its_retries() {
+        let (_temp, request) = fixture(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+def send(**message):
+    print(json.dumps(message), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'initialize':
+        send(id=request['id'], result={})
+    elif method in ('thread/start', 'thread/resume'):
+        recovering = Path('first-turn').exists()
+        assert method == ('thread/resume' if recovering else 'thread/start')
+        if recovering:
+            assert request['params']['threadId'] == 'thread'
+        send(id=request['id'], result={'thread': {'id': 'thread'}})
+    elif method == 'turn/start':
+        prompt = request['params']['input'][0]['text']
+        turn = 'second' if recovering else 'first'
+        send(id=request['id'], result={'turn': {'id': turn}})
+        if recovering:
+            assert 'Continue from the work already recorded' in prompt and 'hello' in prompt
+            send(method='item/agentMessage/delta', params={'turnId': turn, 'itemId': 'answer', 'delta': 'done'})
+            send(method='turn/completed', params={'turn': {'id': turn, 'status': 'completed'}})
+        else:
+            assert prompt == 'hello'
+            Path('first-turn').touch()
+            send(method='item/agentMessage/delta', params={'turnId': turn, 'itemId': 'partial', 'delta': 'partial '})
+            send(method='error', params={'turnId': turn, 'willRetry': True, 'error': {'message': 'Reconnecting... 5/5'}})
+            send(method='turn/completed', params={'turn': {'id': turn, 'status': 'failed', 'error': {
+                'message': 'stream disconnected before completion: error sending request',
+                'codexErrorInfo': {'responseStreamDisconnected': {'httpStatusCode': None}},
+            }}})
+"#,
+        );
+        let cwd = request.cwd.clone();
+        let mut events = Vec::new();
+        run(request, Arc::new(AtomicBool::new(false)), |batch| {
+            events.extend(batch);
+            Ok(())
+        })
+        .unwrap();
+        assert!(events.contains(&Event::Status("Reconnecting... 5/5".into())));
+        assert!(events.contains(&Event::Status(
+            "Codex connection dropped. Reconnecting in 5s (1/4)…".into()
+        )));
+        assert!(events.contains(&Event::Text("partial ".into())));
+        assert!(events.contains(&Event::Text("done".into())));
+        assert_eq!(
+            events.iter().filter(|event| **event == Event::Done).count(),
+            1
+        );
+        forget_session(Kind::Codex, "thread", crate::accounts::DEFAULT, &cwd);
+    }
+
+    #[test]
+    fn codex_reconnect_policy_preserves_auth_quota_and_certificate_errors() {
+        let issue = "stream disconnected before completion: error sending request";
+        assert!(lifecycle::codex_stream_disconnected(
+            &json!({"message":issue})
+        ));
+        for error in [
+            json!({"message":issue,"codexErrorInfo":"usageLimitExceeded"}),
+            json!({"message":issue,"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}}}),
+            json!({"message":issue,"additionalDetails":"invalid peer certificate: UnknownIssuer"}),
+        ] {
+            assert!(!lifecycle::codex_stream_disconnected(&error));
+        }
     }
     #[test]
     fn cancellation_reaps_child_and_descendant_promptly() {

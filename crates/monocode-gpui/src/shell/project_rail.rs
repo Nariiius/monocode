@@ -840,6 +840,9 @@ impl Shell {
             )
             .children(
                 [
+                    (workspace::AppView::Project, true),
+                    (workspace::AppView::Genome, true),
+                    (workspace::AppView::Attention, true),
                     (
                         workspace::AppView::Inbox,
                         self.workspace.sidebar_inbox_visible,
@@ -868,6 +871,9 @@ impl Shell {
                     };
                     icon_button(
                         match view {
+                            workspace::AppView::Project => "rail-project",
+                            workspace::AppView::Genome => "rail-genome",
+                            workspace::AppView::Attention => "rail-attention",
                             workspace::AppView::Inbox => "rail-inbox",
                             workspace::AppView::Notes => "rail-notes",
                             workspace::AppView::Automations => "rail-automations",
@@ -899,6 +905,9 @@ impl Shell {
                             this.close_app_view(w, cx);
                         } else {
                             match view {
+                                workspace::AppView::Project => this.open_project_ops(w, cx),
+                                workspace::AppView::Genome => this.open_genome(w, cx),
+                                workspace::AppView::Attention => this.open_attention(w, cx),
                                 workspace::AppView::Inbox => this.open_inbox(w, cx),
                                 workspace::AppView::Notes => this.open_notes(w, cx),
                                 workspace::AppView::Automations => this.open_automations(w, cx),

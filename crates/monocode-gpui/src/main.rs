@@ -76,7 +76,6 @@ mod pulse;
 mod questions;
 mod quick_composer;
 mod quick_open;
-mod qwen_web;
 mod reflow_motion;
 mod resource_pressure;
 mod response_actions;
@@ -139,6 +138,20 @@ fn quit(cx: &mut App) {
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+#[cfg(target_os = "macos")]
+fn workspace_window(cx: &App) -> Option<gpui::WindowHandle<shell::Shell>> {
+    cx.windows()
+        .iter()
+        .find_map(|window| window.downcast::<shell::Shell>())
+}
+
+#[cfg(target_os = "macos")]
+fn reopen_workspace(cx: &mut App) {
+    if let Some(workspace) = workspace_window(cx) {
+        let _ = workspace.update(cx, |_, window, _| window.activate_window());
+    }
 }
 
 /// Quit, then relaunch the same app once this process has exited.
@@ -297,6 +310,49 @@ fn main() {
                 println!("{}", serde_json::json!({"ok":false,"error":error}));
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "delegate-mcp") {
+        if let Err(error) = monocode_core::delegation::bridge::mcp_stdio() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "delegate") {
+        match monocode_core::delegation::bridge::client(&cli_args[1..]) {
+            Ok(value) => {
+                println!("{value}");
+                if value["ok"] != true {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                println!("{}", serde_json::json!({"ok":false,"error":error}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "devserver") {
+        if let Err(error) = monocode_core::devserver::cli(&cli_args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "worktree-cleanup") {
+        if let Err(error) = monocode_core::worktree_cleanup::cli(&cli_args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "genome") {
+        if let Err(error) = monocode_core::genome::cli(&cli_args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
         }
         return;
     }
@@ -523,7 +579,10 @@ fn main() {
     app_log::init();
     let platform = gpui_platform::current_platform(false);
     let title_raster = particle_text::GlyphRaster(platform.text_system());
-    gpui::Application::with_platform(platform)
+    let application = gpui::Application::with_platform(platform);
+    #[cfg(target_os = "macos")]
+    application.on_reopen(reopen_workspace);
+    application
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             #[cfg(debug_assertions)]
@@ -542,7 +601,6 @@ fn main() {
             file_editor::bind(cx);
             if let Ok(store) = db.lock() {
                 claude_web::install(store.discovery_data_dir(), cx);
-                qwen_web::install(store.discovery_data_dir(), cx);
             }
             popover::bind(cx);
             cx.set_prompt_builder(modal::prompt_builder);
@@ -557,6 +615,18 @@ fn main() {
                 "ctrl"
             };
             cx.bind_keys([KeyBinding::new(&format!("{modifier}-q"), Quit, None)]);
+            #[cfg(target_os = "macos")]
+            cx.on_action(|_: &Quit, cx| {
+                // A hidden workspace has no focused action handler.
+                cx.defer(|cx| {
+                    if let Some(workspace) = workspace_window(cx) {
+                        let _ = workspace
+                            .update(cx, |shell, window, cx| shell.request_quit(window, cx));
+                    } else {
+                        quit(cx);
+                    }
+                });
+            });
             shell::bind_keys(cx);
             app_menu::bind(cx);
             usage_footer::bind(cx);
@@ -629,6 +699,9 @@ fn main() {
                         )
                     });
                     shell.update(cx, |shell, cx| shell.focus_active(window, cx));
+                    shell.update(cx, |shell, cx| shell.watch_access_requests(window, cx));
+                    shell.update(cx, |shell, cx| shell.watch_usage_ledger(window, cx));
+                    shell.update(cx, |shell, cx| shell.watch_model_info(window, cx));
                     #[cfg(target_os = "macos")]
                     {
                         traffic_lights::pin(window, theme::TITLE_BAR_HEIGHT);

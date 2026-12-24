@@ -9,11 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Cross-provider delegation tools for lead agents: `delegate_task` (scoped
+  subtask on another provider with the model pinned exactly, read-only /
+  shared-checkout / isolated-worktree modes, file-scope claims),
+  `review_changes` (fresh read-only reviewer returning pass/fail/partial
+  with file:line findings), and `verify_changes` (deterministic commands
+  with a redacted, digest-sealed receipt) — exposed over MCP to Codex,
+  Claude Code, and ACP providers, plus `monocode-gpui delegate` CLI.
+- Project panel (View → Project): worktree cleanup plan with safe-only removal and dev-server recipes with Run/Stop/Open.
+- Worktree cleanup plan (`monocode-gpui worktree-cleanup [repo]`): dry-run classification of every worktree (safe only when clean and fully merged), with sizes and `--remove-safe` for exactly the safe set; branches are kept.
+- Dev-server recipes (`monocode-gpui devserver [path]`): detects package-manager scripts and ports, `--run <script>` starts one and prints its ready URL.
+- Provider smoke matrix (`npm run smoke:providers`): reports binary/version health for every supported CLI without starting inference.
+- Genome panel (View → Genome, rail eye button): most-imported files, hot files for current working-tree changes, and git co-change pairs; rows open files.
+- Hibernation policy: background text jobs retire their parked provider process after 60s (interactive 180s, cache warmers 30m unchanged).
+- Repository genome (`monocode-gpui genome [path] [--active a.rs,b.rs]`): read-only import map with most-imported hubs, files hot for the active set, and git co-change pairs.
+- Needs You inbox (View → Needs You, or the rail alert button): approvals,
+  agent questions, quota waits, and blocked work from every open session in
+  one severity-ordered list with open-session and mark-read actions.
+- Pi/OMP leads can delegate too, via shell instructions appended at launch
+  (capability secrets never enter the prompt).
+- Failure resilience core: TOS/revoked-auth failures hard-stop without
+  retry, rate limits resume after the provider reset plus jitter with an
+  idempotency key, transient failures use bounded 10s→30s→2m→10m backoff,
+  and a cross-session attention (Needs You) queue aggregates approvals,
+  questions, blocked, rate-limited, failed, and finished work.
 - The iPhone workspace has a sessions home with search and a pinned composer,
   a Files tab with structured and media previews, and Usage with provider limits.
 - Desktop-backed mobile slash commands, file mentions, message editing,
   conversation forks, failed-turn retry, Queue/Steer and session Activity.
 
+### Fixed
+
+- Web test suite restored: two modules deleted in the working tree were restored, a localStorage test shim was added, and stale model-picker height expectations updated for the retired Freebuff harness. Web suite and typecheck are green again.
+
+- Visual/provider mock tests use 15s deadlines so they pass under full-suite parallelism.
+
+- Opening a tool pane (browser/computer use) over a Mono no longer forgets
+  the active Mono or its remembered panel view; PR cards from a Mono now
+  open in the in-app browser without losing it.
 ### Fixed
 
 - Mobile preview downloads preserve UTF-8 across chunks, reject changed content,

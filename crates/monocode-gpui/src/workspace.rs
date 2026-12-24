@@ -8,6 +8,9 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum AppView {
+    Project,
+    Genome,
+    Attention,
     Inbox,
     Notes,
     Automations,
@@ -20,6 +23,9 @@ pub(crate) enum AppView {
 impl AppView {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Project => "Project",
+            Self::Genome => "Genome",
+            Self::Attention => "Needs You",
             Self::Inbox => "Inbox",
             Self::Notes => "Notes",
             Self::Automations => "Automations",
@@ -32,6 +38,9 @@ impl AppView {
     }
     pub fn icon(self) -> &'static str {
         match self {
+            Self::Project => "hammer",
+            Self::Genome => "eye",
+            Self::Attention => "alert-circle",
             Self::Inbox => "inbox",
             Self::Notes => "note",
             Self::Automations => "zap",
@@ -144,6 +153,8 @@ pub(crate) struct Workspace {
     pub layouts: HashMap<i64, PaneNode>,
     /// The pane each split tab returns to when it is activated.
     pub focused: HashMap<i64, i64>,
+    /// The zoomed pane of a split tab, by tab key.
+    pub maximized: HashMap<i64, i64>,
     /// Each project's terminal dock (ProjectTerminalDock), by project path.
     pub docks: HashMap<String, TerminalDock>,
     /// Each project's saved commands, run from the footer's Actions button.
@@ -366,6 +377,7 @@ impl Default for Workspace {
             mono_panes: Default::default(),
             layouts: Default::default(),
             focused: Default::default(),
+            maximized: Default::default(),
             docks: Default::default(),
             actions: HashMap::new(),
             last_actions: HashMap::new(),
@@ -527,6 +539,7 @@ impl Workspace {
         let mut seen = HashSet::new();
         let mut layouts = std::mem::take(&mut state.layouts);
         let mut focused = std::mem::take(&mut state.focused);
+        let mut maximized = std::mem::take(&mut state.maximized);
         for tab in std::mem::take(&mut state.tabs) {
             let layout = layouts.remove(&tab).unwrap_or_else(|| leaf(tab));
             let Some(layout) = layout.retain(&mut |id| known.contains(&id) && seen.insert(id))
@@ -552,6 +565,9 @@ impl Workspace {
             if layout.is_split() {
                 if let Some(pane) = focused.remove(&tab).filter(|id| layout.contains(*id)) {
                     state.focused.insert(key, pane);
+                }
+                if let Some(pane) = maximized.remove(&tab).filter(|id| layout.contains(*id)) {
+                    state.maximized.insert(key, pane);
                 }
                 state.layouts.insert(key, layout);
             }
@@ -823,6 +839,7 @@ impl Workspace {
             .retain(|_, entry| *entry != TitleTab::Session(tab));
         self.layouts.remove(&tab);
         self.focused.remove(&tab);
+        self.maximized.remove(&tab);
         self.project_focus.retain(|_, id| !layout.contains(*id));
         if self
             .active
@@ -866,6 +883,41 @@ impl Workspace {
             .filter(|id| self.layouts.get(&tab).is_some_and(|l| l.contains(*id)))
             .unwrap_or(tab)
     }
+    pub fn maximized_pane(&self, tab: i64) -> Option<i64> {
+        self.maximized
+            .get(&tab)
+            .copied()
+            .filter(|id| self.layouts.get(&tab).is_some_and(|l| l.contains(*id)))
+    }
+    /// Leaves currently shown in `tab`: only the maximized pane while zoomed,
+    /// otherwise every leaf in the split tree.
+    pub fn visible_leaves(&self, tab: i64) -> Vec<crate::pane_layout::LayoutLeaf> {
+        if let Some(id) = self.maximized_pane(tab) {
+            return vec![crate::pane_layout::LayoutLeaf {
+                id,
+                rect: crate::pane_layout::Rect::FULL,
+                axis: SplitDir::Right,
+            }];
+        }
+        self.layout(tab).leaves()
+    }
+    pub fn toggle_maximize(&mut self, tab: i64, pane: i64) -> bool {
+        let layout = self.layout(tab);
+        if !layout.is_split() || !layout.contains(pane) {
+            return false;
+        }
+        if self.maximized_pane(tab) == Some(pane) {
+            self.maximized.remove(&tab);
+        } else {
+            self.maximized.insert(tab, pane);
+            self.focused.insert(tab, pane);
+            self.active = Some(pane);
+        }
+        true
+    }
+    pub fn unmaximize(&mut self, tab: i64) -> bool {
+        self.maximized.remove(&tab).is_some()
+    }
     /// Store a tab's tree, rekeying it when its key session left and
     /// dropping the tree once a single pane remains.
     fn set_layout(&mut self, tab: i64, layout: PaneNode) -> i64 {
@@ -873,6 +925,7 @@ impl Workspace {
             return tab;
         };
         let focus = self.focused.remove(&tab);
+        let maximized = self.maximized.remove(&tab);
         self.layouts.remove(&tab);
         // A tab is keyed by a conversation when it holds one, never a Mono.
         let key = if layout.contains(tab) && !self.mono_panes.contains_key(&tab) {
@@ -904,6 +957,9 @@ impl Workspace {
         if layout.is_split() {
             if let Some(focus) = focus.filter(|id| layout.contains(*id)) {
                 self.focused.insert(key, focus);
+            }
+            if let Some(pane) = maximized.filter(|id| layout.contains(*id)) {
+                self.maximized.insert(key, pane);
             }
             self.layouts.insert(key, layout);
         }
@@ -961,6 +1017,7 @@ impl Workspace {
         self.take_out(new);
         let tab = self.tab_of(focused).unwrap_or(tab);
         let key = self.set_layout(tab, self.layout(tab).split_pane(focused, dir, new));
+        self.maximized.remove(&key);
         self.focused.insert(key, new);
         self.active = Some(new);
     }
@@ -977,6 +1034,7 @@ impl Workspace {
             return;
         };
         let key = self.set_layout(tab, self.layout(tab).place_pane(id, target, edge));
+        self.maximized.remove(&key);
         self.focused.insert(key, id);
         self.active = Some(id);
     }
@@ -996,10 +1054,12 @@ impl Workspace {
             .retain(|entry| *entry != TitleTab::Session(source));
         self.layouts.remove(&source);
         self.focused.remove(&source);
+        self.maximized.remove(&source);
         let key = self.set_layout(
             target_tab,
             self.layout(target_tab).place_layout(incoming, target, edge),
         );
+        self.maximized.remove(&key);
         self.focused.insert(key, focus);
         self.active = Some(focus);
     }
@@ -1137,9 +1197,13 @@ impl Workspace {
         let Some(tab) = self.tab_of(from) else {
             return;
         };
+        let was_maximized = self.maximized_pane(tab) == Some(from);
         let key = self.set_layout(tab, self.layout(tab).replace_leaf(from, to));
         if self.layouts.contains_key(&key) {
             self.focused.insert(key, to);
+            if was_maximized {
+                self.maximized.insert(key, to);
+            }
         }
     }
     /// cmd-opt-arrows within the active tab.
@@ -1791,5 +1855,47 @@ mod tests {
         assert_eq!(restored.docks["/work"].terminals, ["/work/sub"]);
         assert!(!restored.docks["/work"].open);
         assert_eq!(restored.desktop_workspace_snapshot.as_ref(), Some(&source));
+    }
+    #[test]
+    fn maximize_pane_preserves_split_tree_and_restores_across_edits_and_restart() {
+        let mut s = Workspace::default();
+        s.open(1);
+        s.split(2, SplitDir::Right);
+        s.split(3, SplitDir::Down);
+        assert!(s.toggle_maximize(1, 2));
+        assert_eq!(s.maximized_pane(1), Some(2));
+        assert_eq!(s.active, Some(2));
+        assert_eq!(s.layout(1).leaf_ids(), [1, 2, 3]);
+        let visible = s.visible_leaves(1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!((visible[0].id, visible[0].rect), (2, crate::pane_layout::Rect::FULL));
+
+        // Restart preserves maximized pane when valid.
+        let saved = serde_json::to_string(&s).unwrap();
+        let restored = Workspace::restore(
+            Some(&saved),
+            &[(1, "/w".into()), (2, "/w".into()), (3, "/w".into())],
+            "/w",
+        );
+        assert_eq!(restored.maximized_pane(1), Some(2));
+
+        // Swapping the maximized session transfers maximize to its replacement.
+        s.swap_session(2, 4);
+        assert_eq!(s.maximized_pane(1), Some(4));
+
+        // Toggling again restores all split leaves.
+        assert!(s.toggle_maximize(1, 4));
+        assert_eq!(s.maximized_pane(1), None);
+        assert_eq!(s.visible_leaves(1).len(), 3);
+
+        // Splitting clears maximize so the new split is shown.
+        assert!(s.toggle_maximize(1, 4));
+        s.split(5, SplitDir::Right);
+        assert_eq!(s.maximized_pane(1), None);
+
+        // Closing panes down to one clears maximize.
+        assert!(s.toggle_maximize(1, 4));
+        assert!(s.close_pane(4));
+        assert_eq!(s.maximized_pane(1), None);
     }
 }
