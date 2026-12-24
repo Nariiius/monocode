@@ -5,7 +5,10 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
 };
-use monocode_core::genome::{Genome, ScanOptions};
+use monocode_core::{
+    blame::BlameLine,
+    genome::{Genome, ScanOptions},
+};
 use std::{path::Path, path::PathBuf};
 
 pub(crate) enum Event {
@@ -23,6 +26,9 @@ pub(crate) struct GenomeView {
     state: State,
     focus: FocusHandle,
     generation: u64,
+    blame_path: Option<String>,
+    blame_lines: Vec<BlameLine>,
+    blame_loading: bool,
 }
 
 impl GenomeView {
@@ -31,7 +37,42 @@ impl GenomeView {
             state: State::Loading,
             focus: cx.focus_handle(),
             generation: 0,
+            blame_path: None,
+            blame_lines: Vec::new(),
+            blame_loading: false,
         }
+    }
+
+    fn load_blame(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        if self.blame_path.as_deref() == Some(rel_path.as_str()) {
+            self.blame_path = None;
+            self.blame_lines.clear();
+            cx.notify();
+            return;
+        }
+        let root = match &self.state {
+            State::Ready(genome, _) => genome.root.clone(),
+            _ => return,
+        };
+        self.blame_path = Some(rel_path.clone());
+        self.blame_lines.clear();
+        self.blame_loading = true;
+        cx.notify();
+        let rel_for_check = rel_path.clone();
+        let work = cx.background_executor().spawn(async move {
+            monocode_core::blame::blame_file(&PathBuf::from(&root), &rel_for_check, 200)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.blame_path.as_deref() == Some(rel_path.as_str()) {
+                    this.blame_loading = false;
+                    this.blame_lines = result.unwrap_or_default();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// (Re)scan `root` in the background, labelled by generation so a stale
@@ -39,6 +80,9 @@ impl GenomeView {
     pub(crate) fn refresh(&mut self, root: String, active: Vec<String>, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
+        self.blame_path = None;
+        self.blame_lines.clear();
+        self.blame_loading = false;
         self.state = State::Loading;
         cx.notify();
         let work = cx.background_executor().spawn(async move {
@@ -172,6 +216,51 @@ impl Render for GenomeView {
                         format!("{} importer(s) · {} lines", f.importers, f.lines),
                         cx,
                     ));
+                    let rel_path = f.path.clone();
+                    let rel_for_click = rel_path.clone();
+                    list = list.child(
+                        div()
+                            .id(format!("genome-blame-{rel_path}"))
+                            .cursor_pointer()
+                            .px(px(12.))
+                            .text_size(px(11.))
+                            .child(if self.blame_path.as_deref() == Some(rel_path.as_str()) {
+                                "Hide blame"
+                            } else {
+                                "Blame"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_blame(rel_for_click.clone(), cx)
+                            })),
+                    );
+                    if self.blame_path.as_deref() == Some(f.path.as_str()) {
+                        if self.blame_loading {
+                            list = list.child(
+                                div().px(px(12.)).text_size(px(11.)).child("Loading blame…"),
+                            );
+                        } else {
+                            for line in self.blame_lines.iter().take(60) {
+                                let date =
+                                    chrono::DateTime::from_timestamp_millis(line.author_time_ms)
+                                        .map(|d| d.format("%Y-%m-%d").to_string())
+                                        .unwrap_or_default();
+                                list = list.child(
+                                    div()
+                                        .px(px(12.))
+                                        .text_size(px(11.))
+                                        .text_color(gpui::hsla(0., 0., 0.3, 1.))
+                                        .child(format!(
+                                            "{} {} {} {} {}",
+                                            line.line,
+                                            line.author,
+                                            date,
+                                            &line.commit[..line.commit.len().min(8)],
+                                            line.summary
+                                        )),
+                                );
+                            }
+                        }
+                    }
                 }
                 let hot = genome.hot_files(changed, 15);
                 list = list.child(section("Hot for current changes"));
