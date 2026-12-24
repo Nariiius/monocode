@@ -284,6 +284,105 @@ pub fn create_branch(cwd: &Path, name: &str) -> Result<(), String> {
     git(cwd, &["switch", "-c", name])?;
     Ok(())
 }
+/// Copy files listed in `<main>/.worktreeinclude` into a fresh worktree
+/// (FR-052): one relative path or single-segment `*` glob per line, `#`
+/// comments and blank lines ignored. Missing files, directories, escapes
+/// (`..`, absolute), and symlink escapes are skipped silently — includes
+/// are a convenience, never a failure mode for worktree creation.
+fn copy_worktree_includes(main: &Path, dest: &Path) {
+    let Ok(text) = std::fs::read_to_string(main.join(".worktreeinclude")) else {
+        return;
+    };
+    let Ok(main_root) = main.canonicalize() else {
+        return;
+    };
+    let copy_one = |src: &Path| {
+        let Ok(canonical) = src.canonicalize() else {
+            return;
+        };
+        if !canonical.starts_with(&main_root) || !canonical.is_file() {
+            return;
+        }
+        let Ok(rel) = canonical.strip_prefix(&main_root) else {
+            return;
+        };
+        let target = dest.join(rel);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::copy(&canonical, &target);
+    };
+    for raw in text.lines() {
+        let pattern = raw.trim();
+        if pattern.is_empty() || pattern.starts_with('#') {
+            continue;
+        }
+        let segments: Vec<&str> = pattern.split('/').collect();
+        if segments.iter().any(|seg| seg.is_empty() || *seg == "..") || pattern.starts_with('/') {
+            continue;
+        }
+        if pattern.contains('*') {
+            // Single-segment glob over a bounded walk (depth ≤ segments).
+            let mut stack: Vec<(PathBuf, usize)> = vec![(main.to_path_buf(), 0)];
+            let mut seen = 0usize;
+            while let Some((dir, depth)) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    seen += 1;
+                    if seen > 4096 {
+                        break;
+                    }
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if path.is_dir() {
+                        if name != ".git" && depth + 1 < segments.len() {
+                            stack.push((path, depth + 1));
+                        }
+                        continue;
+                    }
+                    // Match by basename when the pattern has one segment,
+                    // otherwise by trailing path segments.
+                    let rel = path
+                        .strip_prefix(main)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    let matched = if segments.len() == 1 {
+                        glob_match(&segments[0], &name)
+                    } else {
+                        glob_match_path(&segments, &rel)
+                    };
+                    if matched {
+                        copy_one(&path);
+                    }
+                }
+            }
+        } else {
+            copy_one(&main.join(pattern));
+        }
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    // Single `*` wildcard (the only glob form .worktreeinclude documents).
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, tail)) => {
+            text.len() >= head.len() + tail.len() && text.starts_with(head) && text.ends_with(tail)
+        }
+    }
+}
+
+fn glob_match_path(pattern_segments: &[&str], rel: &str) -> bool {
+    let rel_segments: Vec<&str> = rel.split('/').collect();
+    pattern_segments.len() == rel_segments.len()
+        && pattern_segments
+            .iter()
+            .zip(rel_segments.iter())
+            .all(|(p, t)| glob_match(p, t))
+}
+
 pub fn create_worktree(cwd: &Path, base: &str, session: i64) -> Result<PathBuf, String> {
     if crate::files::remote::is_remote(cwd) {
         let stamp = std::time::SystemTime::now()
@@ -334,6 +433,7 @@ pub fn create_worktree(cwd: &Path, base: &str, session: i64) -> Result<PathBuf, 
             commit.trim(),
         ],
     )?;
+    copy_worktree_includes(main, &path);
     Ok(path)
 }
 
@@ -425,6 +525,7 @@ pub fn create_project_worktree(
             ],
         )?;
     }
+    copy_worktree_includes(main, &path);
     snapshot(cwd)?
         .worktrees
         .into_iter()
@@ -437,6 +538,42 @@ pub fn create_project_worktree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worktree_include_copies_listed_files_and_skips_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        git(&cwd, &["init", "-b", "main"]).unwrap();
+        git(&cwd, &["config", "user.name", "Native test"]).unwrap();
+        git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
+        std::fs::write(cwd.join("tracked.txt"), "tracked\n").unwrap();
+        std::fs::write(cwd.join(".env.local"), "SECRET=1\n").unwrap();
+        std::fs::write(cwd.join("dev.secret"), "s3cr3t\n").unwrap();
+        std::fs::write(
+            cwd.join(".worktreeinclude"),
+            "# local-only files\n.env.local\n*.secret\nmissing.txt\n../escape\n/config\n",
+        )
+        .unwrap();
+        git(&cwd, &["add", "tracked.txt", ".worktreeinclude"]).unwrap();
+        git(&cwd, &["commit", "-m", "initial"]).unwrap();
+
+        let tree = create_named_worktree(&cwd, "include-test").unwrap();
+        let dest = Path::new(&tree.path);
+        assert_eq!(
+            std::fs::read_to_string(dest.join(".env.local")).unwrap(),
+            "SECRET=1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("dev.secret")).unwrap(),
+            "s3cr3t\n"
+        );
+        assert!(!dest.join("missing.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("tracked.txt")).unwrap(),
+            "tracked\n"
+        );
+    }
+
     #[test]
     fn uncommitted_only_checks_the_sessions_paths_staged_or_unstaged() {
         let temp = tempfile::tempdir().unwrap();
