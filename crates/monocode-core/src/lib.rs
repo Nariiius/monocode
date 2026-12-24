@@ -6,6 +6,7 @@ pub mod app_access;
 pub mod app_update;
 pub mod automations;
 pub mod backlog;
+pub mod beads;
 pub mod blame;
 pub mod browser;
 pub mod catalog;

@@ -335,6 +335,13 @@ fn main() {
         }
         return;
     }
+    if cli_args.first().is_some_and(|a| a == "beads") {
+        if let Err(error) = monocode_core::beads::cli(&cli_args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cli_args.first().is_some_and(|a| a == "memory-sync") {
         if let Err(error) = monocode_core::memory_sync::cli(&cli_args[1..]) {
             eprintln!("{error}");

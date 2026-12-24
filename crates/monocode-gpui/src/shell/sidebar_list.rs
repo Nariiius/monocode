@@ -715,6 +715,9 @@ impl Shell {
                     ("Inbox", "inbox"),
                     ("Notes", "note"),
                     ("Automations", "zap"),
+                    ("Needs You", "alert-circle"),
+                    ("Genome", "eye"),
+                    ("Project", "hammer"),
                 ]
                 .into_iter()
                 .filter(|(label, _)| match *label {
@@ -816,6 +819,9 @@ impl Shell {
                             "Inbox" => this.open_inbox(window, cx),
                             "Notes" => this.open_notes(window, cx),
                             "Automations" => this.open_automations(window, cx),
+                            "Needs You" => this.open_attention(window, cx),
+                            "Genome" => this.open_genome(window, cx),
+                            "Project" => this.open_project_ops(window, cx),
                             _ => (),
                         }))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {

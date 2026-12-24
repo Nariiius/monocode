@@ -34,6 +34,7 @@ enum State {
         recipes: Vec<Recipe>,
         presets: Vec<monocode_core::presets::Preset>,
         memory: Vec<(String, String, String)>,
+        beads: Vec<monocode_core::beads::Bead>,
         server: Option<ServerState>,
         notice: Option<String>,
     },
@@ -48,6 +49,7 @@ pub(crate) struct ProjectView {
     child: Option<Child>,
     backlog: BacklogQueue,
     backlog_input: gpui::Entity<Input>,
+    beads_input: gpui::Entity<Input>,
     backlog_provider: String,
 }
 
@@ -75,6 +77,9 @@ impl ProjectView {
                 )
             }),
             backlog_provider: "codex".into(),
+            beads_input: cx.new(|cx| {
+                Input::field("Bead title", "Bead title…", gpui::hsla(0., 0., 0.4, 1.), cx)
+            }),
         }
     }
 
@@ -135,6 +140,46 @@ impl ProjectView {
                 }
                 this.refresh(root_again, None, cx);
             });
+        })
+        .detach();
+    }
+
+    fn add_bead(&mut self, cx: &mut Context<Self>) {
+        let title = self.beads_input.read(cx).content.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { monocode_core::beads::add(&PathBuf::from(&root), &title, 2, &[]) });
+        let root_again = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if result.is_ok() {
+                    this.beads_input
+                        .update(cx, |input, cx| input.set_text(String::new(), cx));
+                }
+                this.refresh(root_again, None, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn close_bead(&mut self, id: String, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let work = cx.background_executor().spawn(async move {
+            monocode_core::beads::set_status(
+                &PathBuf::from(&root),
+                &id,
+                monocode_core::beads::BeadStatus::Done,
+            )
+        });
+        let root_again = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = work.await;
+            let _ = this.update(cx, |this, cx| this.refresh(root_again, None, cx));
         })
         .detach();
     }
@@ -267,13 +312,14 @@ impl ProjectView {
             let backlog_path = path.join(".monocode").join("backlog.json");
             let backlog = BacklogQueue::load(&backlog_path, 1);
             let presets = monocode_core::presets::load(&path);
+            let beads = monocode_core::beads::open_beads(&path);
             let memory_plan = monocode_core::memory_sync::plan(&path);
             let memory = memory_plan
                 .targets
                 .iter()
                 .map(|t| (t.path.clone(), t.label.clone(), t.action.id().to_string()))
                 .collect::<Vec<_>>();
-            Ok::<_, String>((reports, recipes, backlog, presets, memory))
+            Ok::<_, String>((reports, recipes, backlog, presets, memory, beads))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -282,13 +328,14 @@ impl ProjectView {
                     return;
                 }
                 this.state = match result {
-                    Ok((reports, recipes, backlog, presets, memory)) => {
+                    Ok((reports, recipes, backlog, presets, memory, beads)) => {
                         this.backlog = backlog;
                         State::Ready {
                             reports,
                             recipes,
                             presets,
                             memory,
+                            beads,
                             server: None,
                             notice: None,
                         }
@@ -471,6 +518,7 @@ impl Render for ProjectView {
                 recipes,
                 presets,
                 memory,
+                beads,
                 server,
                 notice,
             } => {
@@ -584,6 +632,54 @@ impl Render for ProjectView {
                     cx,
                     move |this, cx| this.sync_memory(cx),
                 ));
+                list = list.child(section("Beads board (.beads/issues.jsonl)"));
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .child(div().flex_1().child(self.beads_input.clone()))
+                        .child(action_button(
+                            "project-bead-add".into(),
+                            "Add bead",
+                            cx,
+                            move |this, cx| this.add_bead(cx),
+                        )),
+                );
+                if beads.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .child("No open beads."),
+                    );
+                }
+                for bead in beads {
+                    let bead_id = bead.id.clone();
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .child(div().text_size(px(12.)).flex_1().child(format!(
+                                "[p{}] {} {} — {}",
+                                bead.priority,
+                                bead.status.id(),
+                                bead.id,
+                                bead.title
+                            )))
+                            .child(action_button(
+                                format!("project-bead-close-{}", bead.id),
+                                "Close",
+                                cx,
+                                move |this, cx| this.close_bead(bead_id.clone(), cx),
+                            )),
+                    );
+                }
                 list = list.child(section("Delegation presets"));
                 for preset in presets {
                     list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(
