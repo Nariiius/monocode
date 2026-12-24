@@ -962,8 +962,18 @@ impl Shell {
             .values()
             .flat_map(|conv| conv.read(cx).delegate_transcripts())
             .collect();
+        let edges: Vec<attention::CommEdge> = self
+            .sessions
+            .values()
+            .flat_map(|conv| {
+                conv.read(cx)
+                    .comm_edges()
+                    .into_iter()
+                    .map(|(from, to, kind)| attention::CommEdge { from, to, kind })
+            })
+            .collect();
         if let Some(view) = &self.attention {
-            view.update(cx, |view, cx| view.refresh(items, transcripts, cx));
+            view.update(cx, |view, cx| view.refresh(items, transcripts, edges, cx));
         }
     }
 

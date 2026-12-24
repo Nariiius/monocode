@@ -738,6 +738,34 @@ impl Conversation {
         self.room.delegate_transcripts.clone()
     }
 
+    /// Communication edges for the Needs You activity graph (FR-024 lite):
+    /// room exchanges plus delegate outcomes, as (from, to, kind) labels.
+    pub(crate) fn comm_edges(&self) -> Vec<(String, String, String)> {
+        let mut edges = Vec::new();
+        if let Some(state) = &self.room.saved {
+            let label = |id: &str| match state.actor(id) {
+                Ok(actor) => format!("{} ({})", actor.name, actor.provider),
+                Err(_) => id.to_string(),
+            };
+            for exchange in state.exchanges.iter().rev().take(50) {
+                let from = exchange
+                    .from
+                    .as_deref()
+                    .map(&label)
+                    .unwrap_or_else(|| "You".into());
+                edges.push((from, label(&exchange.to), exchange.kind.clone()));
+            }
+        }
+        for outcome in self.room.delegate_outcomes.iter().rev().take(20) {
+            edges.push((
+                "Lead agent".into(),
+                outcome.title.clone(),
+                outcome.kind.label().to_lowercase(),
+            ));
+        }
+        edges
+    }
+
     pub(super) fn cancel_delegates(&mut self) {
         for cancel in self.room.delegates.values() {
             cancel.store(true, Ordering::Relaxed);

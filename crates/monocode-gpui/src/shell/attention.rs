@@ -13,11 +13,36 @@ pub(crate) enum Event {
     OpenSession(i64),
 }
 
+/// One directed agent-to-agent message, aggregated for display.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CommEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+}
+
+/// Aggregate edges into counted rows, busiest first (then alphabetical).
+pub(crate) fn aggregate_edges(edges: Vec<CommEdge>) -> Vec<(String, String, String, usize)> {
+    use std::collections::BTreeMap;
+    let mut counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for edge in edges {
+        *counts.entry((edge.from, edge.to, edge.kind)).or_default() += 1;
+    }
+    let mut rows: Vec<(String, String, String, usize)> = counts
+        .into_iter()
+        .map(|((from, to, kind), n)| (from, to, kind, n))
+        .collect();
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+    rows.truncate(30);
+    rows
+}
+
 pub(crate) struct AttentionView {
     queue: AttentionQueue,
     focus: FocusHandle,
     transcripts: std::collections::HashMap<String, String>,
     expanded: std::collections::HashSet<String>,
+    edges: Vec<(String, String, String, usize)>,
 }
 
 impl AttentionView {
@@ -27,6 +52,7 @@ impl AttentionView {
             focus: cx.focus_handle(),
             transcripts: std::collections::HashMap::new(),
             expanded: std::collections::HashSet::new(),
+            edges: Vec::new(),
         }
     }
 
@@ -36,12 +62,14 @@ impl AttentionView {
         &mut self,
         items: Vec<AttentionItem>,
         transcripts: std::collections::HashMap<String, String>,
+        edges: Vec<CommEdge>,
         cx: &mut Context<Self>,
     ) {
         for item in items {
             self.queue.upsert(item);
         }
         self.transcripts = transcripts;
+        self.edges = aggregate_edges(edges);
         cx.notify();
     }
 }
@@ -216,6 +244,26 @@ impl Render for AttentionView {
                 list = list.child(row(item, transcript, expanded, cx));
             }
         }
+        if !self.edges.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .pt(px(14.))
+                    .pb(px(4.))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Agent activity"),
+            );
+            for (from, to, kind, count) in &self.edges {
+                list = list.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(2.))
+                        .text_size(px(12.))
+                        .child(format!("{from} → {to} · {kind} ×{count}")),
+                );
+            }
+        }
         list
     }
 }
@@ -224,6 +272,30 @@ impl Render for AttentionView {
 mod tests {
     use super::*;
     use monocode_core::resilience::{AttentionKind, AttentionQueue as CoreQueue};
+
+    #[test]
+    fn aggregate_edges_counts_and_sorts() {
+        let rows = aggregate_edges(vec![
+            CommEdge {
+                from: "A".into(),
+                to: "B".into(),
+                kind: "ask".into(),
+            },
+            CommEdge {
+                from: "A".into(),
+                to: "B".into(),
+                kind: "ask".into(),
+            },
+            CommEdge {
+                from: "B".into(),
+                to: "A".into(),
+                kind: "review".into(),
+            },
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].3, 2);
+        assert_eq!(rows[0].0, "A");
+    }
 
     #[test]
     fn view_queue_orders_by_severity_then_age() {

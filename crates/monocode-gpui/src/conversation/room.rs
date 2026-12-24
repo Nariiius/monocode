@@ -11,7 +11,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct State {
-    saved: Option<room::State>,
+    pub(super) saved: Option<room::State>,
     loaded: bool,
     loading: bool,
     preparing: bool,
