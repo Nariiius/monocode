@@ -98,7 +98,7 @@ unsafe fn build_classes() {
             );
             decl.add_method(
                 sel!(applicationShouldHandleReopen:hasVisibleWindows:),
-                should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool),
+                should_handle_reopen as extern "C" fn(&mut Object, Sel, id, BOOL) -> BOOL,
             );
             decl.add_method(
                 sel!(applicationWillTerminate:),
@@ -1366,15 +1366,17 @@ fn register_system_power_observers(observer: &AnyObject) {
     }
 }
 
-extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_windows: bool) {
-    if !has_open_windows {
-        let platform = unsafe { get_mac_platform(this) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.reopen.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().reopen.get_or_insert(callback);
-        }
+extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, _: BOOL) -> BOOL {
+    let platform = unsafe { get_mac_platform(this) };
+    let callback = platform.0.lock().reopen.take();
+    if let Some(mut callback) = callback {
+        // Other visible windows may belong to auxiliary panels or web hosts.
+        // Let the application choose which window to bring forward.
+        callback();
+        platform.0.lock().reopen.get_or_insert(callback);
+        NO
+    } else {
+        YES
     }
 }
 

@@ -424,7 +424,112 @@ impl Shell {
         self.invalidate_chrome(cx);
         cx.notify();
     }
-    pub(super) fn session_menu_items(&self, id: i64, cx: &App) -> Vec<MenuItem> {
+    pub(super) fn can_move_sessions(&self, ids: &[i64], cx: &App) -> bool {
+        !ids.is_empty()
+            && ids.iter().all(|id| {
+                *id >= 0
+                    && !self.deleting.contains(id)
+                    && !self.archiving.contains(id)
+                    && !self.moving_sessions.contains(id)
+                    && self
+                        .session_summaries
+                        .get(id)
+                        .is_some_and(|s| !s.cwd.starts_with("remote://"))
+                    && !self
+                        .monos
+                        .as_ref()
+                        .is_some_and(|m| m.read(cx).hidden_session(*id))
+                    && !self.orchestration_worker(*id)
+                    && self
+                        .sessions
+                        .get(id)
+                        .is_none_or(|view| view.read(cx).can_move(cx))
+            })
+    }
+    pub(super) fn move_to_project_menu_action(
+        &self,
+        ids: Vec<i64>,
+        events: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> MenuItem {
+        let enabled = self.can_move_sessions(&ids, cx);
+        let action = MenuAction::new("move-to-project", "Move to project").disabled(!enabled);
+        if !enabled {
+            return action.into();
+        }
+        let common_cwd = ids
+            .first()
+            .and_then(|id| self.session_summaries.get(id))
+            .map(|first| first.cwd.clone())
+            .filter(|cwd| {
+                ids.iter().all(|id| {
+                    self.session_summaries.get(id).is_some_and(|s| {
+                        monocode_core::files::path_key(&s.cwd)
+                            == monocode_core::files::path_key(cwd)
+                    })
+                })
+            })
+            .unwrap_or_default();
+        let common_key =
+            (!common_cwd.is_empty()).then(|| monocode_core::files::path_key(&common_cwd));
+        let projects: Vec<String> = self
+            .workspace
+            .projects
+            .iter()
+            .filter(|path| {
+                !path.starts_with("remote://")
+                    && common_key
+                        .as_deref()
+                        .is_none_or(|key| monocode_core::files::path_key(path) != key)
+            })
+            .cloned()
+            .collect();
+        let picker = cx.new(|cx| {
+            ProjectPicker::new(&projects, "", cx)
+                .appearance(self.workspace.project_appearance.clone())
+        });
+        let target_ids = ids.clone();
+        events.push(cx.subscribe_in(
+            &picker,
+            window,
+            move |this, _, picked: &ProjectPicked, window, cx| {
+                let ids = target_ids.clone();
+                this.close_menu(cx);
+                match picked {
+                    ProjectPicked::Project(path) => {
+                        this.move_sessions_to_project(ids, path.clone(), window, cx);
+                    }
+                    ProjectPicked::New => {
+                        this.move_sessions_to_picked_project(ids, cx);
+                    }
+                    ProjectPicked::Mono(_) | ProjectPicked::Remote => {}
+                }
+                this.focus_workspace(window, cx);
+                this.invalidate_chrome(cx);
+                cx.notify();
+            },
+        ));
+        let focus = picker.read(cx).search_focus(cx);
+        action
+            .flyout(Flyout {
+                view: picker.into(),
+                width: 286.,
+                padding: 0.,
+                height: None,
+                max_height: Some(380.),
+                focus: Some(focus),
+                surface: None,
+            })
+            .into()
+    }
+    pub(super) fn session_menu_items(
+        &self,
+        id: i64,
+        events: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
         let summary = self.session_metadata(id, cx).summary;
         let ids = self.session_menu_ids(id, cx);
         let multiple = ids.len() > 1;
@@ -533,6 +638,8 @@ impl Shell {
             );
         }
         items.extend([
+            MenuItem::Separator,
+            self.move_to_project_menu_action(ids.clone(), events, window, cx),
             MenuItem::Separator,
             MenuAction::new(
                 "archive",
@@ -665,8 +772,235 @@ impl Shell {
                     self.delete_session(id, window, cx);
                 }
             }
+            move_target if move_target.starts_with("move-project:") => {
+                let path = move_target["move-project:".len()..].to_owned();
+                self.move_sessions_to_project(ids, path, window, cx);
+            }
             _ => {}
         }
+    }
+    fn move_sessions_to_picked_project(&mut self, ids: Vec<i64>, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Move to project".into()),
+        });
+        cx.spawn(async move |this, cx| match picker.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.first() {
+                    let path = path.to_string_lossy().into_owned();
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.workspace.add_project(&path);
+                        this.move_sessions_to_project(ids, path, window, cx);
+                    });
+                }
+            }
+            Ok(Ok(None)) => {}
+            error => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(format!("Could not open folder: {error:?}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    pub(super) fn move_sessions_to_project(
+        &mut self,
+        ids: Vec<i64>,
+        target_cwd: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target_cwd.trim().is_empty() || target_cwd.starts_with("remote://") {
+            return;
+        }
+        let target_key = monocode_core::files::path_key(&target_cwd);
+        let ids: Vec<i64> = ids
+            .into_iter()
+            .filter(|id| {
+                self.session_summaries
+                    .get(id)
+                    .is_some_and(|s| monocode_core::files::path_key(&s.cwd) != target_key)
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if !self.can_move_sessions(&ids, cx) {
+            self.error = Some(
+                "Stop running work or finish pending actions before moving this session.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.close_preview(cx);
+        for &id in &ids {
+            self.moving_sessions.insert(id);
+        }
+        self.invalidate_chrome(cx);
+        let store = self.store.clone();
+        let previous = self.group_writes.take();
+        let pending_ids = ids.clone();
+        let target = target_cwd.clone();
+        self.group_writes = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let work = cx.background_executor().spawn(async move {
+                locked(&store)?.move_sessions_to_project(&pending_ids, &target)
+            });
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for id in &ids {
+                    this.moving_sessions.remove(id);
+                }
+                match result {
+                    Ok(moved) => this.apply_moved_sessions(moved, &target_cwd, window, cx),
+                    Err(error) => {
+                        this.error = Some(format!("Could not move session: {error}"));
+                    }
+                }
+                this.invalidate_chrome(cx);
+                this.sync_settings(cx);
+                cx.notify();
+            });
+        }));
+    }
+    fn apply_moved_sessions(
+        &mut self,
+        moved: Vec<monocode_core::store::MovedSession>,
+        target_cwd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if moved.is_empty() {
+            return;
+        }
+        self.workspace.add_project(target_cwd);
+        let previous_active = self.workspace.active;
+        let target_key = monocode_core::files::path_key(target_cwd);
+        let appearance = self.appearance(target_cwd);
+        let mut moved_ids = Vec::with_capacity(moved.len());
+        for entry in moved {
+            let id = entry.session.id;
+            moved_ids.push(id);
+            self.sidebar_hidden_sessions.remove(&id);
+            self.session_worktrees.insert(id, None);
+            if let Some(details) = self.session_details.get_mut(&id) {
+                details.worktree_cwd = None;
+                details.worktree_removed = false;
+                details.branch = None;
+            }
+            self.session_summaries.insert(id, entry.session.clone());
+            if let Some(view) = self.sessions.get(&id).cloned() {
+                view.update(cx, |v, cx| {
+                    v.set_project_appearance(appearance.clone(), cx);
+                    v.moved_to_project(entry.session.clone(), entry.settings.clone(), cx);
+                });
+            }
+            self.refresh_session_mark(id, cx);
+            self.worktree_returns.retain(|_, session| *session != id);
+            self.workspace.project_focus.retain(|project, focused| {
+                *focused != id || monocode_core::files::path_key(project) == target_key
+            });
+            if let Some(tab) = self.workspace.tab_of(id) {
+                let mixed = self
+                    .workspace
+                    .layout(tab)
+                    .leaf_ids()
+                    .into_iter()
+                    .any(|leaf| self.workspace.session_for_pane(leaf) != id);
+                if mixed && self.workspace.close_pane(id) {
+                    if !self.workspace.tabs.contains(&id) {
+                        self.workspace.tabs.push(id);
+                        self.workspace.title_order.push(TitleTab::Session(id));
+                    }
+                } else {
+                    self.workspace.tab_workspaces.remove(&tab);
+                }
+                let tab_key = self.workspace.tab_of(id).unwrap_or(tab);
+                self.workspace.scope_focus.retain(|scope, focused_tab| {
+                    *focused_tab != TitleTab::Session(tab_key)
+                        || scope.starts_with(&format!("{target_key}\0"))
+                });
+            }
+            if let Some(groups) = self.groups.get_mut(&entry.old_cwd) {
+                groups.remove_sessions(&[id]);
+            }
+            if monocode_core::files::path_key(&entry.old_cwd)
+                == monocode_core::files::path_key(&self.workspace.project)
+            {
+                self.selected_sessions.remove(&id);
+                if self.selection_anchor == Some(id) {
+                    self.selection_anchor = None;
+                }
+            }
+            if self.session_hover == Some(id) {
+                self.session_hover = None;
+            }
+            if self
+                .renaming
+                .as_ref()
+                .is_some_and(|r| r.target == RenameTarget::Session(id))
+            {
+                self.renaming = None;
+            }
+        }
+        if moved_ids.len() == 1 {
+            let id = moved_ids[0];
+            if self.workspace.tab_of(id).is_some() {
+                self.workspace
+                    .project_focus
+                    .entry(target_cwd.to_owned())
+                    .or_insert(id);
+            }
+        }
+        let active_moved_away = self.workspace.active.is_some_and(|active| {
+            let owner = self.workspace.session_for_pane(active);
+            self.session_summaries
+                .get(&owner)
+                .is_some_and(|s| s.cwd != self.workspace.project)
+        });
+        if active_moved_away {
+            let current = self.workspace.project.clone();
+            self.workspace.active = self
+                .workspace
+                .project_focus
+                .get(&current)
+                .copied()
+                .filter(|id| {
+                    let owner = self.workspace.session_for_pane(*id);
+                    self.workspace.tab_of(*id).is_some()
+                        && self.session_summaries.contains_key(&owner)
+                        && self.session_metadata(owner, cx).summary.cwd == current
+                        && self.in_worktree_scope(*id, cx)
+                })
+                .or_else(|| {
+                    self.workspace
+                        .tabs
+                        .iter()
+                        .rev()
+                        .find(|id| {
+                            let pane = self.workspace.scope_pane(**id);
+                            let owner = self.workspace.session_for_pane(pane);
+                            self.session_summaries.contains_key(&owner)
+                                && self.session_metadata(owner, cx).summary.cwd == current
+                                && self.in_worktree_scope(pane, cx)
+                        })
+                        .map(|tab| self.workspace.tab_focus(*tab))
+                });
+        }
+        if self.workspace.active != previous_active {
+            if let Some(active) = self.workspace.active {
+                self.activate_session(active, window, cx);
+            } else {
+                self.ensure_project_session(window, cx);
+            }
+        }
+        self.sync_git(cx);
+        self.persist(cx);
     }
     pub(super) fn folder_menu_items(
         &self,
@@ -1175,14 +1509,14 @@ impl Shell {
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Middle, {
                     let url = url.clone();
-                    move |_, _, cx| {
+                    move |_, window, cx| {
                         cx.stop_propagation();
-                        cx.open_url(&url);
+                        crate::web_links::request(&url, false, window, cx);
                     }
                 })
-                .on_click(move |_, _, cx| {
+                .on_click(move |event, window, cx| {
                     cx.stop_propagation();
-                    cx.open_url(&url);
+                    crate::web_links::click(&url, event, window, cx);
                 })
                 .into_any(),
         )
@@ -2144,7 +2478,8 @@ mod tests {
         let (window, a, b) = setup(cx);
         window
             .update(cx, |shell, w, cx| {
-                let items = shell.session_menu_items(a, cx);
+                let mut events = Vec::new();
+                let items = shell.session_menu_items(a, &mut events, w, cx);
                 for item in items {
                     if let MenuItem::Action(action) = item {
                         assert!(!action.disabled, "{} must be usable", action.label);
@@ -2170,7 +2505,7 @@ mod tests {
                 );
                 assert_eq!(shell.selected_sessions.len(), 2);
                 let actions: Vec<_> = shell
-                    .session_menu_items(a, cx)
+                    .session_menu_items(a, &mut events, w, cx)
                     .into_iter()
                     .filter_map(|item| match item {
                         MenuItem::Action(action) => Some(action.id),
@@ -2617,5 +2952,270 @@ mod tests {
         window.update(visual, |shell, _, _| {
             assert!(matches!(&shell.renaming.as_ref().unwrap().target, RenameTarget::Folder(id) if id == "work"));
         }).unwrap();
+    }
+
+    fn show_in_sidebar(shell: &mut Shell, id: i64, cx: &mut gpui::Context<Shell>) {
+        let mut t = monocode_core::transcript::Transcript::default();
+        t.begin("user");
+        t.append("hello");
+        locked(&shell.store)
+            .unwrap()
+            .write_rows(id, 0, &t.rows)
+            .unwrap();
+        if let Some(session) = shell.sessions.get(&id).cloned() {
+            session.update(cx, |s, _| {
+                s.summary.has_messages = true;
+            });
+        }
+        if let Some(summary) = shell.session_summaries.get_mut(&id) {
+            summary.has_messages = true;
+        }
+        shell.invalidate_chrome(cx);
+        cx.notify();
+    }
+
+    #[gpui::test]
+    fn right_click_move_to_project_rehomes_session_and_cleans_up_folders(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            crate::popover::bind(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let (window, a, b) = crate::shell::tests::window(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                show_in_sidebar(shell, b, cx);
+                shell.update_groups(cx, |g| {
+                    g.create_folder(&[b], "move-folder".into());
+                });
+            })
+            .unwrap();
+
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let row = visual
+            .debug_bounds(Box::leak(format!("sidebar-session-{b}").into_boxed_str()))
+            .unwrap();
+        visual.simulate_mouse_down(row.center(), MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(row.center(), MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let move_row = visual
+            .debug_bounds("menu-action-move-to-project")
+            .expect("Move to project option must be visible in session right-click menu");
+        visual.simulate_click(move_row.center(), Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        assert!(visual.debug_bounds("project-picker").is_some());
+        let dest = visual
+            .debug_bounds("project-picker-project-0")
+            .expect("destination project row should appear in Move to project picker");
+        visual.simulate_click(dest.center(), Default::default());
+        visual.run_until_parked();
+
+        window
+            .update(visual, |shell, w, cx| {
+                assert_eq!(shell.error.as_deref(), None);
+                assert!(
+                    shell.moving_sessions.is_empty(),
+                    "moving_sessions not drained: {:?}",
+                    shell.moving_sessions
+                );
+                assert_eq!(shell.workspace.project, "/work/monocode");
+                assert!(shell.menu.is_none());
+                assert_eq!(
+                    shell.sessions[&b].read(cx).summary.cwd,
+                    "/work/another-project"
+                );
+                assert_eq!(shell.session_summaries[&b].cwd, "/work/another-project");
+                assert!(
+                    shell.project_groups().folders.is_empty(),
+                    "folders still present in {}: {:?}; keys={:?}",
+                    shell.workspace.project,
+                    shell.project_groups().folders,
+                    shell.groups.keys().collect::<Vec<_>>()
+                );
+                assert!(!shell.sidebar_session_ids(cx).contains(&b));
+                assert_ne!(shell.workspace.active, Some(b));
+                assert!(
+                    !shell
+                        .visible_tabs(cx)
+                        .contains(&crate::workspace::TitleTab::Session(b))
+                );
+
+                let store = locked(&shell.store).unwrap();
+                let stored = store.sessions().unwrap();
+                assert_eq!(
+                    stored.iter().find(|s| s.id == b).unwrap().cwd,
+                    "/work/another-project"
+                );
+                assert!(store.groups("/work/monocode").unwrap().folders.is_empty());
+                drop(store);
+
+                shell.select_project("/work/another-project".to_string(), w, cx);
+                let visible = shell.sidebar_session_ids(cx);
+                assert!(visible.contains(&a));
+                assert!(visible.contains(&b));
+                assert!(
+                    shell
+                        .visible_tabs(cx)
+                        .contains(&crate::workspace::TitleTab::Session(b))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn move_to_project_handles_multi_select_tab_menu_and_in_progress_guard(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            crate::popover::bind(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let (window, a, b) = crate::shell::tests::window(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                shell.select_project("/work/another-project".to_string(), w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                assert!(
+                    shell.can_move_sessions(&[a], cx),
+                    "a should be movable in another-project"
+                );
+                shell.run_menu(
+                    MenuTarget::Session(a),
+                    "move-project:/work/monocode",
+                    None,
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.error.as_deref(), None);
+                assert_eq!(shell.sessions[&a].read(cx).summary.cwd, "/work/monocode");
+            })
+            .unwrap();
+
+        window
+            .update(cx, |shell, w, cx| {
+                show_in_sidebar(shell, b, cx);
+                shell.select_project("/work/monocode".to_string(), w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                shell.update_groups(cx, |g| {
+                    g.create_folder(&[a, b], "pair".into());
+                });
+                shell.selected_sessions.insert(a);
+                shell.selected_sessions.insert(b);
+                assert!(shell.can_move_sessions(&[a, b], cx));
+                shell.open_menu(MenuTarget::Session(a), Anchor::Center, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("menu-action-move-to-project").is_some());
+
+        window
+            .update(visual, |shell, w, cx| {
+                shell.run_menu(
+                    MenuTarget::Session(a),
+                    "move-project:/work/another-project",
+                    None,
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        window
+            .update(visual, |shell, w, cx| {
+                assert_eq!(shell.error.as_deref(), None);
+                assert!(
+                    shell.moving_sessions.is_empty(),
+                    "moving_sessions not drained: {:?}",
+                    shell.moving_sessions
+                );
+                let store = locked(&shell.store).unwrap();
+                let stored = store.sessions().unwrap();
+                for id in [a, b] {
+                    assert_eq!(
+                        shell.sessions[&id].read(cx).summary.cwd,
+                        "/work/another-project"
+                    );
+                    assert_eq!(
+                        stored.iter().find(|s| s.id == id).unwrap().cwd,
+                        "/work/another-project"
+                    );
+                }
+                drop(store);
+                assert!(
+                    shell.project_groups().folders.is_empty(),
+                    "folders still present in {}: {:?}; keys={:?}",
+                    shell.workspace.project,
+                    shell.project_groups().folders,
+                    shell.groups.keys().collect::<Vec<_>>()
+                );
+
+                shell.select_project("/work/another-project".to_string(), w, cx);
+                shell.open(a, w, cx);
+                shell.open_menu(MenuTarget::Tab(a), Anchor::Center, w, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("menu-action-move-to-project").is_some());
+
+        window
+            .update(visual, |shell, w, cx| {
+                shell.run_menu(
+                    MenuTarget::Tab(a),
+                    "move-project:/work/monocode",
+                    None,
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        window
+            .update(visual, |shell, w, cx| {
+                assert_eq!(shell.sessions[&a].read(cx).summary.cwd, "/work/monocode");
+                shell.select_project("/work/monocode".to_string(), w, cx);
+                shell.moving_sessions.insert(a);
+                let mut events = Vec::new();
+                let items = shell.session_menu_items(a, &mut events, w, cx);
+                let action = items
+                    .into_iter()
+                    .find_map(|item| match item {
+                        crate::popover::MenuItem::Action(action)
+                            if action.id.as_ref() == "move-to-project" =>
+                        {
+                            Some(action)
+                        }
+                        _ => None,
+                    })
+                    .expect("Move to project action should stay listed while moving");
+                assert!(action.disabled);
+                shell.moving_sessions.remove(&a);
+            })
+            .unwrap();
     }
 }

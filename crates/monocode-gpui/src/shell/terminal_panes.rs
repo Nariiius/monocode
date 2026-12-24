@@ -157,7 +157,7 @@ impl Shell {
         else {
             return;
         };
-        let over = over.map(|(target, edge)| (self.resolve_mono_target(target, cx), edge));
+        let over = over.map(|(target, edge)| (self.resolve_mono_target(target, super::mono_panes::MonoFinalize::Close, cx), edge));
         // Never take the shell out of the dock without somewhere to put it:
         // a terminal pane no tab holds is pruned, and its shell stops.
         if insert.is_none()
@@ -252,8 +252,12 @@ impl Shell {
             .insert(pane, TerminalPane { owner, cwd });
         self.terminal_pane_views.insert(pane, terminal);
         let before = self.active_leaves();
+        let had_header = self
+            .workspace
+            .active_tab()
+            .is_some_and(|tab| self.workspace.layout(tab).is_split());
         self.workspace.split(pane, dir);
-        self.begin_pane_motion(before, cx);
+        self.begin_pane_motion_from(before, had_header, cx);
         self.fit_sidebar(cx);
         self.open_terminal_pane(pane, window, cx);
     }
@@ -281,6 +285,7 @@ impl Shell {
         self.leave_app_views(cx);
         self.leave_app_search(cx);
         self.close_preview(cx);
+        self.reveal_pane_in_tab(pane, cx);
         self.workspace.open(pane);
         self.workspace
             .project_focus

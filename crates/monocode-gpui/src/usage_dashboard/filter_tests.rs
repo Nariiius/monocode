@@ -21,9 +21,15 @@ fn all_dimensions_include_every_distinct_value_and_preserve_keys() {
     let options = fixture_options();
     for dimension in FilterDimension::ALL {
         let rows = choices(dimension, &options, None, &Book::default(), &[]);
+        // Every provider Monocode knows stays selectable beside the ledger's own.
+        let expected = if dimension == FilterDimension::Provider {
+            25 + monocode_core::provider::Kind::ALL.len()
+        } else {
+            25
+        };
         assert_eq!(
             rows.len(),
-            25,
+            expected,
             "{dimension:?} must exceed the former chip limit"
         );
         assert_eq!(rows[0].value, None);
@@ -285,9 +291,14 @@ fn applying_and_clearing_facets_preserves_global_options_and_date_bounds(
             1
         );
         for dimension in FilterDimension::ALL {
+            let expected = if dimension == FilterDimension::Provider {
+                25 + monocode_core::provider::Kind::ALL.len()
+            } else {
+                25
+            };
             assert_eq!(
                 view.filter_choices(dimension, cx).len(),
-                25,
+                expected,
                 "old receipts outside this date range remain selectable"
             );
             view.apply_filter(
@@ -327,9 +338,14 @@ fn applying_and_clearing_facets_preserves_global_options_and_date_bounds(
             0
         );
         for dimension in FilterDimension::ALL {
+            let expected = if dimension == FilterDimension::Provider {
+                25 + monocode_core::provider::Kind::ALL.len()
+            } else {
+                25
+            };
             assert_eq!(
                 view.filter_choices(dimension, cx).len(),
-                25,
+                expected,
                 "an empty intersection never hides options"
             );
             view.apply_filter(dimension, None, cx);

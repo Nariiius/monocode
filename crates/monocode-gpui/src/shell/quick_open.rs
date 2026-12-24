@@ -75,6 +75,9 @@ impl Shell {
                     Command::WorkspaceStyle => {
                         window.dispatch_action(Box::new(ToggleWorkspaceStyle), cx)
                     }
+                    Command::MaximizePane => {
+                        window.dispatch_action(Box::new(ToggleMaximizePane), cx)
+                    }
                     Command::Plan | Command::Operator | Command::Orchestrator => {
                         if let Some(view) =
                             this.workspace.active.and_then(|id| this.sessions.get(&id))

@@ -4,6 +4,10 @@ use gpui::{AnyWindowHandle, HeadlessAppContext};
 use std::{path::PathBuf, sync::Arc};
 
 pub(crate) fn context() -> HeadlessAppContext {
+    context_with_appearance(false)
+}
+
+pub(crate) fn context_with_appearance(light: bool) -> HeadlessAppContext {
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(gpui_apple::AppleTextSystem::new()),
         Arc::new(crate::assets::Assets),
@@ -14,8 +18,11 @@ pub(crate) fn context() -> HeadlessAppContext {
         },
     );
     cx.update(|cx| {
-        let preferences = crate::settings::Preferences::default();
-        crate::theme::configure(&preferences, false);
+        let preferences = crate::settings::Preferences {
+            theme: if light { "light" } else { "dark" }.into(),
+            ..Default::default()
+        };
+        crate::theme::configure(&preferences, light);
         cx.set_global(preferences);
         cx.set_reduce_motion(true);
     });

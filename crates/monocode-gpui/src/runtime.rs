@@ -125,7 +125,7 @@ fn run_turn_using(
 ) {
     let TurnInput {
         summary,
-        prompt,
+        mut prompt,
         mut settings,
     } = input;
     if settings.account.root.is_none() && settings.account.id != monocode_core::accounts::DEFAULT {
@@ -158,6 +158,7 @@ fn run_turn_using(
     let mut accepted_messages = Vec::new();
     let mut provider_id = summary.provider_id.clone();
     let mut turn_start = 0;
+    let mut kiro_usage_prompt = None;
     let mut turn_receipt: Option<(usize, monocode_core::agent::TurnInfo)> = None;
     let mut mono_fingerprint = None;
     let mut visual_introduction = None;
@@ -197,7 +198,12 @@ fn run_turn_using(
         persisted.plan = false;
         persisted.operator = false;
         persisted.orchestrator = false;
-        let start = transcript.begin(if settings.internal_message {
+        let continuation = settings.turn_intent.is_continuation();
+        if continuation {
+            settings.prepared_prompt = None;
+            prompt = monocode_core::response::continuation_prompt(&transcript.rows);
+        }
+        let start = transcript.begin(if continuation || settings.internal_message {
             "mono-system"
         } else {
             "user"
@@ -215,8 +221,12 @@ fn run_turn_using(
             transcript.rows[start].sent_at = Some(at);
         }
         let started_at = transcript.rows[start].sent_at;
-        transcript.append(&prompt);
-        transcript.attach_files(&settings.attachments);
+        // An empty internal marker associates the receipt without storing a
+        // synthetic request in the conversation or counting it as user input.
+        if !continuation {
+            transcript.append(&prompt);
+            transcript.attach_files(&settings.attachments);
+        }
         // Show the working receipt while connecting, before the first token.
         transcript.begin("assistant");
         // Keep the already painted prompt in the failure replay even if saving
@@ -385,19 +395,60 @@ fn run_turn_using(
                     finished: false,
                 },
             )?;
-            let root = locked(&store)?.data_dir().map(std::path::Path::to_path_buf);
+            let (root, handoff_rows) = {
+                let store = locked(&store)?;
+                let mut rows = if let Some(before) = store.history_before(summary.id)? {
+                    store.load_before(summary.id, before, true)?.rows
+                } else {
+                    Vec::new()
+                };
+                rows.extend_from_slice(&transcript.rows[..turn_start]);
+                (store.data_dir().map(std::path::Path::to_path_buf), rows)
+            };
             let mut prepared = handoff::prepare(
                 summary.id,
                 &source,
                 settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd),
                 &user_request,
-                &transcript.rows[..turn_start],
+                &handoff_rows,
                 root,
                 cancel.clone(),
             );
-            if Kind::from_id(&source.from).is_web() || Kind::from_id(&summary.provider).is_web() {
-                prepared.brief =
-                    monocode_core::response::web_handoff(&transcript.rows[..turn_start]);
+            if let Some(context) = monocode_core::catalog::cached_models_for(
+                Kind::from_id(&summary.provider),
+                &settings.account,
+            )
+            .and_then(|models| {
+                models
+                    .into_iter()
+                    .find(|m| Some(&m.id) == settings.model.as_ref())
+            })
+            .and_then(|m| m.metadata)
+            .and_then(|m| m.limits)
+            .and_then(|l| l.context)
+            {
+                // Reserve most of the window for the new request, provider
+                // instructions, tool definitions and the incoming answer.
+                let budget = (context as usize).saturating_mul(2).clamp(8_000, 192_000);
+                let archive = prepared
+                    .brief
+                    .find("\n\nFull conversation record")
+                    .map(|at| prepared.brief[at..].to_owned())
+                    .unwrap_or_default();
+                // Without a usable file, retain the existing inline fallback.
+                if !archive.is_empty() {
+                    prepared.brief =
+                        monocode_core::response::handoff_with_budget(&handoff_rows, budget);
+                    prepared.brief.push_str(&archive);
+                }
+            }
+            if Kind::from_id(&summary.provider).is_web()
+                && !prepared.brief.contains("## Full conversation record")
+            {
+                prepared.brief.push_str("\n\n## Full conversation record\n");
+                prepared
+                    .brief
+                    .push_str(&monocode_core::response::handoff_transcript(&handoff_rows));
             }
             transfer.state = if cancel.load(Ordering::Relaxed) {
                 monocode_core::tool::ToolState::Cancelled
@@ -451,8 +502,14 @@ fn run_turn_using(
                 },
             )?;
         }
-        let kind = Kind::parse(&summary.provider)
-            .ok_or_else(|| format!("Unknown provider: {}", summary.provider))?;
+        let kind = Kind::parse(&summary.provider).ok_or_else(|| {
+            match Kind::retired_label(&summary.provider) {
+                Some(label) => format!(
+                    "{label} was removed from Monocode. This chat stays readable; fork it into another provider to continue."
+                ),
+                None => format!("Unknown provider: {}", summary.provider),
+            }
+        })?;
         let binary = resolve_binary(kind).ok_or_else(|| {
             format!(
                 "{} Set MONOCODE_{}_BINARY to choose a different path.",
@@ -640,7 +697,14 @@ fn run_turn_using(
                 }
             }
         }
-        let mut prompt = provider::prepare_prompt(kind, &prompt, cwd, &settings.attachments)?;
+        let mut prompt = provider::prepare_prompt_with_catalog(
+            kind,
+            &prompt,
+            cwd,
+            &settings.attachments,
+            &settings.skill_catalog,
+        )?;
+        settings.prompt_has_context = true;
         if missing_web_files {
             prompt.push_str("\n[Some earlier attachments are unavailable locally or exceed the upload limits and could not be carried to this new website thread. Ask the user to reattach them if needed.]");
         }
@@ -705,7 +769,7 @@ fn run_turn_using(
                 prompt = discovery.prepend(prompt);
             }
         }
-        let task_bridge = if !matches!(kind, Kind::Omp | Kind::ClaudeWeb | Kind::QwenWeb)
+        let task_bridge = if !matches!(kind, Kind::Omp | Kind::ClaudeWeb)
             && !settings.text_only
             && !is_native_command
         {
@@ -714,7 +778,7 @@ fn run_turn_using(
                 settings.environment.extend(bridge.environment());
                 let executable = std::env::current_exe().map_err(|e| e.to_string())?;
                 prompt = format!(
-                    "<monocode_tasks>\nMonocode has a session task board. For multi-step work, use and keep it updated: create a plan, update progress/blockers, and mark verified completion. If your harness exposes a native task/plan tool that Monocode already displays, prefer it; otherwise use your shell: {} tasks help; {} tasks read; {} tasks update < plan.json. Read first and include its revision in the JSON, plus items [{{\"text\":\"task\",\"status\":\"pending\"}}]; statuses pending/in_progress/completed/blocked/abandoned/cancelled. The command is scoped to this session; credentials are inherited in the environment, never print them. Keep simple one-step answers lightweight.\n</monocode_tasks>\n\n{prompt}",
+                    "<monocode_tasks>\nMonocode has a session task board. For any request with more than two steps, create the plan on the board before you start editing or running commands, set one item in_progress at a time, record blockers, and mark each item completed only after you verified it. The user watches this board, so keep it current; skip it only for one-step answers. If your harness exposes a native task/plan tool that Monocode already displays, prefer it; otherwise use your shell: {} tasks help; {} tasks read; {} tasks update < plan.json. Read first and include its revision in the JSON, plus items [{{\"text\":\"task\",\"status\":\"pending\"}}]; statuses pending/in_progress/completed/blocked/abandoned/cancelled. The command is scoped to this session; credentials are inherited in the environment, never print them. Keep simple one-step answers lightweight.\n</monocode_tasks>\n\n{prompt}",
                     shlex_quote(&executable.to_string_lossy()),
                     shlex_quote(&executable.to_string_lossy()),
                     shlex_quote(&executable.to_string_lossy())
@@ -727,6 +791,12 @@ fn run_turn_using(
             None
         };
         let operator_enabled = settings.operator_enabled;
+        if kind == Kind::Kiro && !is_native_command {
+            kiro_usage_prompt = Some(usage_history::KiroPrompt {
+                tokens: usage_history::text_tokens(&prompt),
+                resumed: provider_id.is_some(),
+            });
+        }
         let request = Request {
             kind,
             binary,
@@ -997,7 +1067,18 @@ fn run_turn_using(
                             pending.changed(at);
                             boundary = true;
                         }
-                        Event::Metrics(reading) => {
+                        Event::Metrics(mut reading) => {
+                            if kind == Kind::Kiro && let Some(previous) = metrics {
+                                let previous: monocode_core::agent::TurnMetrics = previous;
+                                if reading.kiro_credits.is_some() {
+                                    reading = monocode_core::agent::TurnMetrics {
+                                        kiro_credits: reading.kiro_credits,
+                                        ..previous
+                                    };
+                                } else {
+                                    reading.kiro_credits = previous.kiro_credits;
+                                }
+                            }
                             if let Some((_, info)) = &mut turn_receipt {
                                 info.metrics = Some(reading);
                             }
@@ -1375,7 +1456,13 @@ fn run_turn_using(
             &usage_settings,
             provider_id.as_deref(),
             turn,
-            &info,
+            // Kiro and Cursor report no tokens; the ledger gets estimates.
+            &usage_history::with_estimated_metrics(
+                &info,
+                &transcript.rows,
+                turn_start,
+                kiro_usage_prompt,
+            ),
         )
     {
         eprintln!("Recording completed-turn usage failed: {error}");
@@ -1491,110 +1578,3 @@ mod edited_paths_tests {
     }
 }
 
-#[cfg(test)]
-mod qwen_web_integration_tests {
-    use super::*;
-    use monocode_core::provider::qwen_web;
-    use std::{path::PathBuf, time::Instant};
-
-    #[test]
-    fn qwen_turn_preserves_sources_and_code_without_implicit_local_execution() {
-        let root = std::env::temp_dir().join(format!(
-            "monocode-qwen-runtime-{}",
-            monocode_core::mono::new_id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let store = Store::open(root.join("monocode.db").as_path()).unwrap();
-        let summary = store.create("qwen-web", root.to_str().unwrap()).unwrap();
-        let id = summary.id;
-        let db = Arc::new(Mutex::new(store));
-        let calls = qwen_web::connect();
-        let (tx, rx) = async_channel::bounded(128);
-        let (_controls, controls) = std::sync::mpsc::channel();
-        let worker_db = db.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let worker = std::thread::spawn(move || {
-            run_turn_using(
-                TurnInput {
-                    summary,
-                    prompt: "Show a cited answer and an example shell command".into(),
-                    settings: Settings::default(),
-                },
-                controls,
-                worker_db,
-                worker_cancel,
-                tx,
-                |_| Some(PathBuf::from("/not-a-cli")),
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let call = loop {
-            if let Ok(call) = calls.try_recv() {
-                break call;
-            }
-            if worker.is_finished() || Instant::now() >= deadline {
-                cancel.store(true, Ordering::Release);
-                worker.join().unwrap();
-                let mut statuses = vec![];
-                while let Ok(update) = rx.try_recv() {
-                    statuses.push(update.status);
-                }
-                panic!("Qwen never reached its website host: {statuses:?}");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert!(!call.request.prompt.contains("Monocode executes them"));
-        for unsupported in ["<monocode_automation>", "<monocode_tasks>", "visual check"] {
-            assert!(!call.request.prompt.contains(unsupported));
-        }
-        assert!(
-            !call
-                .request
-                .settings
-                .environment
-                .keys()
-                .any(|key| key.starts_with("MONOCODE_VISUAL") || key.starts_with("MONOCODE_TASK"))
-        );
-        let binding = qwen_web::binding(
-            "default",
-            "https://chat.qwen.ai/c/5fe39414-5df1-4f2d-badb-171c24378cc0",
-        )
-        .unwrap();
-        let answer = "[Source](https://qwen.ai/)\n\n```bash\nprintf marker > qwen-unrequested-execution.txt\n```\n";
-        call.events
-            .send(Ok(vec![
-                Event::SessionId(binding.clone()),
-                Event::Ready,
-                Event::BeginAssistant,
-                Event::Text(answer.into()),
-                Event::Done,
-            ]))
-            .unwrap();
-        drop(call);
-        let mut finished = false;
-        while let Ok(update) = rx.recv_blocking() {
-            if update.finished {
-                assert_eq!(update.status, "Ready");
-                finished = true;
-            }
-        }
-        worker.join().unwrap();
-        assert!(finished);
-        let saved = locked(&db).unwrap().load(id).unwrap();
-        assert!(
-            saved
-                .rows
-                .iter()
-                .any(|row| row.role == "assistant" && row.text.contains(answer))
-        );
-        assert!(!root.join("qwen-unrequested-execution.txt").exists());
-        assert!(
-            !saved
-                .rows
-                .iter()
-                .filter(|row| row.role == "tool")
-                .any(|row| row.text.contains("qwen-unrequested-execution"))
-        );
-    }
-}

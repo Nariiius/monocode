@@ -1755,6 +1755,7 @@ mod tests {
             }));
             footer.set_session_metrics(
                 Some(TurnMetrics {
+                    kiro_credits: None,
                     cache_hit_percent: Some(99.),
                     ..Default::default()
                 }),
@@ -1997,6 +1998,7 @@ mod tests {
         let ledger = monocode_core::usage_history::Ledger::open(&path).unwrap();
         ledger
             .record(&monocode_core::usage_history::UsageReceipt {
+                kiro_credits: None,
                 other_tokens: 0,
                 id: "receipt".into(),
                 provider: "codex".into(),
@@ -2075,6 +2077,7 @@ mod tests {
                         output_tokens: 450,
                         cache_read_tokens: 850,
                         cache_write_tokens: 200,
+                        kiro_credits: None,
                         cache_hit_percent: Some(85.0),
                     }),
                     Some(monocode_core::context::Usage {
@@ -2168,6 +2171,7 @@ mod tests {
                         output_tokens: 150,
                         cache_read_tokens: 600,
                         cache_write_tokens: 0,
+                        kiro_credits: None,
                         cache_hit_percent: None,
                     }),
                     Some(monocode_core::context::Usage {
@@ -2213,6 +2217,7 @@ mod tests {
                         output_tokens: 100,
                         cache_read_tokens: 200,
                         cache_write_tokens: 50,
+                        kiro_credits: None,
                         cache_hit_percent: Some(28.0),
                     }),
                     Some(monocode_core::context::Usage {

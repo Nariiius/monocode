@@ -1,7 +1,7 @@
-use super::Forwarding;
-use gpui::Window;
+use super::{Forwarding, Shell};
+use gpui::{AppContext, AsyncApp, WeakEntity, Window, px};
 use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSResponder, NSView};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSResponder, NSView};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     ptr::{self, NonNull},
@@ -15,8 +15,14 @@ pub(super) struct NativeKeys {
     monitor: Retained<AnyObject>,
 }
 impl NativeKeys {
-    pub(super) fn new(window: &Window, forwarding: Rc<Forwarding>) -> Option<Self> {
+    pub(super) fn new(
+        window: &Window,
+        forwarding: Rc<Forwarding>,
+        owner: WeakEntity<Shell>,
+        app: AsyncApp,
+    ) -> Option<Self> {
         let main = MainThreadMarker::new()?;
+        let window_handle = window.window_handle();
         let handle = HasWindowHandle::window_handle(window).ok()?;
         let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
             return None;
@@ -26,11 +32,41 @@ impl NativeKeys {
         let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             let original = event.as_ptr();
             let event = unsafe { event.as_ref() };
-            if forwarding.native.get()
-                || !event
-                    .window(main)
-                    .is_some_and(|w| ptr::eq(&*w, &*native_window))
+            if !event
+                .window(main)
+                .is_some_and(|w| ptr::eq(&*w, &*native_window))
             {
+                return original;
+            }
+            if event.r#type() == NSEventType::LeftMouseDown {
+                let loc = event.locationInWindow();
+                let super_pt = unsafe { view.superview() }
+                    .map_or(loc, |s| s.convertPoint_fromView(loc, None));
+                let hit_native = view.hitTest(super_pt).is_some_and(|hit| {
+                    !ptr::eq(
+                        (&*hit as *const NSView).cast::<()>(),
+                        (&*view as *const NSView).cast::<()>(),
+                    )
+                });
+                if hit_native {
+                    let pt = view.convertPoint_fromView(loc, None);
+                    let y = if view.isFlipped() {
+                        pt.y as f32
+                    } else {
+                        (view.bounds().size.height - loc.y) as f32
+                    };
+                    let position = gpui::point(px(pt.x as f32), px(y));
+                    let mut cx = app.clone();
+                    let owner = owner.clone();
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.focus_native_click(position, window, cx);
+                        });
+                    });
+                }
+                return original;
+            }
+            if forwarding.native.get() {
                 return original;
             }
             let in_chord = forwarding
@@ -69,7 +105,10 @@ impl NativeKeys {
             }
         });
         let monitor = unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::KeyDown | NSEventMask::LeftMouseDown,
+                &block,
+            )
         }?;
         Some(Self { monitor })
     }

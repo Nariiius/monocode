@@ -54,6 +54,39 @@ impl DocumentSurface {
             view.clip.setHidden(true);
         }
     }
+    pub(crate) fn is_native_focused(&self, window: &Window) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let host = self.view.borrow();
+            let Some(view) = host.as_ref() else {
+                return false;
+            };
+            if view.clip.isHidden() {
+                return false;
+            }
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return false;
+            };
+            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                return false;
+            };
+            let parent = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
+            return parent
+                .window()
+                .and_then(|native_window| native_window.firstResponder())
+                .and_then(|responder| {
+                    responder
+                        .downcast_ref::<NSView>()
+                        .map(|v| v.isDescendantOf(&view.clip))
+                })
+                .unwrap_or(false);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            false
+        }
+    }
 }
 #[cfg(target_os = "macos")]
 struct Bridge {

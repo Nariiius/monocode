@@ -30,6 +30,9 @@ pub(crate) struct ComputerUse {
     tab: Tab,
     tab_slide: Option<PaneSlide>,
     tab_bounds: AnchorSlot,
+    bounds: AnchorSlot,
+    windows_open: bool,
+    desktop_commands: bool,
     body_reveal: Option<PaneReveal>,
     permissions_open: bool,
     permissions_slide: Option<PaneSlide>,
@@ -59,6 +62,10 @@ pub(crate) struct ComputerUse {
     status: String,
     busy: bool,
     generation: u64,
+    /// The data directory, where agent access requests are answered.
+    data_root: PathBuf,
+    /// An approved request for one application, waiting for the window list.
+    agent_request: Option<(String, String)>,
     capture: Option<PathBuf>,
     inspection: Option<String>,
     server: Option<service::Server>,
@@ -82,12 +89,18 @@ impl ComputerUse {
         let field = |label: &str, placeholder: &str, cx: &mut Context<Self>| {
             cx.new(|cx| Input::field(label, placeholder, content(0.4), cx))
         };
+        let data_root = root.clone();
         let mut this = Self {
+            data_root,
+            agent_request: None,
             controller: Controller::new(root),
             focus: cx.focus_handle(),
             tab: Tab::Desktop,
             tab_slide: None,
             tab_bounds: AnchorSlot::default(),
+            bounds: AnchorSlot::default(),
+            windows_open: false,
+            desktop_commands: false,
             body_reveal: None,
             permissions_open: false,
             permissions_slide: None,
@@ -114,8 +127,7 @@ impl ComputerUse {
             devices: json!({}),
             selected_device: None,
             workflows: vec![],
-            status: "Stopped. Enable control to inspect and operate a selected app or emulator."
-                .into(),
+            status: String::new(),
             busy: false,
             generation: 0,
             capture: None,
@@ -270,8 +282,8 @@ impl ComputerUse {
         }
         cx.notify();
     }
-    fn grant_desktop(&mut self, cx: &mut Context<Self>) {
-        match self
+    fn grant_desktop(&mut self, cx: &mut Context<Self>) -> bool {
+        let granted = match self
             .controller
             .grant_target("agent", service::GrantTarget::Desktop)
         {
@@ -280,10 +292,80 @@ impl ComputerUse {
                 self.busy = false;
                 self.clear_target_input(cx);
                 self.status = "Full computer control enabled across desktop apps. Stop revokes access immediately.".into();
+                true
             }
-            Err(error) => self.status = error,
-        }
+            Err(error) => {
+                self.status = error;
+                false
+            }
+        };
         cx.notify();
+        granted
+    }
+    fn answer_request(&self, id: &str, approved: bool, message: &str) {
+        let _ = monocode_core::access_request::respond(&self.data_root, id, approved, message);
+    }
+    /// The user approved an agent's request. `target` is an application name,
+    /// or `full` for every desktop app. Application grants list the windows
+    /// first, so the answer is sent once a matching window is granted.
+    pub(crate) fn approve_agent_request(
+        &mut self,
+        id: String,
+        target: String,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = target.trim().to_lowercase();
+        if matches!(wanted.as_str(), "" | "full" | "desktop" | "all") {
+            let granted = self.grant_desktop(cx);
+            let message = if granted {
+                "Full computer control granted until the user presses Stop".to_owned()
+            } else {
+                self.status.clone()
+            };
+            self.answer_request(&id, granted, &message);
+            return;
+        }
+        self.tab = Tab::Desktop;
+        if self.controller.owner().as_deref() != Some("local") {
+            self.grant("local", cx);
+        }
+        self.agent_request = Some((id.clone(), wanted));
+        self.refresh(cx);
+        if !self.busy {
+            // The window list could not start, so no grant can follow.
+            if let Some((id, _)) = self.agent_request.take() {
+                let message = self.status.clone();
+                self.answer_request(&id, false, &message);
+            }
+        }
+    }
+    /// With the window list loaded, grant the first window of the wanted app.
+    fn finish_agent_request(&mut self, cx: &mut Context<Self>) {
+        let Some((id, wanted)) = self.agent_request.take() else {
+            return;
+        };
+        let found = self
+            .windows
+            .iter()
+            .find(|window| window.app.to_lowercase().contains(&wanted))
+            .cloned();
+        let Some(window) = found else {
+            self.status = format!("No open window matches \"{wanted}\".");
+            let message =
+                format!("No open window matches \"{wanted}\". Ask the user to open the app first.");
+            self.answer_request(&id, false, &message);
+            return;
+        };
+        let app = window.app.clone();
+        self.selected_window = Some(window);
+        self.grant("agent", cx);
+        let granted = self.controller.owner().as_deref() == Some("agent");
+        let message = if granted {
+            format!("Control granted for {app} until the user presses Stop")
+        } else {
+            self.status.clone()
+        };
+        self.answer_request(&id, granted, &message);
     }
     fn finish_recording(&mut self, cx: &mut Context<Self>) {
         if let Some(workflow) = self.controller.finish_recording() {
@@ -398,6 +480,7 @@ impl ComputerUse {
                             serde_json::from_value(value).unwrap_or_default(),
                         );
                         self.status = format!("{} available windows", self.windows.len());
+                        self.finish_agent_request(cx);
                     }
                     Action::Inspect { .. } => {
                         self.nodes =
@@ -427,12 +510,19 @@ impl ComputerUse {
                     }
                 }
             }
-            Err(error) => self.status = error,
+            Err(error) => {
+                if let Some((id, _)) = self.agent_request.take() {
+                    self.answer_request(&id, false, &error);
+                }
+                self.status = error;
+            }
         }
         cx.notify();
     }
     fn clear_target_input(&mut self, cx: &mut Context<Self>) {
         self.windows.clear();
+        self.windows_open = false;
+        self.desktop_commands = false;
         self.selected_window = None;
         self.selected_device = None;
         self.devices = json!({});
@@ -629,6 +719,8 @@ fn icon_button(
     label: &'static str,
 ) -> gpui::Stateful<gpui::Div> {
     crate::theme::icon_button(id, label, glyph)
+        .tab_index(0)
+        .focus_visible(|d| d.bg(accent_color().opacity(0.17)))
         .active(|d| d.bg(content(0.12)))
         .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label.into())).into())
 }
@@ -643,15 +735,19 @@ fn button(
         .role(Role::Button)
         .aria_label(label.clone())
         .cursor_pointer()
-        .h(px(26.))
+        .tab_index(0)
+        .focus_visible(|d| d.border_color(accent_color()))
+        .h(px(30.))
+        .max_w_full()
         .px_2()
         .flex()
         .items_center()
         .rounded_md()
         .border_1()
-        .border_color(content(0.))
+        .border_color(content(0.08))
+        .bg(content(0.03))
         .text_size(px(12.))
-        .text_color(content(0.65))
+        .text_color(content(0.8))
         .hover(|d| {
             d.bg(content(0.08))
                 .border_color(content(0.1))
@@ -660,6 +756,585 @@ fn button(
         .active(|d| d.bg(content(0.12)).text_color(content(1.)))
         .child(div().min_w_0().truncate().child(label))
 }
+fn computer_section_title(label: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(content(0.92))
+        .child(label.into())
+}
+
+fn computer_hint(text: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(content(0.68))
+        .child(text.into())
+}
+
+fn computer_panel() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap_3()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(content(0.1))
+        .bg(content(0.025))
+}
+
+fn computer_action_row() -> gpui::Div {
+    div().flex().flex_wrap().items_center().gap_2()
+}
+
+impl ComputerUse {
+    fn access_panel(&self, enabled: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let is_desktop = self.tab == Tab::Desktop;
+        let (title, hint) = if enabled {
+            (
+                "Agent control is active",
+                "Use Stop to revoke access, or switch to Manual control.",
+            )
+        } else if is_desktop {
+            (
+                "Choose an application",
+                "Enable Manual control to see application windows. Select a window to inspect it or give the agent access to that app.",
+            )
+        } else {
+            (
+                "Choose a device",
+                "Enable Manual control to find devices. Select a device to operate it or give the agent access.",
+            )
+        };
+        computer_panel()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .flex_shrink_0()
+                            .rounded_lg()
+                            .bg(accent_color().opacity(0.12))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(if enabled { "shield" } else { "cursor-magic" }, 18.)
+                                    .text_color(accent_color()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(17.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    ),
+            )
+            .child(computer_hint(hint).max_w(px(490.)))
+            .child(
+                computer_action_row().child(
+                    chip_button(
+                        "computer-grant-local",
+                        Some("cursor-magic"),
+                        "Enable Manual Control",
+                        Chip::Primary,
+                    )
+                    .h(px(32.))
+                    .on_click(cx.listener(|this, _, _, cx| this.grant("local", cx))),
+                ),
+            )
+            .when(is_desktop && !enabled, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(content(0.09))
+                        .child(
+                            computer_hint("For an agent task across multiple apps")
+                                .flex_1()
+                                .min_w(px(150.)),
+                        )
+                        .child(self.full_computer_button(cx)),
+                )
+            })
+    }
+
+    fn full_computer_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        button("computer-grant-desktop", "Allow All Desktop Apps")
+            .aria_label("Give the agent control of all desktop apps")
+            .debug_selector(|| "computer-grant-desktop".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.grant_desktop(cx);
+            }))
+    }
+
+    fn desktop_workspace(&self, width: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let wide = width >= 720.;
+        let show_windows = wide || self.selected_window.is_none() || self.windows_open;
+        let mut windows = computer_panel()
+            .debug_selector(|| "computer-window-picker".into())
+            .when(wide && self.selected_window.is_some(), |d| {
+                d.w(px(228.)).flex_shrink_0()
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(computer_section_title("Windows").flex_1())
+                    .child(computer_hint(self.windows.len().to_string()))
+                    .when(!wide && self.selected_window.is_some(), |d| {
+                        d.child(
+                            icon_button(
+                                "computer-toggle-windows",
+                                if show_windows {
+                                    "chevron-up"
+                                } else {
+                                    "chevron-down"
+                                },
+                                if show_windows {
+                                    "Hide windows"
+                                } else {
+                                    "Choose another window"
+                                },
+                            )
+                            .aria_expanded(show_windows)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.windows_open = !this.windows_open;
+                                cx.notify();
+                            })),
+                        )
+                    }),
+            );
+        if show_windows {
+            let mut list = div()
+                .id("computer-windows-scroll")
+                .min_h_0()
+                .max_h(px(if wide { 420. } else { 240. }))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1();
+            for window in self.windows.iter().take(150) {
+                let selected = self
+                    .selected_window
+                    .as_ref()
+                    .is_some_and(|current| current.id == window.id);
+                let target = window.clone();
+                list = list.child(
+                    div()
+                        .id(("computer-window", window.id as usize))
+                        .role(Role::Button)
+                        .aria_selected(selected)
+                        .aria_label(format!("{} — {}", window.app, window.title))
+                        .cursor_pointer()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_2()
+                        .rounded_md()
+                        .bg(content(if selected { 0.09 } else { 0. }))
+                        .hover(|d| d.bg(content(0.12)))
+                        .child(icon("app-window", 15.).text_color(content(0.7)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(content(0.94))
+                                        .child(window.app.clone()),
+                                )
+                                .when(!window.title.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(content(0.64))
+                                            .child(window.title.clone()),
+                                    )
+                                }),
+                        )
+                        .when(selected, |d| {
+                            d.child(icon("check", 13.).text_color(accent_color()))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inspect_window(target.clone(), cx)
+                        })),
+                );
+            }
+            windows = windows.child(if self.windows.is_empty() {
+                computer_hint(if self.busy {
+                    "Looking for windows…"
+                } else {
+                    "No windows found. Refresh to check again."
+                })
+            } else {
+                div().child(list)
+            });
+        }
+        div()
+            .flex()
+            .gap_3()
+            .items_start()
+            .when(!wide || self.selected_window.is_none(), |d| d.flex_col())
+            .child(windows.when(!wide || self.selected_window.is_none(), |d| d.w_full()))
+            .children(
+                self.selected_window
+                    .as_ref()
+                    .map(|window| self.desktop_inspector(window, cx)),
+            )
+    }
+
+    fn inspect_window(&mut self, window: WindowInfo, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.controller.recording() {
+            self.finish_recording(cx);
+        }
+        if self
+            .selected_window
+            .as_ref()
+            .is_none_or(|current| current.id != window.id)
+        {
+            self.nodes.clear();
+            self.selected_node = None;
+            self.inspection = None;
+            self.secret = false;
+            self.text.update(cx, |input, cx| {
+                input.set_secret(false);
+                input.set_text(String::new(), cx);
+            });
+            if let Some(path) = self.capture.take() {
+                gpui::ImageSource::Resource(path.into()).evict(cx);
+            }
+        }
+        let pid = window.pid;
+        self.selected_window = Some(window);
+        self.windows_open = false;
+        self.run(Action::Inspect { pid }, cx);
+    }
+
+    fn desktop_inspector(&self, window: &WindowInfo, cx: &mut Context<Self>) -> gpui::Div {
+        let id = window.id;
+        let pid = window.pid;
+        let mut tree = div()
+            .id("computer-nodes")
+            .min_h_0()
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(content(0.09));
+        for node in &self.nodes {
+            let id = node.id.clone();
+            let selected = self.selected_node.as_deref() == Some(&node.id);
+            let label = if node.label.is_empty() {
+                node.role.as_str()
+            } else {
+                node.label.as_str()
+            };
+            tree = tree.child(
+                div()
+                    .id(SharedString::from(format!("node-{}", node.id)))
+                    .role(Role::Button)
+                    .aria_label(format!("{label}, {}", node.role))
+                    .aria_selected(selected)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(27.))
+                    .min_w_0()
+                    .pl(px(8. + node.depth.min(6) as f32 * 8.))
+                    .pr_2()
+                    .rounded_md()
+                    .text_size(px(12.))
+                    .bg(content(if selected { 0.1 } else { 0. }))
+                    .hover(|d| d.bg(content(0.085)))
+                    .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
+                    .when(!node.label.is_empty(), |d| {
+                        d.child(computer_hint(node.role.clone()).max_w(px(94.)).truncate())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_node(id.clone(), cx))),
+            );
+        }
+
+        computer_panel()
+            .debug_selector(|| "computer-desktop-inspector".into())
+            .flex_1()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(computer_section_title(window.app.clone()).text_size(px(16.)))
+                    .when(!window.title.is_empty(), |d| {
+                        d.child(computer_hint(window.title.clone()).truncate())
+                    }),
+            )
+            .child(
+                computer_action_row()
+                    .child(button("computer-inspect", "Inspect").on_click(
+                        cx.listener(move |this, _, _, cx| this.run(Action::Inspect { pid }, cx)),
+                    ))
+                    .child(
+                        button("computer-screenshot", "Capture Window").on_click(cx.listener(
+                            move |this, _, _, cx| this.run(Action::Screenshot { window: id }, cx),
+                        )),
+                    )
+                    .child(
+                        chip_button(
+                            "computer-grant-agent",
+                            Some("bot"),
+                            "Give Agent Control",
+                            Chip::Quiet,
+                        )
+                        .h(px(30.))
+                        .on_click(cx.listener(|this, _, _, cx| this.grant("agent", cx))),
+                    ),
+            )
+            .children(self.capture_panel())
+            .child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(computer_section_title("Accessibility"))
+                    .child(if self.nodes.is_empty() {
+                        computer_hint(if self.busy {
+                            "Inspecting window…"
+                        } else {
+                            "No accessibility elements reported."
+                        })
+                    } else {
+                        div().child(tree)
+                    }),
+            )
+            .when_some(self.selected_node.clone(), |d, node| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            computer_action_row()
+                                .child(button("computer-press", "Press Element").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run(Action::Press { node: node.clone() }, cx);
+                                    }),
+                                ))
+                                .child(
+                                    button(
+                                        "computer-secure-text",
+                                        if self.secret {
+                                            "Secure Text On"
+                                        } else {
+                                            "Secure Text"
+                                        },
+                                    )
+                                    .aria_selected(self.secret)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.secret = !this.secret;
+                                            this.text.update(cx, |input, _| {
+                                                input.set_secret(this.secret)
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            computer_action_row()
+                                .child(div().flex_1().min_w(px(135.)).child(self.text.clone()))
+                                .child(
+                                    button("computer-send-text", "Set Text")
+                                        .on_click(cx.listener(|this, _, _, cx| this.send_text(cx))),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div().pt_2().border_t_1().border_color(content(0.08)).child(
+                    chip_button(
+                        "computer-window-commands",
+                        Some(if self.desktop_commands {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        }),
+                        "Window Commands",
+                        Chip::Quiet,
+                    )
+                    .h(px(28.))
+                    .aria_expanded(self.desktop_commands)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.desktop_commands = !this.desktop_commands;
+                        cx.notify();
+                    })),
+                ),
+            )
+            .when(self.desktop_commands, |d| {
+                d.child(self.desktop_window_commands(pid, cx))
+            })
+    }
+
+    fn desktop_window_commands(&self, pid: i32, cx: &mut Context<Self>) -> gpui::Div {
+        let fields = [
+            ("X", self.x.clone()),
+            ("Y", self.y.clone()),
+            ("Width", self.width.clone()),
+            ("Height", self.height.clone()),
+        ];
+        let window_node = self.selected_node.as_ref();
+        let mut keys = computer_action_row();
+        for (key, label) in [
+            ("return", "Return"),
+            ("escape", "Esc"),
+            ("tab", "Tab"),
+            ("up", "↑"),
+            ("down", "↓"),
+        ] {
+            keys = keys.child(
+                button(label, label).on_click(cx.listener(move |this, _, _, cx| this.key(key, cx))),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .child(
+                computer_action_row().children(
+                    fields
+                        .into_iter()
+                        .take(if window_node.is_some() { 4 } else { 2 })
+                        .map(|(label, field)| {
+                            div()
+                                .w(px(72.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(computer_hint(label))
+                                .child(field)
+                        }),
+                ),
+            )
+            .child(
+                computer_action_row()
+                    .child(
+                        button("desktop-click", "Click at X, Y").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let (Ok(x), Ok(y)) = (
+                                    this.x.read(cx).content.parse(),
+                                    this.y.read(cx).content.parse(),
+                                ) {
+                                    this.run(Action::Click { pid, x, y }, cx);
+                                } else {
+                                    this.status =
+                                        "Enter numeric screen coordinates inside the selected app."
+                                            .into();
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .when_some(window_node.cloned(), |d, node| {
+                        d.child(
+                            button("computer-window-geometry", "Move / Resize").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    let values = [&this.x, &this.y, &this.width, &this.height]
+                                        .map(|input| input.read(cx).content.parse::<f64>());
+                                    if let [Ok(x), Ok(y), Ok(width), Ok(height)] = values {
+                                        this.run(
+                                            Action::MoveWindow {
+                                                node: node.clone(),
+                                                x,
+                                                y,
+                                                width,
+                                                height,
+                                            },
+                                            cx,
+                                        );
+                                    } else {
+                                        this.status =
+                                            "Enter numeric window coordinates and dimensions."
+                                                .into();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        button("desktop-scroll-up", "Scroll Up").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.run(Action::Scroll { pid, lines: 5 }, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        button("desktop-scroll-down", "Scroll Down").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.run(Action::Scroll { pid, lines: -5 }, cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(keys)
+    }
+
+    fn capture_panel(&self) -> Option<gpui::Div> {
+        let path = self.capture.clone()?;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    img(path.clone())
+                        .w_full()
+                        .max_h(px(360.))
+                        .rounded_md()
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+                .child(
+                    button("computer-open-capture", "Show Screenshot in Finder")
+                        .self_start()
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                ),
+        )
+    }
+}
+
 impl gpui::Render for ComputerUse {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if cx.reduce_motion() {
@@ -708,23 +1383,79 @@ impl gpui::Render for ComputerUse {
         let missing_permissions = usize::from(!self.permissions.accessibility)
             + usize::from(!self.permissions.screen_recording)
             + usize::from(!self.permissions.input_monitoring);
+        let width = self
+            .bounds
+            .get()
+            .map_or(420., |bounds| bounds.size.width.as_f32());
+        let target = match self.controller.target() {
+            Some(service::GrantTarget::Desktop) => "All desktop apps".into(),
+            Some(service::GrantTarget::Application { app, .. }) => app,
+            Some(service::GrantTarget::Simulator { .. }) => "iOS Simulator".into(),
+            Some(service::GrantTarget::Android { .. }) => "Android device".into(),
+            None if permitted => "Manual control".into(),
+            None => "Control off".into(),
+        };
+        let enabled = self.controller.enabled();
         let header = div()
+            .id("computer-header")
             .flex()
             .items_center()
-            .gap_1()
+            .gap_2()
             .px_3()
-            .h(px(40.))
+            .py_2()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(content(0.07))
-            .child(icon("computer", 15.).text_color(content(0.6)))
+            .child(
+                div()
+                    .size(px(32.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_lg()
+                    .bg(content(0.06))
+                    .child(icon("computer", 17.).text_color(content(0.85))),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .pl_1()
-                    .text_size(px(12.))
-                    .child("Computer Use"),
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Computer Use"),
+                    )
+                    .child(
+                        div()
+                            .id("computer-control-scope")
+                            .role(Role::Status)
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
+                                if enabled {
+                                    accent_color()
+                                } else {
+                                    content(0.4)
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(content(0.72))
+                                    .child(if owner.as_deref() == Some("agent") {
+                                        format!("Agent · {target}")
+                                    } else {
+                                        target
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 icon_button("computer-permissions", "shield-alert", "Permissions")
@@ -735,81 +1466,29 @@ impl gpui::Render for ComputerUse {
             )
             .child(
                 icon_button(
-                    "computer-refresh",
-                    "refresh-cw",
-                    "Refresh windows or devices",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            )
-            .child(
-                icon_button(
                     "computer-export",
                     "mcp-server",
                     "Copy agent MCP configuration",
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
             )
-            .child(
-                icon_button("computer-stop", "stop", "Stop and revoke all control")
-                    .debug_selector(|| "computer-stop".into())
-                    .when(self.controller.enabled(), |d| {
-                        d.bg(content(0.07)).text_color(accent_color())
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.emergency_stop(cx))),
-            );
-        let mut controls = div().flex().items_center().gap_1().px_3().py_2().min_w_0();
-        controls = controls
-            .child(
-                button("computer-grant-local", "Manual")
-                    .child(icon("cursor-magic", 13.))
-                    .gap_1p5()
-                    .when(permitted, |d| d.bg(content(0.09)).text_color(content(1.)))
-                    .on_click(cx.listener(|this, _, _, cx| this.grant("local", cx))),
-            )
-            .child(
-                button("computer-grant-agent", "Agent")
-                    .child(icon("bot", 13.))
-                    .gap_1p5()
-                    .when(
-                        owner.as_deref() == Some("agent")
-                            && self.controller.target() != Some(service::GrantTarget::Desktop),
-                        |d| d.bg(content(0.09)).text_color(content(1.)),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.grant("agent", cx))),
-            )
-            .when(self.tab == Tab::Desktop, |d| {
+            .when(enabled, |d| {
                 d.child(
-                    button("computer-grant-desktop", "Full computer")
-                        .debug_selector(|| "computer-grant-desktop".into())
-                        .when(
-                            self.controller.target() == Some(service::GrantTarget::Desktop),
-                            |d| d.bg(content(0.09)).text_color(content(1.)),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.grant_desktop(cx))),
+                    chip_button("computer-stop", Some("stop"), "Stop", Chip::Quiet)
+                        .debug_selector(|| "computer-stop".into())
+                        .aria_label("Stop and revoke all control")
+                        .h(px(28.))
+                        .border_color(content(0.23))
+                        .text_color(content(0.96))
+                        .on_click(cx.listener(|this, _, _, cx| this.emergency_stop(cx))),
                 )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .pl_2()
-                    .text_size(px(11.))
-                    .text_color(content(0.45))
-                    .child(match self.controller.target() {
-                        Some(service::GrantTarget::Desktop) => "All desktop apps".into(),
-                        Some(service::GrantTarget::Application { app, .. }) => app,
-                        Some(service::GrantTarget::Simulator { .. }) => "iOS Simulator".into(),
-                        Some(service::GrantTarget::Android { .. }) => "Android device".into(),
-                        None => {
-                            if owner.is_some() {
-                                "Select a target".into()
-                            } else {
-                                "Control off".into()
-                            }
-                        }
-                    }),
-            );
+            });
+        let mut controls = div()
+            .id("computer-session-actions")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2();
         if permitted || self.controller.recording() {
             controls = controls.child(
                 icon_button(
@@ -865,13 +1544,14 @@ impl gpui::Render for ComputerUse {
             / 4.;
         let mut tabs = div()
             .mx_3()
-            .mb_2()
-            .h(px(30.))
+            .max_w(px(560.))
+            .h(px(34.))
+            .flex_shrink_0()
             .relative()
             .flex()
             .rounded_md()
             .bg(content(0.035))
-            .child(self.tab_bounds.layout_probe())
+            .child(self.tab_bounds.layout_probe_for(cx.weak_entity()))
             .child(
                 div()
                     .debug_selector(|| "computer-tab-indicator".into())
@@ -879,9 +1559,9 @@ impl gpui::Render for ComputerUse {
                     .left(px(tab_position * tab_width + 2.))
                     .top(px(2.))
                     .w(px((tab_width - 4.).max(0.)))
-                    .h(px(26.))
+                    .h(px(30.))
                     .rounded(px(5.))
-                    .bg(content(0.08)),
+                    .bg(content(0.11)),
             );
         for (tab, label, glyph) in [
             (Tab::Desktop, "Desktop", "keyboard"),
@@ -904,19 +1584,18 @@ impl gpui::Render for ComputerUse {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(11.))
-                    .text_color(content(if self.tab == tab { 1. } else { 0.5 }))
+                    .text_size(px(12.))
+                    .text_color(content(if self.tab == tab { 1. } else { 0.68 }))
                     .hover(|d| d.text_color(content(1.)))
                     .active(|d| d.bg(content(0.06)))
-                    .child(icon(glyph, 13.))
-                    .child(label)
+                    .when(width >= 430., |d| d.child(icon(glyph, 13.)))
+                    .child(div().min_w_0().truncate().child(label))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_tab(tab, cx))),
             );
         }
         let mut permissions = div()
             .id("computer-permission-details")
             .debug_selector(|| "computer-permission-details".into())
-            .mx_3()
             .rounded_md()
             .overflow_hidden()
             .bg(content(0.025))
@@ -984,200 +1663,69 @@ impl gpui::Render for ComputerUse {
             .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
+            .gap_3()
+            .px_3()
+            .py_4()
             .opacity(body_opacity);
-        if self.tab == Tab::Desktop && self.windows.is_empty() {
-            body=body.child(div().id("computer-empty-state").debug_selector(||"computer-empty-state".into())
-                .flex_1().min_h(px(140.)).flex().flex_col().items_center().justify_center().gap_2().px_4()
-                .child(icon("computer",28.).text_color(content(0.3)))
-                .child(div().text_size(px(13.)).text_color(content(0.75)).child(if permitted{"No windows found"}else if owner.as_deref() == Some("agent"){"Agent control active"}else{"Choose a control mode"}))
-                .child(div().max_w(px(260.)).text_size(px(11.)).line_height(px(17.)).text_color(content(0.45))
-                    .child(if permitted{"Refresh to list available application windows."}else if owner.as_deref() == Some("agent"){"The agent can use the granted apps through Computer Use. Stop revokes access."}else{"Manual lists windows. Agent controls your selected app; Full computer allows all desktop apps."})));
+        if missing_permissions > 0 && self.tab == Tab::Desktop {
+            body = body.child(
+                chip_button(
+                    "computer-permission-summary",
+                    Some("shield-alert"),
+                    format!("{missing_permissions} macOS permissions need setup"),
+                    Chip::Quiet,
+                )
+                .self_start()
+                .h(px(30.))
+                .aria_expanded(self.permissions_open)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_permissions(cx))),
+            );
+        }
+        if self.permissions_open || self.permissions_slide.is_some() {
+            body = body.child(
+                div()
+                    .debug_selector(|| "computer-permission-reveal".into())
+                    .h(px(114. * permission_progress))
+                    .opacity(permission_progress)
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .child(permissions),
+            );
+        }
+        if self.tab != Tab::Workflows && !permitted {
+            body = body.child(self.access_panel(enabled, cx));
+        }
+        if permitted && self.tab != Tab::Workflows {
+            body = body.child(
+                controls
+                    .child(
+                        chip_button(
+                            "computer-refresh",
+                            Some("refresh-cw"),
+                            "Refresh",
+                            Chip::Quiet,
+                        )
+                        .h(px(28.))
+                        .aria_label("Refresh windows or devices")
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    )
+                    .when(self.tab == Tab::Desktop, |d| {
+                        d.child(self.full_computer_button(cx))
+                    }),
+            );
         }
         if self.tab == Tab::Desktop {
-            if !self.windows.is_empty() {
-                body = body.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(content(0.45))
-                        .child("Application windows"),
-                );
+            if permitted {
+                body = body.child(self.desktop_workspace(width, cx));
             }
-            for w in self.windows.iter().take(150) {
-                let selected = self.selected_window.as_ref().is_some_and(|s| s.id == w.id);
-                let window = w.clone();
-                body = body.child(
-                    button(
-                        SharedString::from(format!("computer-window-{}", w.id)),
-                        format!(
-                            "{} · {}",
-                            w.app,
-                            if w.title.is_empty() {
-                                format!("Window {}", w.id)
-                            } else {
-                                w.title.clone()
-                            }
-                        ),
-                    )
-                    .when(selected, |d| d.bg(content(0.1)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.controller.recording() {
-                            this.finish_recording(cx);
-                        }
-                        this.selected_window = Some(window.clone());
-                        this.run(Action::Inspect { pid: window.pid }, cx);
-                    })),
-                );
-            }
-            if let Some(window) = self.selected_window.clone() {
-                let id = window.id;
-                let pid = window.pid;
-                body = body.child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(button("computer-inspect", "Inspect again").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.run(Action::Inspect { pid }, cx)
-                            }),
-                        ))
-                        .child(button("computer-screenshot", "Capture window").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.run(Action::Screenshot { window: id }, cx)
-                            }),
-                        )),
-                );
-                body =
-                    body.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(div().w(px(85.)).child(self.x.clone()))
-                            .child(div().w(px(85.)).child(self.y.clone()))
-                            .child(button("desktop-click", "Click coordinates").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    if let (Ok(x), Ok(y)) = (
-                                        this.x.read(cx).content.parse(),
-                                        this.y.read(cx).content.parse(),
-                                    ) {
-                                        this.run(Action::Click { pid, x, y }, cx);
-                                    } else {
-                                        this.status =
-                                        "Enter numeric screen coordinates inside the selected app."
-                                            .into();
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(
-                                button("desktop-scroll-up", "Scroll up").on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.run(Action::Scroll { pid, lines: 5 }, cx)
-                                    },
-                                )),
-                            )
-                            .child(button("desktop-scroll-down", "Scroll down").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.run(Action::Scroll { pid, lines: -5 }, cx)
-                                }),
-                            )),
-                    );
-                let mut nodes = div()
-                    .id("computer-nodes")
-                    .flex()
-                    .flex_col()
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
-                    .border_1()
-                    .border_color(content(0.08))
-                    .rounded_md();
-                for node in &self.nodes {
-                    let id = node.id.clone();
-                    let selected = self.selected_node.as_deref() == Some(&node.id);
-                    nodes = nodes.child(
-                        button(
-                            SharedString::from(format!("node-{}", node.id)),
-                            format!(
-                                "{}{}{}",
-                                if node.depth > 0 { "  " } else { "" },
-                                node.role,
-                                if node.label.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(
-                                        " · {}",
-                                        node.label.chars().take(100).collect::<String>()
-                                    )
-                                }
-                            ),
-                        )
-                        .when(selected, |d| d.bg(content(0.12)))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.select_node(id.clone(), cx)),
-                        ),
-                    );
-                }
-                body = body.child(nodes);
-            }
-            if let Some(node) = self.selected_node.clone() {
-                let press = node.clone();
-                body = body.child(div().flex().gap_1().child(
-                    button("computer-press", "Press selected control").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.run(
-                                Action::Press {
-                                    node: press.clone(),
-                                },
-                                cx,
-                            )
-                        },
-                    )),
-                ));
-                let geometry = node.clone();
-                body = body.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .children(
-                            [
-                                self.x.clone(),
-                                self.y.clone(),
-                                self.width.clone(),
-                                self.height.clone(),
-                            ]
-                            .into_iter()
-                            .map(|input| div().w(px(85.)).child(input)),
-                        )
-                        .child(
-                            button("computer-window-geometry", "Move / resize window").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    let values = [&this.x, &this.y, &this.width, &this.height]
-                                        .map(|i| i.read(cx).content.parse::<f64>());
-                                    if let [Ok(x), Ok(y), Ok(width), Ok(height)] = values {
-                                        this.run(
-                                            Action::MoveWindow {
-                                                node: geometry.clone(),
-                                                x,
-                                                y,
-                                                width,
-                                                height,
-                                            },
-                                            cx,
-                                        );
-                                    } else {
-                                        this.status =
-                                            "Enter numeric window coordinates and dimensions."
-                                                .into();
-                                        cx.notify();
-                                    }
-                                }),
-                            ),
-                        ),
-                );
-            }
-        } else if self.tab == Tab::Ios || self.tab == Tab::Android {
+        } else if permitted && matches!(self.tab, Tab::Ios | Tab::Android) {
+            body = body.child(computer_section_title(if self.tab == Tab::Ios {
+                "Simulators"
+            } else {
+                "Android devices"
+            }));
+            let mut device_list = div().flex().flex_col().gap_1();
+            let mut device_count = 0;
             if self.tab == Tab::Ios {
                 if let Some(groups) = self.devices["devices"].as_object() {
                     for (runtime, devices) in groups {
@@ -1188,7 +1736,8 @@ impl gpui::Render for ComputerUse {
                                 {
                                     let id = id.to_owned();
                                     let selected = self.selected_device.as_deref() == Some(&id);
-                                    body = body.child(
+                                    device_count += 1;
+                                    device_list = device_list.child(
                                         button(
                                             SharedString::from(format!("ios-{id}")),
                                             format!(
@@ -1214,7 +1763,8 @@ impl gpui::Render for ComputerUse {
                     if let Some(serial) = d["serial"].as_str() {
                         let serial = serial.to_owned();
                         let selected = self.selected_device.as_deref() == Some(&serial);
-                        body = body.child(
+                        device_count += 1;
+                        device_list = device_list.child(
                             button(
                                 SharedString::from(format!("android-{serial}")),
                                 format!(
@@ -1234,8 +1784,26 @@ impl gpui::Render for ComputerUse {
                     }
                 }
             }
+            body = body.child(if device_count == 0 {
+                computer_panel().child(computer_hint(if self.busy {
+                    "Looking for devices…"
+                } else {
+                    "No devices found. Refresh to check again."
+                }))
+            } else {
+                device_list
+            });
             if self.selected_device.is_some() {
-                let mut actions = div().flex().flex_wrap().gap_1();
+                let mut actions = computer_action_row().child(
+                    chip_button(
+                        "computer-grant-agent",
+                        Some("bot"),
+                        "Give Agent Control",
+                        Chip::Quiet,
+                    )
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, _, cx| this.grant("agent", cx))),
+                );
                 if self.tab == Tab::Ios {
                     actions = actions
                         .child(button("sim-boot", "Boot").on_click(cx.listener(
@@ -1267,13 +1835,21 @@ impl gpui::Render for ComputerUse {
                 }
                 if self.tab == Tab::Android {
                     body = body.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(self.permission_package.clone()))
-                            .child(div().flex_1().child(self.permission_name.clone())),
+                        computer_action_row()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(148.))
+                                    .child(self.permission_package.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(148.))
+                                    .child(self.permission_name.clone()),
+                            ),
                     );
-                    let mut permissions = div().flex().gap_1();
+                    let mut permissions = computer_action_row();
                     for (label, operation) in [
                         ("Grant permission", service::AndroidPermission::Grant),
                         ("Revoke permission", service::AndroidPermission::Revoke),
@@ -1295,10 +1871,13 @@ impl gpui::Render for ComputerUse {
                         ));
                     }
                     body = body.child(permissions).child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(self.log_filters.clone()))
+                        computer_action_row()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(126.))
+                                    .child(self.log_filters.clone()),
+                            )
                             .child(div().w(px(90.)).child(self.log_lines.clone()))
                             .child(button("android-logcat", "Read logs").on_click(cx.listener(
                                 |this, _, _, cx| {
@@ -1347,9 +1926,7 @@ impl gpui::Render for ComputerUse {
                     )))
                     .child(self.application.clone())
                     .child(
-                        div()
-                            .flex()
-                            .gap_1()
+                        computer_action_row()
                             .child(button("device-launch", "Launch application").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     let app = this.application.read(cx).content.to_string();
@@ -1399,7 +1976,7 @@ impl gpui::Render for ComputerUse {
                     );
                 if self.tab == Tab::Ios {
                     body=body.child(div().text_size(px(11.)).text_color(content(0.55)).child("Touch, text, gestures and accessibility inspection use optional Facebook idb + idb_companion, pinned to this simulator UDID."))
-                        .child(button("sim-idb-setup","idb setup instructions").on_click(|_,_,cx|cx.open_url("https://fbidb.io/idb/installation/")))
+                        .child(button("sim-idb-setup","idb setup instructions").on_click(|event, window, cx| crate::web_links::click("https://fbidb.io/idb/installation/", event, window, cx)))
                         .child(div().flex().flex_wrap().gap_1()
                             .child(button("sim-ui-tree","Inspect UI tree").on_click(cx.listener(|this,_,_,cx|this.device_command(Some(SimulatorCommand::Tree),None,cx))))
                             .child(button("sim-home","Home").on_click(cx.listener(|this,_,_,cx|this.device_command(Some(SimulatorCommand::Button{button:"HOME".into()}),None,cx))))
@@ -1416,9 +1993,7 @@ impl gpui::Render for ComputerUse {
                 if self.tab == Tab::Android {
                     body =
                         body.child(
-                            div()
-                                .flex()
-                                .gap_2()
+                            computer_action_row()
                                 .children(
                                     [self.x.clone(), self.y.clone()]
                                         .into_iter()
@@ -1445,13 +2020,11 @@ impl gpui::Render for ComputerUse {
                         );
                 }
             }
-        } else {
+        } else if self.tab == Tab::Workflows {
             if self.workflows.is_empty() {
-                body=body.child(div().flex_1().min_h(px(160.)).flex().flex_col().items_center().justify_center().gap_2().px_4()
-                    .child(icon("file-script",28.).text_color(content(0.3)))
-                    .child(div().text_size(px(13.)).text_color(content(0.75)).child("No recorded workflows"))
-                    .child(div().max_w(px(260.)).text_size(px(11.)).line_height(px(17.)).text_color(content(0.45))
-                        .child("Choose Manual control and record actions, or select a desktop window to record a demonstration.")));
+                body = body.child(computer_panel()
+                    .child(computer_section_title("No recorded workflows"))
+                    .child(computer_hint("Record actions while using Manual control, or record a demonstration in a selected desktop window.")));
             } else {
                 body = body.child(
                     div()
@@ -1475,13 +2048,12 @@ impl gpui::Render for ComputerUse {
                         }))));
             }
         }
-        if (self.tab == Tab::Desktop && self.selected_node.is_some())
-            || (matches!(self.tab, Tab::Android | Tab::Ios) && self.selected_device.is_some())
+        if permitted
+            && matches!(self.tab, Tab::Android | Tab::Ios)
+            && self.selected_device.is_some()
         {
             body = body.child(self.text.clone()).child(
-                div()
-                    .flex()
-                    .gap_2()
+                computer_action_row()
                     .child(
                         button(
                             "computer-secure-text",
@@ -1503,8 +2075,8 @@ impl gpui::Render for ComputerUse {
                     ),
             );
         }
-        if self.selected_window.is_some() || self.tab == Tab::Android {
-            let mut keys = div().flex().gap_1();
+        if permitted && self.tab == Tab::Android && self.selected_device.is_some() {
+            let mut keys = computer_action_row();
             for (key, label) in [
                 ("return", "Return"),
                 ("escape", "Escape"),
@@ -1530,24 +2102,8 @@ impl gpui::Render for ComputerUse {
                     .child(tree.clone()),
             );
         }
-        if let Some(path) = &self.capture {
-            body = body
-                .child(
-                    div().max_h(px(420.)).child(
-                        img(path.clone())
-                            .w_full()
-                            .max_h(px(420.))
-                            .object_fit(gpui::ObjectFit::Contain),
-                    ),
-                )
-                .child(
-                    button("computer-open-capture", "Open screenshot").on_click({
-                        let path = path.clone();
-                        move |_, _, cx| {
-                            cx.reveal_path(&path);
-                        }
-                    }),
-                );
+        if self.tab != Tab::Desktop {
+            body = body.children(self.capture_panel());
         }
         let history = self.controller.history();
         if !history.is_empty() {
@@ -1566,6 +2122,7 @@ impl gpui::Render for ComputerUse {
             .id("computer-use")
             .debug_selector(|| "computer-use".into())
             .key_context("ComputerUse")
+            .tab_group()
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -1573,68 +2130,126 @@ impl gpui::Render for ComputerUse {
             .min_h_0()
             .bg(background_base())
             .text_color(content(1.))
-            .child(header)
-            .child(controls)
-            .child(tabs)
-            .when(
-                self.permissions_open || self.permissions_slide.is_some(),
-                |d| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "computer-permission-reveal".into())
-                            .h(px(114. * permission_progress))
-                            .opacity(permission_progress)
-                            .overflow_hidden()
-                            .flex_shrink_0()
-                            .child(permissions),
-                    )
-                },
-            )
-            .when(missing_permissions > 0 && self.tab == Tab::Desktop, |d| {
-                d.child(
-                    div().px_3().pb_2().child(
-                        button(
-                            "computer-permission-summary",
-                            if self.permissions_open {
-                                "Hide permission details".into()
-                            } else {
-                                format!("{} permissions need setup", missing_permissions)
-                            },
-                        )
-                        .child(icon("shield-alert", 12.))
-                        .gap_1p5()
-                        .text_size(px(10.))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_permissions(cx))),
-                    ),
-                )
-            })
-            .child(body)
+            .relative()
+            .child(self.bounds.layout_probe_for(cx.weak_entity()))
             .child(
                 div()
-                    .id("computer-status")
-                    .role(Role::Status)
-                    .max_h(px(84.))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(content(0.06))
-                    .px_3()
-                    .py_2()
-                    .min_w_0()
-                    .text_size(px(10.))
-                    .line_height(px(15.))
-                    .text_color(content(0.5))
-                    .child(if self.busy {
-                        "Working. Stop remains available.".into()
-                    } else {
-                        self.status.clone()
-                    }),
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(content(0.08))
+                    .child(header)
+                    .child(tabs),
             )
+            .child(body)
+            .when(self.busy || !self.status.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("computer-status")
+                        .role(Role::Status)
+                        .max_h(px(64.))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(content(0.08))
+                        .bg(content(0.025))
+                        .px_3()
+                        .py_2()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(content(0.72))
+                        .child(if self.busy {
+                            "Working…".into()
+                        } else {
+                            self.status.clone()
+                        }),
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opt-in offscreen Metal snapshots"]
+    fn capture_computer_layouts() {
+        use gpui::AppContext;
+        for (width, light, active, name) in [
+            (320., false, false, "computer-off-narrow"),
+            (390., true, true, "computer-inspector-light"),
+            (1040., false, true, "computer-inspector-wide"),
+        ] {
+            let mut cx = crate::ui_test::context_with_appearance(light);
+            let root = std::env::temp_dir().join(format!(
+                "monocode-computer-ui-{}",
+                monocode_core::mono::new_id()
+            ));
+            let view = cx
+                .open_window(gpui::size(px(width), px(760.)), |_, cx| {
+                    cx.new(|cx| {
+                        let mut computer = ComputerUse::new(root, cx);
+                        computer.permissions = Permissions {
+                            accessibility: active,
+                            screen_recording: active,
+                            input_monitoring: active,
+                            platform: "macOS".into(),
+                        };
+                        if active {
+                            computer.controller.grant("local").unwrap();
+                            computer.windows = [
+                                ("Safari", "Developer documentation and API reference"),
+                                ("Terminal", "monocode — zsh"),
+                                ("Finder", "Projects"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (app, title))| WindowInfo {
+                                app: app.into(),
+                                title: title.into(),
+                                id: 100 + i as u32,
+                                pid: 1000 + i as i32,
+                                width: 800.,
+                                height: 600.,
+                                x: 0.,
+                                y: 0.,
+                            })
+                            .collect();
+                            computer.selected_window = computer.windows.first().cloned();
+                            computer.nodes = [
+                                (0, "Window", "Developer documentation"),
+                                (1, "Toolbar", ""),
+                                (2, "Text field", "Search documentation"),
+                                (2, "Button", "Search"),
+                                (1, "Scroll area", "Article"),
+                                (2, "Link", "Browse API reference"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (depth, role, label))| Node {
+                                id: i.to_string(),
+                                role: role.into(),
+                                label: label.into(),
+                                value: None,
+                                depth,
+                                enabled: true,
+                                secure: false,
+                                actions: vec![],
+                                bounds: None,
+                            })
+                            .collect();
+                            computer.desktop_commands = light;
+                            computer.selected_node = Some("2".into());
+                        }
+                        computer
+                    })
+                })
+                .unwrap();
+            crate::ui_test::capture(&mut cx, view.into(), name);
+        }
+    }
+
     #[gpui::test]
     fn permission_disclosure_and_tab_motion_reverse_and_respect_reduce_motion(
         cx: &mut gpui::TestAppContext,

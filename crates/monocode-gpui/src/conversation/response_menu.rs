@@ -95,16 +95,17 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         let from = self.response_provider(turn, cx);
-        let label = if kind == TransferKind::Team {
-            "Add an agent to this conversation"
+        let inline = kind == TransferKind::Team;
+        let label = if inline {
+            "Providers"
         } else if kind == TransferKind::Handoff {
             "Hand this session to another agent"
         } else {
             "Send this turn to another agent"
         };
         let mut items = vec![MenuItem::Note(
-            if kind == TransferKind::Team {
-                "Choose a model to join this conversation. Address either agent from the composer."
+            if inline {
+                "Choose a provider and model for the new agent."
             } else if kind == TransferKind::Handoff {
                 "Hand this session to another agent to continue the work."
             } else {
@@ -147,6 +148,7 @@ impl Conversation {
                 Menu::embedded(provider.label(), options, cx)
                     .width(240.)
                     .style(MenuStyle::Settings)
+                    .inline_submenus(inline)
             });
             regions.push(models.read(cx).submenu_region());
             let surface = models.read(cx).surface_region();
@@ -186,6 +188,7 @@ impl Conversation {
             Menu::new(label, items, window, cx)
                 .width(240.)
                 .style(MenuStyle::Settings)
+                .inline_submenus(inline)
         });
         events.push(cx.subscribe_in(
             &menu,
@@ -446,6 +449,75 @@ mod tests {
             tiers: Vec::new(),
             controls: Vec::new(),
         }
+    }
+
+    #[gpui::test]
+    fn adding_an_agent_keeps_provider_model_and_effort_choices_inline(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let agents = visual.debug_bounds("live-agent-monitor").unwrap();
+        visual.simulate_click(agents.center(), Default::default());
+        visual.run_until_parked();
+
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let result = picked.clone();
+        let _subscription = window
+            .update(visual, |view, window, cx| {
+                view.response_request = Some((1, TransferKind::Team, Instant::now()));
+                view.make_response_menu(
+                    1,
+                    TransferKind::Team,
+                    AnchorSlot::default(),
+                    Some(vec![(
+                        Kind::Codex,
+                        Some(Ok(vec![model("review", "Review model")])),
+                    )]),
+                    window,
+                    cx,
+                );
+                cx.subscribe(&cx.entity(), move |_, _, event: &Transfer, _| {
+                    *result.borrow_mut() = Some(event.clone());
+                })
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let picker = visual.debug_bounds("inline-agent-picker").unwrap();
+        let provider = visual.debug_bounds("menu-action-codex").unwrap();
+        assert_eq!(provider.intersect(&picker), provider);
+        visual.simulate_mouse_move(provider.center(), None, Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("menu-action-codex").is_some());
+        visual.simulate_click(provider.center(), Default::default());
+        visual.run_until_parked();
+
+        let model_row =
+            r#"menu-action-{"provider":"codex","model":"review","effort":null,"settings":{}}"#;
+        let effort_row =
+            r#"menu-action-{"provider":"codex","model":"review","effort":"high","settings":{}}"#;
+        let model = visual.debug_bounds(model_row).unwrap();
+        let picker = visual.debug_bounds("inline-agent-picker").unwrap();
+        assert_eq!(model.intersect(&picker), model);
+        visual.simulate_click(model.center(), Default::default());
+        visual.run_until_parked();
+        let effort = visual.debug_bounds(effort_row).unwrap();
+        let picker = visual.debug_bounds("inline-agent-picker").unwrap();
+        assert_eq!(effort.intersect(&picker), effort);
+        visual.simulate_keystrokes("left left");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("menu-action-codex").is_some());
+        visual.simulate_keystrokes("right right");
+        visual.run_until_parked();
+        let effort = visual.debug_bounds(effort_row).unwrap();
+        visual.simulate_click(effort.center(), Default::default());
+        visual.run_until_parked();
+
+        let picked = picked.borrow();
+        let picked = picked.as_ref().unwrap();
+        assert_eq!(picked.kind, TransferKind::Team);
+        assert_eq!(picked.target.model.as_deref(), Some("review"));
+        assert_eq!(picked.target.effort.as_deref(), Some("high"));
+        assert!(visual.debug_bounds("agent-monitor-content").is_some());
+        assert!(visual.debug_bounds("inline-agent-picker").is_none());
     }
 
     #[gpui::test]

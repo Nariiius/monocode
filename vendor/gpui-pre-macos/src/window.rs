@@ -2159,6 +2159,9 @@ impl PlatformWindow for MacWindow {
                         let view = unsafe { &*view.cast::<Objc2NSView>() };
                         view.setNeedsDisplay(true);
                     }
+                    if window.isMiniaturized() {
+                        window.deminiaturize(None);
+                    }
                     window.makeKeyAndOrderFront(None);
                 }
             })

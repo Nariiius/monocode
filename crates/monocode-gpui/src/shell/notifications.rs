@@ -1270,15 +1270,15 @@ impl Shell {
                     .github
                     .update(cx, |feed, cx| feed.acknowledge(id, cx));
             }
-            LinkedActivityEvent::OpenUrl(url) => cx.open_url(&url),
-            LinkedActivityEvent::OpenDiscussion(id) => {
+            LinkedActivityEvent::OpenUrl(url, external) => crate::web_links::request_active(&url, external, cx),
+            LinkedActivityEvent::OpenDiscussion(id, external) => {
                 // A native threaded discussion pane is not implemented yet.
                 if let Some(item) = self
                     .session_summaries
                     .get(&id)
                     .and_then(|s| s.work_item.as_ref())
                 {
-                    cx.open_url(&item.url);
+                    crate::web_links::request_active(&item.url, external, cx);
                 }
             }
             LinkedActivityEvent::AddToChat(id, prompt) => {

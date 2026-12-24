@@ -344,6 +344,36 @@ impl Shell {
                 .into_any_element(),
         ]
     }
+    fn panel_maximize_layout(
+        &mut self,
+        right_shown: bool,
+        right_width: f32,
+        full: f32,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) -> (bool, bool, f32, f32) {
+        let panel_terminal = right_shown
+            && self.settings.is_none()
+            && self.panel_terminal_shown(cx)
+            && self.dock_open(cx);
+        let (max_fraction, max_animating) = if panel_terminal {
+            self.dock_maximize_progress(window)
+        } else {
+            (0., false)
+        };
+        let panel_full_screen = panel_terminal && self.dock_maximized && !max_animating;
+        let container_width = self
+            .workspace_content_bounds
+            .get()
+            .map_or(full, |b| b.size.width.as_f32());
+        let (drawn_right_width, drawn_right_full) = if panel_terminal && max_fraction > 0. {
+            let w = right_width + (container_width - right_width).max(0.) * max_fraction;
+            (w, w.max(full))
+        } else {
+            (right_width, full)
+        };
+        (panel_full_screen, max_animating, drawn_right_width, drawn_right_full)
+    }
     fn classic_body(
         &mut self,
         sidebar_width: f32,
@@ -361,11 +391,23 @@ impl Shell {
         // The right panel runs full height beside the workspace column, so
         // opening it pushes the tabs, body and footer together.
         let card = self.workspace_content(false, right_width, full, window, cx);
+        let (panel_full_screen, panel_max_animating, drawn_right_width, drawn_right_full) =
+            self.panel_maximize_layout(right_shown, right_width, full, window, cx);
         let panel = self
             .right_panel
             .clone()
             .filter(|_| right_shown && self.settings.is_none())
-            .map(|panel| self.right_panel_frame(panel, right_width, full, window, cx));
+            .map(|panel| {
+                self.right_panel_frame(
+                    panel,
+                    drawn_right_width,
+                    drawn_right_full,
+                    panel_full_screen,
+                    panel_max_animating,
+                    window,
+                    cx,
+                )
+            });
         let footer = (!self.classic_surface_open(cx)).then(|| self.footer_row(cx));
         let spans_window = self.classic_titlebar_spans_window(cx);
         let original = self.workspace.classic_layout;
@@ -441,40 +483,58 @@ impl Shell {
             })
             .child(
                 div()
-                    .id("main-pane-frame")
-                    .debug_selector(|| "main-pane-frame".into())
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .flex_col()
-                    .when(!compact_surface, |d| d.bg(pane_fill()))
-                    .when(compact_surface, |d| {
-                        // Keep one continuous shell tint behind all traffic
-                        // lights; the content wash starts below the title bar.
-                        d.relative().child(
+                    .when(right_shown && self.settings.is_none(), |d| {
+                        d.child(self.workspace_content_bounds.probe())
+                    })
+                    .when(!panel_full_screen, |d| {
+                        d.child(
                             div()
-                                .debug_selector(|| "classic-surface-background".into())
-                                .absolute()
-                                .top(px(TITLE_BAR_HEIGHT))
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
-                                .bg(pane_fill()),
+                                .id("main-pane-frame")
+                                .debug_selector(|| "main-pane-frame".into())
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .when(!compact_surface, |d| d.bg(pane_fill()))
+                                .when(compact_surface, |d| {
+                                    // Keep one continuous shell tint behind all traffic
+                                    // lights; the content wash starts below the title bar.
+                                    d.relative().child(
+                                        div()
+                                            .debug_selector(|| "classic-surface-background".into())
+                                            .absolute()
+                                            .top(px(TITLE_BAR_HEIGHT))
+                                            .bottom_0()
+                                            .left_0()
+                                            .right_0()
+                                            .bg(pane_fill()),
+                                    )
+                                })
+                                .children(tab_bar)
+                                .child(card)
+                                .children(footer.map(|footer| {
+                                    footer
+                                        .h(px(28.))
+                                        .px_3()
+                                        .border_t_1()
+                                        .border_color(crate::right_panel::stroke())
+                                })),
                         )
                     })
-                    .children(tab_bar)
-                    .child(card)
-                    .children(footer.map(|footer| {
-                        footer
-                            .h(px(28.))
-                            .px_3()
-                            .border_t_1()
-                            .border_color(crate::right_panel::stroke())
+                    .children(panel.map(|panel| {
+                        div()
+                            .h_full()
+                            .when(panel_full_screen, |d| d.flex_1().min_w_0())
+                            .bg(pane_fill())
+                            .child(panel)
                     })),
             )
             .children(self.sidebar_resize(cx))
-            .children(panel.map(|panel| div().h_full().bg(pane_fill()).child(panel)))
             .when(show_navigation, |d| {
                 d.child(
                     // The traffic lights, toggle and arrows ride above the sidebar's
@@ -565,7 +625,7 @@ impl Shell {
                 .into_any_element();
         }
         let panel_off = self.app_view_open();
-        let changes = !panel_off && self.git.read(cx).has_changes();
+        let changes = !panel_off && self.git.read(cx).panel(cx).has_changes();
         let open = self.corner_tabs_shown();
         let current = self
             .right_panel
@@ -749,51 +809,66 @@ impl Shell {
             .right_panel
             .clone()
             .filter(|_| right_shown && self.settings.is_none());
+        let (panel_full_screen, panel_max_animating, drawn_right_width, drawn_right_full) =
+            self.panel_maximize_layout(right_shown, right_width, full, window, cx);
         div()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .flex()
             .child(self.background_card.probe())
-            .child(
-                div().flex_1().min_w_0().h_full().flex().flex_col().child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        // Every project lands on a blank session, as in
-                        // Monocode; this is empty only while one is created.
-                        .child({
-                            if let Some(monos) =
-                                self.monos.clone().filter(|m| m.read(cx).active.is_some())
-                            {
-                                let session = monos.read(cx).active_notification_session(cx);
-                                let linked = session.and_then(|id| self.linked_notice(id, cx));
-                                div()
-                                    .relative()
-                                    .size_full()
-                                    .child(self.mono_bounds.layout_probe())
-                                    .child(monos)
-                                    .children(self.drop_hint(super::mono_panes::MONO_VIEW))
-                                    .children(linked.map(|notice| {
-                                        div()
-                                            .absolute()
-                                            .top(px(12.))
-                                            .right(px(12.))
-                                            .w(px(320.))
-                                            .max_w_full()
-                                            .child(notice)
-                                    }))
-                                    .into_any_element()
-                            } else {
-                                let body = self.workspace_body(window, cx);
-                                self.with_dock(body, window, cx)
-                            }
-                        }),
-                ),
-            )
+            .when(right_shown && self.settings.is_none(), |d| {
+                d.child(self.workspace_content_bounds.probe())
+            })
+            .when(!panel_full_screen, |d| {
+                d.child(
+                    div().flex_1().min_w_0().h_full().flex().flex_col().child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            // Every project lands on a blank session, as in
+                            // Monocode; this is empty only while one is created.
+                            .child({
+                                if let Some(monos) =
+                                    self.monos.clone().filter(|m| m.read(cx).active.is_some())
+                                {
+                                    let session = monos.read(cx).active_notification_session(cx);
+                                    let linked = session.and_then(|id| self.linked_notice(id, cx));
+                                    div()
+                                        .relative()
+                                        .size_full()
+                                        .child(self.mono_bounds.layout_probe())
+                                        .child(monos)
+                                        .children(self.drop_hint(super::mono_panes::MONO_VIEW))
+                                        .children(linked.map(|notice| {
+                                            div()
+                                                .absolute()
+                                                .top(px(12.))
+                                                .right(px(12.))
+                                                .w(px(320.))
+                                                .max_w_full()
+                                                .child(notice)
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    let body = self.workspace_body(window, cx);
+                                    self.with_dock(body, window, cx)
+                                }
+                            }),
+                    ),
+                )
+            })
             .when_some(panel, |d, panel| {
-                d.child(self.right_panel_frame(panel, right_width, full, window, cx))
+                d.child(self.right_panel_frame(
+                    panel,
+                    drawn_right_width,
+                    drawn_right_full,
+                    panel_full_screen,
+                    panel_max_animating,
+                    window,
+                    cx,
+                ))
             })
     }
     /// The usage chips with the terminal controls at the far end.

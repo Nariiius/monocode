@@ -1,9 +1,5 @@
-//! Recursive file-system change signals for a checkout, so Git status reads
-//! again when something on disk changed instead of on a fixed timer.
-//!
-//! Every relevant event collapses into one pending signal; build output,
-//! dependency folders and Git's object store never wake a reader.
-use notify::{RecursiveMode, Watcher};
+//! Coalesced file-system change signals for Git status and the Explorer.
+use notify::{Event, EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use std::path::{Component, Path, PathBuf};
 
 /// Folders whose churn never changes what Git status shows.
@@ -28,13 +24,54 @@ pub(crate) struct Watch {
 /// pending signal however many files changed. None if the platform watcher
 /// can't start, so callers fall back to polling.
 pub(crate) fn watch(roots: &[PathBuf]) -> Option<(Watch, async_channel::Receiver<()>)> {
+    watch_with(roots, |event| {
+        !event.kind.is_access() && event.paths.iter().any(|path| relevant(path))
+    })
+}
+
+pub(crate) fn watch_explorer(root: PathBuf) -> Option<(Watch, async_channel::Receiver<()>)> {
+    if monocode_core::files::remote::is_remote(&root) {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    watch_with(&[root], |event| {
+        if event.kind.is_access() {
+            return false;
+        }
+        event.need_rescan()
+            || event.paths.is_empty()
+            || event.paths.iter().any(|path| {
+                let Some(name) = path.file_name() else {
+                    return true;
+                };
+                if name == ".DS_Store" || name == "index.lock" {
+                    return false;
+                }
+                // Data writes only affect the listing when they change ignore rules.
+                name == ".gitignore"
+                    || path.ends_with(".git/info/exclude")
+                    || matches!(
+                        event.kind,
+                        EventKind::Any
+                            | EventKind::Other
+                            | EventKind::Create(_)
+                            | EventKind::Remove(_)
+                            | EventKind::Modify(
+                                ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other
+                            )
+                    )
+            })
+    })
+}
+
+fn watch_with(
+    roots: &[PathBuf],
+    matches: impl Fn(&Event) -> bool + Send + 'static,
+) -> Option<(Watch, async_channel::Receiver<()>)> {
     let (tx, rx) = async_channel::bounded(1);
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let relevant = match event {
-            Ok(event) => !event.kind.is_access() && event.paths.iter().any(|p| relevant(p)),
-            // A dropped or overflowed event stream: read again to be safe.
-            Err(_) => true,
-        };
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        // An overflow or watcher error requires a fresh listing.
+        let relevant = event.as_ref().map_or(true, &matches);
         if relevant {
             let _ = tx.try_send(());
         }

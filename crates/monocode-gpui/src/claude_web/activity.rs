@@ -116,14 +116,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn qwen_activity_retains_its_provider_identity() {
-        let mut activity = Activity::for_provider("qwen-web", "Qwen Web");
-        let events = activity.update("request", &json!([{"id":"search","kind":"tool","name":"Web search","text":"Searching","state":"running"}]));
-        assert!(
-            matches!(&events[0], Event::Tool(tool) if tool.id == "qwen-web-request-search" && tool.display.as_ref().unwrap()["source"] == "rendered Qwen Web activity")
-        );
-    }
-    #[test]
     fn reasoning_progress_and_tool_updates_preserve_their_identity() {
         let mut a = Activity::default();
         let mut items = json!([{"id":"thought","kind":"thinking","state":"running","text":"Partial"},{"id":"search","kind":"tool","state":"running","name":"Web search","text":"Query"}]);

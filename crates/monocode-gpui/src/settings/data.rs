@@ -11,6 +11,7 @@ pub(super) struct Skill {
     pub path: PathBuf,
     pub scope: String,
     pub provider: String,
+    pub availability: Result<monocode_core::skills::Availability, String>,
 }
 #[derive(Clone, Debug)]
 pub(super) struct McpServer {
@@ -44,7 +45,11 @@ pub(super) struct ResultTrees {
     pub main: String,
     pub error: Option<String>,
 }
-pub(super) fn discover(cwd: &str) -> Discovery {
+pub(super) fn discover(
+    cwd: &str,
+    codex: &monocode_core::accounts::Profile,
+    claude: &monocode_core::accounts::Profile,
+) -> Discovery {
     let mut data = Discovery {
         binaries: Kind::ALL
             .into_iter()
@@ -52,11 +57,20 @@ pub(super) fn discover(cwd: &str) -> Discovery {
             .collect(),
         ..Default::default()
     };
-    data.skills = monocode_core::skills::list_skills(cwd.into(), None)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| {
-            let path = PathBuf::from(s.path);
+    data.skills = monocode_core::skills::list_managed_skills(
+        cwd,
+        codex,
+        claude,
+        &super::global_skills_root(),
+    )
+    .into_iter()
+    .map(|s| {
+        let path = PathBuf::from(s.path);
+        let availability = if s.scope == monocode_core::skills::GLOBAL_SCOPE {
+            monocode_core::skills::library_availability(&path).map_err(|e| e.to_string())
+        } else {
+            Ok(Default::default())
+        };
 
             Skill {
                 name: s.name,
@@ -64,10 +78,11 @@ pub(super) fn discover(cwd: &str) -> Discovery {
                 path,
                 scope: s.scope,
                 provider: s.source,
+                availability,
             }
         })
         .collect();
-    match monocode_core::mcp::mcp_discover(cwd.into()) {
+    match monocode_core::mcp::discover_for_accounts(cwd, codex, claude) {
         Ok(servers) => {
             data.mcp = servers
                 .into_iter()

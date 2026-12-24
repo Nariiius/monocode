@@ -12,6 +12,7 @@ mod pages;
 mod palettes;
 mod preferences;
 mod skill_document;
+mod skill_availability;
 pub(crate) use palettes::{PALETTES, palette};
 pub(crate) mod widgets;
 
@@ -19,6 +20,24 @@ pub(crate) use keymap::apply as apply_keybindings;
 pub(crate) use model::Section;
 pub(crate) use pages::{ACCENTS, command_shortcut, swatch};
 pub(crate) use preferences::{ModelChoice, Preferences, UI_SCALE_PERCENTS};
+
+pub(crate) fn global_skills_root() -> std::path::PathBuf {
+    crate::data_dir().join("skills")
+}
+
+pub(crate) fn skill_catalog(cx: &gpui::App, project: &str) -> monocode_core::skills::Catalog {
+    let prefs = cx.try_global::<Preferences>();
+    monocode_core::skills::Catalog {
+        global_root: Some(global_skills_root()),
+        disabled_paths: prefs
+            .map(|prefs| prefs.disabled_skill_paths.clone())
+            .unwrap_or_default(),
+        availability: prefs
+            .map(|prefs| prefs.skill_availability.clone())
+            .unwrap_or_default(),
+        project: Some(project.to_owned()),
+    }
+}
 
 use crate::{
     input::{self, Input},
@@ -225,7 +244,7 @@ pub(crate) struct SettingsView {
     search_anchor: AnchorSlot,
     /// Where the search last drew, so its text follows the nav rows' size.
     search_in_nav: Option<bool>,
-    keybinding_filter: Entity<Input>,
+    pub(crate) keybinding_filter: Entity<Input>,
     keybinding_query: String,
     /// The Keybindings row recording new keys.
     recording: Option<String>,
@@ -255,6 +274,10 @@ pub(crate) struct SettingsView {
     skill_surface: AnchorSlot,
     skill_filter: Entity<Input>,
     skill_query: String,
+    skill_scope_filter: String,
+    skill_availability_editor: Option<skill_availability::AvailabilityEditor>,
+    skill_installing: bool,
+    skill_install_error: Option<String>,
     accent_custom: Entity<Input>,
     accent_custom_open: bool,
     accent_anchor: AnchorSlot,
@@ -405,6 +428,10 @@ impl SettingsView {
             skill_surface: AnchorSlot::default(),
             skill_filter,
             skill_query: String::new(),
+            skill_scope_filter: "all".into(),
+            skill_availability_editor: None,
+            skill_installing: false,
+            skill_install_error: None,
             accent_custom,
             accent_custom_open: false,
             accent_anchor: AnchorSlot::default(),
@@ -420,6 +447,16 @@ impl SettingsView {
         this.refresh(cx);
         this
     }
+    pub(super) fn provider_profile(
+        &self,
+        kind: monocode_core::provider::Kind,
+        cx: &Context<Self>,
+    ) -> monocode_core::accounts::Profile {
+        crate::accounts::get(cx)
+            .map(|center| center.read(cx).selected(kind, &self.selected_project))
+            .unwrap_or_default()
+    }
+
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.section == Section::Providers
             && let Some(center) = crate::accounts::get(cx)
@@ -431,10 +468,12 @@ impl SettingsView {
             });
         }
         let cwd = self.selected_project.clone();
+        let codex = self.provider_profile(monocode_core::provider::Kind::Codex, cx);
+        let claude = self.provider_profile(monocode_core::provider::Kind::Claude, cx);
         self.discovery_loading = true;
         let work = cx
             .background_executor()
-            .spawn(async move { data::discover(&cwd) });
+            .spawn(async move { data::discover(&cwd, &codex, &claude) });
         self.discovery_task = Some(cx.spawn(async move |this, cx| {
             let data = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -478,6 +517,7 @@ impl SettingsView {
                 center.update(cx, |center, _| center.hide_emails());
             }
             self.management = None;
+            self.skill_availability_editor = None;
             self.management_generation += 1;
             self.leave_mobile(cx);
             self.leave_connections(cx);
@@ -529,6 +569,10 @@ impl SettingsView {
         }
         if self.management.is_some() {
             self.close_management(window, cx);
+            return true;
+        }
+        if self.skill_availability_editor.take().is_some() {
+            cx.notify();
             return true;
         }
         if self.skill_preview.take().is_some() {

@@ -1,5 +1,6 @@
 //! Linked agents use full conversations and the normal queue/approval controls.
 use super::*;
+use gpui::Div;
 use monocode_core::{response::TransferKind, store::TeamWatch};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -13,8 +14,6 @@ pub(crate) struct Member {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub open: bool,
-    pub anchor: AnchorSlot,
     pub members: Vec<Member>,
     receiving: std::collections::HashSet<String>,
 }
@@ -120,70 +119,27 @@ impl Conversation {
         .detach();
         cx.notify();
     }
-    pub(super) fn team_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        workspace_button(
-            "conversation-team",
-            "dashboard",
-            "Add agent".into(),
-            !self.is_remote(),
-        )
-        .aria_label("Add an agent to this conversation")
-        .aria_expanded(self.team.open)
-        .child(self.team.anchor.probe())
-        .when(self.is_remote(), |d| d.opacity(0.4))
-        .on_click(cx.listener(|this, _, window, cx| {
-            if this.is_remote() {
-                return;
-            }
-            this.team.open = false;
-            this.menu = None;
-            this.monitor.open = false;
-            this.tree.open = false;
-            this.omp_tasks.open = false;
-            this.close_inspector(cx);
-            let turn = this
-                .transcript
-                .read(cx)
-                .source_rows()
-                .len()
-                .saturating_sub(1);
-            let token = Instant::now();
-            let kind = TransferKind::Team;
-            this.response_request = Some((turn, kind, token));
-            this.open_response_menu(turn, kind, token, this.team.anchor.clone(), window, cx);
-            cx.notify();
-        }))
-        .into_any_element()
-    }
-    pub(super) fn team_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.team.open {
+    pub(super) fn linked_agents(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let mut members = self
+            .team
+            .members
+            .iter()
+            .filter(|member| member.id != self.summary.id)
+            .peekable();
+        if members.peek().is_none() {
             return None;
         }
-        let weak = cx.entity().downgrade();
-        let panel = popover(
-            "conversation-team-panel",
-            Anchor::Slot(self.team.anchor.clone()),
-        )
-        .side(Side::Top)
-        .width(360.)
-        .height(400.)
-        .on_dismiss(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.team.open = false;
-                cx.notify();
-            });
-        });
-        let can_add = self.summary.has_messages
-            && self.loaded
-            && !self.settings.worktree_removed
-            && self.settings.mono.is_none()
-            && !self.is_remote();
-        let mut body = div().id("team-members").max_h(px(360.)).overflow_y_scroll()
-            .p_3().flex().flex_col().gap_2().text_size(px(12.))
-            .child(div().text_color(content(0.55)).child("Agents keep their own conversations. Reviewers start in this checkout; coordinate file edits. Results return to the lead."));
-        for member in &self.team.members {
+        let mut body = div()
+            .debug_selector(|| "linked-agents".into())
+            .border_t_1()
+            .border_color(content(0.08))
+            .pt_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_color(content(0.55)).child("Linked agents"));
+        for member in members {
             let id = member.id;
-            let current = id == self.summary.id;
             let working = member.state == "Working" || member.state == "Needs input";
             body = body.child(
                 div()
@@ -204,8 +160,7 @@ impl Conversation {
                             .px_2()
                             .py_1p5()
                             .rounded_md()
-                            .text_color(content(if current { 0.9 } else { 0.65 }))
-                            .when(current, |d| d.bg(content(0.06)))
+                            .text_color(content(0.65))
                             .hover(|d| d.bg(content(0.08)))
                             .child(provider_icon(&member.provider, 14.))
                             .child(
@@ -231,12 +186,12 @@ impl Conversation {
                                     .child(member.state.clone()),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.team.open = false;
+                                this.close_monitor(cx);
                                 cx.emit(super::monitor::OpenAgentSession(id));
                                 cx.notify();
                             })),
                     )
-                    .when(working && !current, |d| {
+                    .when(working, |d| {
                         d.child(
                             div()
                                 .id(format!("team-stop-{id}"))
@@ -254,42 +209,37 @@ impl Conversation {
                     }),
             );
         }
-        body = body.child(
-            div()
-                .id("team-add-agent")
-                .role(Role::Button)
-                .aria_label("Add agent with conversation context")
-                .px_2()
-                .py_1p5()
-                .rounded_md()
-                .text_color(content(if can_add { 0.8 } else { 0.35 }))
-                .when(can_add, |d| d.hover(|s| s.bg(content(0.08))))
-                .child("Add agent…")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if !can_add {
-                        return;
-                    }
-                    this.team.open = false;
-                    let turn = this
-                        .transcript
-                        .read(cx)
-                        .source_rows()
-                        .len()
-                        .saturating_sub(1);
-                    let token = Instant::now();
-                    this.response_request = Some((turn, TransferKind::Team, token));
-                    this.open_response_menu(
-                        turn,
-                        TransferKind::Team,
-                        token,
-                        this.team.anchor.clone(),
-                        window,
-                        cx,
-                    );
-                    cx.notify();
-                })),
-        );
-        Some(panel.child(body).into_any_element())
+        Some(body)
+    }
+
+    pub(super) fn add_agent_picker_open(&self) -> bool {
+        self.response_request
+            .is_some_and(|(_, kind, _)| kind == TransferKind::Team)
+    }
+
+    pub(super) fn add_agent_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        workspace_button("team-add-agent", "square-plus", "Add agent".into(), true)
+            .debug_selector(|| "team-add-agent".into())
+            .aria_label("Add an agent to this conversation")
+            .aria_expanded(self.add_agent_picker_open())
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.add_agent_picker_open() {
+                    this.close_response_menu(cx);
+                    window.focus(&this.input.focus_handle(cx), cx);
+                    return;
+                }
+                let turn = this
+                    .transcript
+                    .read(cx)
+                    .source_rows()
+                    .len()
+                    .saturating_sub(1);
+                let token = Instant::now();
+                let kind = TransferKind::Team;
+                this.response_request = Some((turn, kind, token));
+                this.open_response_menu(turn, kind, token, this.monitor.anchor.clone(), window, cx);
+                cx.notify();
+            }))
     }
 }
 

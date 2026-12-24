@@ -113,14 +113,7 @@ fn work_title(model: Option<&str>, elapsed_ms: Option<u64>, live: bool) -> Strin
     let Some(ms) = elapsed_ms else {
         return if live { format!("{title}…") } else { title };
     };
-    let seconds = ms.saturating_add(500).saturating_div(1000).max(1);
-    let duration = if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds % 60 == 0 {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    };
+    let duration = receipt::format_duration(ms);
     format!("{title} for {duration}")
 }
 
@@ -829,7 +822,6 @@ pub(crate) struct TranscriptView {
     model: String,
     active_provider_turn_id: Option<String>,
     started: Option<std::time::Instant>,
-    elapsed: HashMap<usize, std::time::Duration>,
     outline: outline::Outline,
     browse: navigation::Browse,
     pub(crate) list: ListState,
@@ -1100,14 +1092,17 @@ impl TranscriptView {
             _ if copied || pending => 1.,
             _ => 0.,
         };
-        let info = self
+        let (last, info) = self
             .turns
             .iter()
             .filter(|(run, _)| self.mono_group_start(**run) == turn)
             .max_by_key(|(run, _)| *run)
-            .map(|(_, info)| info.clone())
-            .unwrap_or_else(|| self.turns.get(&turn).cloned().unwrap_or_default());
-        let completed_at = info.completed_at;
+            .map(|(&run, info)| (run, info.clone()))
+            .unwrap_or_else(|| (turn, self.turns.get(&turn).cloned().unwrap_or_default()));
+        let timing = self.reply_timing(turn, last);
+        let completed_at = timing
+            .and_then(|timing| timing.completed_at)
+            .or(info.completed_at);
         let mut actions = div().flex().flex_shrink_0().items_center().gap_1();
         if output.is_empty() {
             actions = actions.child(icon("check", 14.).text_color(content(0.4)));
@@ -1210,9 +1205,15 @@ impl TranscriptView {
             .text_size(px(12.))
             .text_color(content(0.4))
             .child(actions.opacity(opacity));
-        if let Some(receipt_el) =
-            receipt::render_receipt("mono", turn, completed_at, &info, window, cx)
-        {
+        if let Some(receipt_el) = receipt::render_receipt(
+            "mono",
+            turn,
+            completed_at,
+            &info,
+            timing.map(|timing| timing.duration_ms),
+            window,
+            cx,
+        ) {
             row = row.child(receipt_el);
         }
         row.into_any_element()
@@ -2070,17 +2071,12 @@ impl TranscriptView {
                                         .child(format!("Not sent · {error}")),
                                 )
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "mono-pending-retry-{retry}"
-                                        )))
-                                        .role(Role::Button)
-                                        .rounded(px(4.))
-                                        .px_1()
-                                        .py(px(2.))
-                                        .text_color(content(0.7))
-                                        .hover(|s| s.bg(content(0.08)))
-                                        .child("Retry")
+                                    chip_button(
+                                        SharedString::from(format!("mono-pending-retry-{retry}")),
+                                        Some("refresh-cw"),
+                                        "Retry",
+                                        Chip::Quiet,
+                                    )
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.emit(MonoResponseAction::Queue {
                                                 id: retry.clone(),
@@ -2089,17 +2085,12 @@ impl TranscriptView {
                                         })),
                                 )
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "mono-pending-discard-{discard}"
-                                        )))
-                                        .role(Role::Button)
-                                        .rounded(px(4.))
-                                        .px_1()
-                                        .py(px(2.))
-                                        .text_color(content(0.7))
-                                        .hover(|s| s.bg(content(0.08)))
-                                        .child("Discard")
+                                    chip_button(
+                                        SharedString::from(format!("mono-pending-discard-{discard}")),
+                                        None,
+                                        "Discard",
+                                        Chip::Danger,
+                                    )
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.emit(MonoResponseAction::Queue {
                                                 id: discard.clone(),
@@ -2224,12 +2215,16 @@ impl TranscriptView {
         let saved = self.note_feedback.get(&turn).is_some_and(|r| r.is_ok());
         let pending = self.note_pending.contains(&turn);
         let info = self.turns.get(&turn).cloned().unwrap_or_default();
-        let completed_at = info.completed_at.or_else(|| {
-            rows.iter()
-                .rev()
-                .filter(|row| row.role == "assistant")
-                .find_map(|row| row.sent_at)
-        });
+        let timing = self.reply_timing(turn, turn);
+        let completed_at = timing
+            .and_then(|timing| timing.completed_at)
+            .or(info.completed_at)
+            .or_else(|| {
+                rows.iter()
+                    .rev()
+                    .filter(|row| row.role == "assistant")
+                    .find_map(|row| row.sent_at)
+            });
         // Reserve the full icon strip before the sibling clock is laid out.
         // Intrinsic flex measurement otherwise reports only its widest button.
         let strip_width =
@@ -2395,9 +2390,15 @@ impl TranscriptView {
             .line_height(px(16.))
             .text_color(content(0.4))
             .child(actions);
-        if let Some(receipt_el) =
-            receipt::render_receipt("chat", turn, completed_at, &info, window, cx)
-        {
+        if let Some(receipt_el) = receipt::render_receipt(
+            "chat",
+            turn,
+            completed_at,
+            &info,
+            timing.map(|timing| timing.duration_ms),
+            window,
+            cx,
+        ) {
             row = row.child(receipt_el);
         }
         if let Some(Err(error)) = self.note_feedback.get(&turn) {
@@ -2574,7 +2575,6 @@ impl TranscriptView {
             model: "Codex".into(),
             active_provider_turn_id: None,
             started: None,
-            elapsed: HashMap::new(),
             outline: outline::Outline::default(),
             browse: navigation::Browse::default(),
             list: {
@@ -2717,17 +2717,15 @@ impl TranscriptView {
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn()
             {
-                self.elapsed.insert(turn, started.elapsed());
+                let duration_ms = started.elapsed().as_millis() as u64;
                 let completed_at = monocode_core::time::now_ms();
-                let started_at =
-                    Some(completed_at.saturating_sub(started.elapsed().as_millis() as u64));
                 let info = self.turns.entry(turn).or_default();
                 info.provider = self.provider.clone();
                 info.model = self.model.clone();
-                info.started_at = started_at;
-                info.duration_ms = started.elapsed().as_millis() as u64;
+                info.started_at = Some(completed_at.saturating_sub(duration_ms));
+                info.duration_ms = duration_ms;
                 info.duration_known = true;
-                info.completed_at = started_at.and_then(|at| at.checked_add(info.duration_ms));
+                info.completed_at = Some(completed_at);
             }
         }
         if !streaming && self.mono && self.visible && !cx.reduce_motion() {
@@ -2861,11 +2859,13 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) {
         let mut submitted = monocode_core::transcript::Transcript::default();
-        submitted.begin(if settings.internal_message {
-            "mono-system"
-        } else {
-            "user"
-        });
+        submitted.begin(
+            if settings.internal_message || settings.turn_intent.is_continuation() {
+                "mono-system"
+            } else {
+                "user"
+            },
+        );
         submitted.rows[0].sent_at = settings
             .mono_sent_at
             .or_else(|| {
@@ -3259,9 +3259,7 @@ impl TranscriptView {
         let activity = if self.mono {
             phases::Phases::default()
         } else {
-            phases::collect_separate_thinking(&self.source, source_start, self.streaming, |at| {
-                self.omp_thinking(at)
-            })
+            phases::collect(&self.source, source_start, self.streaming)
         };
         let mut at = source_start;
         let mut turn = 0;
@@ -4999,27 +4997,24 @@ impl TranscriptView {
                 let live = self.streaming
                     && message_start >= self.live_start
                     && self.source[message_start..].iter().all(|r| !r.is_prompt());
-                let elapsed = if live {
-                    self.started.map(|at| at.elapsed())
-                } else {
-                    self.elapsed.get(&turn).copied().or_else(|| {
-                        self.turns
-                            .get(&turn)
-                            .filter(|info| info.has_duration())
-                            .map(|info| std::time::Duration::from_millis(info.duration_ms))
-                    })
-                };
-                let model = self
-                    .turns
-                    .get(&turn)
+                let info = self.turns.get(&turn);
+                let elapsed = self
+                    .reply_timing(turn, turn)
+                    .map(|timing| timing.duration_ms)
+                    .or_else(|| {
+                        if live {
+                            self.started
+                                .map(|started| started.elapsed().as_millis() as u64)
+                        } else {
+                            info.filter(|info| info.has_duration())
+                                .map(|info| info.duration_ms)
+                        }
+                    });
+                let model = info
                     .map(|info| info.model.trim())
                     .filter(|model| !model.is_empty())
                     .or_else(|| live.then_some(self.model.as_str()));
-                let title = work_title(
-                    model,
-                    elapsed.map(|duration| duration.as_millis() as u64),
-                    live,
-                );
+                let title = work_title(model, elapsed, live);
                 let open = self
                     .work_folds
                     .get(&turn)
@@ -5034,9 +5029,7 @@ impl TranscriptView {
                 } else {
                     title.clone()
                 };
-                let provider: SharedString = self
-                    .turns
-                    .get(&turn)
+                let provider: SharedString = info
                     .map(|info| info.provider.as_str())
                     .filter(|provider| !provider.is_empty())
                     .unwrap_or(self.provider.as_str())
@@ -5908,27 +5901,8 @@ impl TranscriptView {
         self.show_jump = false;
         cx.notify();
     }
-    fn omp_thinking(&self, at: usize) -> bool {
-        if self
-            .source
-            .get(at)
-            .is_none_or(|row| row.role != "reasoning")
-        {
-            return false;
-        }
-        let provider = self.source[..=at]
-            .iter()
-            .rposition(Row::is_prompt)
-            .and_then(|turn| self.turns.get(&turn))
-            .map(|info| info.provider.as_str())
-            .filter(|provider| !provider.is_empty())
-            .unwrap_or(&self.provider);
-        matches!(provider, "omp" | "freebuff" | "claude-web" | "qwen-web")
-    }
     fn thinking_open(&self, at: usize) -> bool {
-        // Full reasoning prose is readable by default. The same disclosure
-        // control folds it; other providers retain their existing default.
-        self.expanded.contains(&at) != self.omp_thinking(at)
+        self.expanded.contains(&at)
     }
 
     fn toggle(&mut self, start: usize, cx: &mut Context<Self>) {
@@ -6037,21 +6011,6 @@ impl Render for TranscriptView {
             .track_focus(self.selection_focus.as_ref().unwrap())
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::open_link_menu))
-            .on_action(
-                cx.listener(|this, action: &crate::web_links::Open, window, cx| {
-                    if action.cwd.is_none() {
-                        if let Some(cwd) = &this.file_link_base {
-                            let mut scoped = action.clone();
-                            scoped.cwd = Some(cwd.clone());
-                            window.dispatch_action(Box::new(scoped), cx);
-                        } else {
-                            cx.propagate();
-                        }
-                    } else {
-                        cx.propagate();
-                    }
-                }),
-            )
             .capture_any_mouse_down(cx.listener(
                 |this, event: &gpui::MouseDownEvent, window, cx| {
                     if event.button == gpui::MouseButton::Right && this.links.open.is_none() {
@@ -6588,14 +6547,14 @@ mod scroll_tests {
     fn saved_work_line_uses_turn_provenance_and_never_invents_legacy_model_or_duration() {
         assert_eq!(
             work_title(Some("Saved Model"), Some(9500), false),
-            "Saved Model worked for 10s"
+            "Saved Model worked for 9.5s"
         );
         assert_eq!(work_title(None, Some(60000), false), "Worked for 1m");
         assert_eq!(work_title(None, None, false), "Worked");
         assert_eq!(work_title(Some(""), None, false), "Worked");
         assert_eq!(
             work_title(Some("Saved Model"), Some(0), false),
-            "Saved Model worked for 1s"
+            "Saved Model worked for 0ms"
         );
         assert_eq!(
             work_title(Some("Live Model"), None, true),
@@ -6626,6 +6585,69 @@ mod scroll_tests {
     }
 
     #[gpui::test]
+    fn saved_steer_replies_each_render_a_duration(cx: &mut TestAppContext) {
+        use monocode_core::agent::TurnInfo;
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = TranscriptView::new();
+                    let mut steer = row("user", "Here is the screenshot");
+                    steer.sent_at = Some(103_000);
+                    let mut reply = row("assistant", "All checks passed");
+                    reply.sent_at = Some(117_000);
+                    view.set_turns(HashMap::from([
+                        (
+                            1,
+                            TurnInfo {
+                                started_at: Some(100_000),
+                                completed_at: Some(120_000),
+                                duration_ms: 20_000,
+                                duration_known: true,
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            3,
+                            TurnInfo {
+                                joined_turn: Some(1),
+                                ..Default::default()
+                            },
+                        ),
+                    ]));
+                    view.restore_history(
+                        vec![
+                            row("user", "Check this"),
+                            row("assistant", "Checking"),
+                            steer,
+                            reply,
+                        ],
+                        cx,
+                    );
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-receipt-1-1").is_some());
+        assert!(visual.debug_bounds("chat-receipt-3-1").is_some());
+        window
+            .update(visual, |view, _, _| {
+                let first = view.reply_timing(1, 1).unwrap();
+                assert_eq!(first.duration_ms, 3_000);
+                assert_eq!(first.completed_at, Some(103_000));
+                let second = view.reply_timing(3, 3).unwrap();
+                assert_eq!(second.duration_ms, 17_000);
+                assert_eq!(second.completed_at, Some(120_000));
+                assert_eq!(view.turns[&1].duration_ms, 20_000);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn fresh_follow_ups_keep_provider_metrics_and_timing_on_the_original_turn(
         cx: &mut TestAppContext,
     ) {
@@ -6639,10 +6661,20 @@ mod scroll_tests {
                 cx,
             );
             view.record_provider_turn("provider-turn".into());
-            view.patch(
-                2,
-                vec![row("user", "Also this"), row("assistant", "Done")],
-                cx,
+            let now = monocode_core::time::now_ms();
+            view.started = Some(Instant::now() - std::time::Duration::from_secs(20));
+            let mut steer = row("user", "Also this");
+            steer.sent_at = Some(now - 17_000);
+            view.patch(2, vec![steer, row("assistant", "Done")], cx);
+            let first = view.reply_timing(1, 1).unwrap();
+            assert!(first.duration_ms.abs_diff(3_000) < 250);
+            assert_eq!(first.completed_at, Some(now - 17_000));
+            assert!(
+                view.reply_timing(3, 3)
+                    .unwrap()
+                    .duration_ms
+                    .abs_diff(17_000)
+                    < 250
             );
             view.metrics(monocode_core::agent::TurnMetrics {
                 output_tokens: 20,
@@ -6658,6 +6690,11 @@ mod scroll_tests {
             assert!(view.turns[&1].has_duration());
             assert!(view.turns[&1].completed_at.is_some());
             assert_eq!(view.turns[&3].model, "Chosen Model");
+            assert_eq!(
+                view.reply_timing(1, 1).unwrap().duration_ms
+                    + view.reply_timing(3, 3).unwrap().duration_ms,
+                view.turns[&1].duration_ms
+            );
             assert!(
                 !view.turns[&3].has_duration(),
                 "a steer has provenance but no separate run duration"

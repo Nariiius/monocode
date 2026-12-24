@@ -112,9 +112,7 @@ impl Section {
                 "Provider accounts, agent CLIs MonoCode can drive, and the model new sessions start with."
             }
             Section::Mcp => "Find MCP servers across providers and manage their connections.",
-            Section::Skills => {
-                "Discover and manage file skills from project, personal, and harness folders."
-            }
+            Section::Skills => "Manage skill availability by project and provider.",
             Section::Monos => "The resident agent beside your tabs, and which projects have one.",
             Section::Inbox => {
                 "Manage Inbox services and notification preferences for each project."

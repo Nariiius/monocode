@@ -45,6 +45,7 @@ impl Shell {
         if self.workspace.reviews.get(&id)?.chat_hidden {
             return None;
         }
+        self.review_zoom.remove(&id);
         let pane = self.take_review_pane(id, cx)?;
         self.workspace.swap_session(id, pane);
         self.workspace.open(id);
@@ -114,6 +115,7 @@ impl Shell {
         self.navigation_revision += 1;
         self.leave_app_views(cx);
         self.close_preview(cx);
+        self.reveal_pane_in_tab(id, cx);
         self.workspace.open(id);
         self.workspace
             .project_focus

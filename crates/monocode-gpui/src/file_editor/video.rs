@@ -59,6 +59,31 @@ impl Video {
             host.clip.setHidden(true);
         }
     }
+    pub(super) fn is_native_focused(&self, window: &gpui::Window) -> bool {
+        let host = self.host.borrow();
+        let Some(host) = host.as_ref() else {
+            return false;
+        };
+        if host.clip.isHidden() {
+            return false;
+        }
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return false;
+        };
+        let parent = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
+        parent
+            .window()
+            .and_then(|native_window| native_window.firstResponder())
+            .and_then(|responder| {
+                responder
+                    .downcast_ref::<NSView>()
+                    .map(|v| v.isDescendantOf(&host.clip))
+            })
+            .unwrap_or(false)
+    }
     pub(super) fn metadata(&self) -> Option<(u32, u32, f64, bool)> {
         let host = self.host.borrow();
         let host = host.as_ref()?;

@@ -114,6 +114,31 @@ pub(crate) fn pane_header(id: &'static str, label: &'static str) -> Stateful<gpu
         .text_color(content(0.85))
 }
 
+pub(crate) fn folder_scope(git: &ProjectGit, cx: &App) -> Option<AnyElement> {
+    let path = git.panel_folder(cx)?;
+    let label = monocode_core::files::display_path(path, Some(git.project()));
+    Some(
+        div()
+            .id("git-folder-scope")
+            .debug_selector(|| "git-folder-scope".into())
+            .aria_label(SharedString::from(path.to_owned()))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .min_w_0()
+            .gap_1p5()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(stroke())
+            .text_size(px(11.))
+            .text_color(content(0.55))
+            .child(icon("folder-01", 13.))
+            .child(div().min_w_0().truncate().child(label))
+            .into_any_element(),
+    )
+}
+
 /// GitChangesPanel's `IconAction`: a 20px square, ink at 55%.
 pub(crate) fn icon_action(
     id: impl Into<gpui::ElementId>,

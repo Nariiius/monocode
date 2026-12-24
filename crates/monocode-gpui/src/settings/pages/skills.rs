@@ -2,155 +2,144 @@ use crate::{
     settings::{
         SettingsView,
         management::Target,
-        widgets::{icon_action, note, page_header, secondary_button},
+        skill_availability::AvailabilityEditor,
+        widgets::{icon_action, note, page_header, primary_button, secondary_button},
     },
     theme::*,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Focusable, Role, SharedString, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Focusable, PathPromptOptions, Role, SharedString, div,
+    prelude::*, px,
 };
+use monocode_core::skills::GLOBAL_SCOPE;
+use std::path::PathBuf;
+
 impl SettingsView {
-    fn skill_create_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let e = self.management.as_ref().expect("open skill form");
-        let name = e.name.clone();
-        let busy = e.busy;
-        let scope = e.scope.clone();
-        let error = e.error.clone();
+    fn choose_skill_folder(&mut self, cx: &mut Context<Self>) {
+        if self.skill_installing || self.management.as_ref().is_some_and(|editor| editor.busy) {
+            return;
+        }
+        self.skill_installing = true;
+        self.skill_install_error = None;
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a skill folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = prompt.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.skill_installing = false;
+                if this.section == crate::settings::Section::Skills {
+                    match chosen {
+                        Ok(Ok(Some(paths))) => {
+                            if let Some(path) = paths.into_iter().next() {
+                                this.open_management(Target::Skill(Some(path)), window, cx);
+                            }
+                        }
+                        Ok(Err(error)) => this.skill_install_error = Some(error.to_string()),
+                        _ => {}
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn skill_create_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let editor = self.management.as_ref().expect("open skill form");
+        let Target::Skill(source) = &editor.target else {
+            unreachable!("skill form requires a skill target");
+        };
+        let name = editor.name.clone();
+        let busy = editor.busy;
         let raw = name.read(cx).content.to_string();
-        let valid =
-            monocode_core::skills::is_valid_skill_name(&monocode_core::skills::slug_name(&raw));
-        let project = !self.selected_project.is_empty() && self.selected_project != "~";
-        name.update(cx, |i, _| i.set_read_only(busy));
+        let valid_name = source.is_some()
+            || monocode_core::skills::is_valid_skill_name(&monocode_core::skills::slug_name(&raw));
+        let valid = valid_name && editor.skill_availability.valid();
+        let submit = if busy {
+            "Saving…"
+        } else if source.is_some() {
+            "Import skill"
+        } else {
+            "Create skill"
+        };
+        name.update(cx, |input, _| input.set_read_only(busy));
         div()
-            .px(px(10.))
-            .py_2()
-            .child(
-                div()
-                    .mb_2()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(content(0.5))
-                    .child("Create an editable SKILL.md."),
-            )
-            .child(
-                div()
-                    .mb_2()
-                    .px_2()
-                    .py(px(6.))
-                    .rounded_md()
-                    .bg(content(0.1))
-                    .child(name),
-            )
-            .child(
-                div().mb_2().flex().gap_1().children(
-                    [
-                        ("project", "Project", ".agents/skills"),
-                        ("user", "Personal", "~/.agents/skills"),
-                    ]
-                    .into_iter()
-                    .map(|(value, label, hint)| {
-                        let disabled = busy || (value == "project" && !project);
-                        div()
-                            .id(value)
-                            .role(Role::Button)
-                            .aria_label(label)
-                            .flex_1()
-                            .min_w_0()
-                            .rounded_md()
-                            .px_2()
-                            .py(px(6.))
-                            .bg(content(if scope == value { 0.16 } else { 0.1 }))
-                            .when(disabled, |d| d.opacity(0.4))
-                            .text_color(content(if scope == value { 1. } else { 0.7 }))
-                            .child(div().text_size(px(12.)).line_height(px(16.)).child(label))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(10.))
-                                    .line_height(px(14.))
-                                    .text_color(content(0.4))
-                                    .child(hint),
-                            )
-                            .when(!disabled, |d| {
-                                d.cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(e) = &mut this.management {
-                                            e.scope = value.into();
-                                        }
-                                        cx.notify();
-                                    }))
-                            })
-                    }),
-                ),
-            )
-            .when_some(error, |d, error| {
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_size(px(13.)).child(if source.is_some() {
+                "Import skill"
+            } else {
+                "New skill"
+            }))
+            .when_some(source.as_ref(), |d, path| {
+                d.child(note(path.display().to_string()))
+            })
+            .when(source.is_none(), |d| {
                 d.child(
                     div()
-                        .mb_2()
-                        .text_size(px(12.))
-                        .text_color(content(0.7))
-                        .child(error),
+                        .px_2()
+                        .py(px(6.))
+                        .rounded_md()
+                        .bg(content(0.1))
+                        .child(name),
                 )
             })
-            .when(!raw.trim().is_empty() && !valid, |d| {
-                d.child(
-                    div()
-                        .mb_2()
-                        .text_size(px(12.))
-                        .text_color(content(0.5))
-                        .child("Use lowercase letters, numbers, and hyphens."),
-                )
+            .child(self.skill_scope_fields(
+                &editor.skill_availability,
+                false,
+                busy,
+                |this| {
+                    this.management
+                        .as_mut()
+                        .map(|editor| &mut editor.skill_availability)
+                },
+                cx,
+            ))
+            .when_some(editor.error.clone(), |d, error| d.child(note(error)))
+            .when(!raw.trim().is_empty() && !valid_name, |d| {
+                d.child(note(
+                    "Use a name with up to 64 lowercase letters, numbers, or hyphens.",
+                ))
             })
             .child(
                 div()
                     .flex()
-                    .justify_end()
                     .items_center()
-                    .gap_1()
+                    .justify_end()
+                    .gap_2()
                     .child(
-                        div()
-                            .id("cancel-skill")
-                            .role(Role::Button)
-                            .aria_label("Cancel")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(content(0.5))
-                            .when(busy, |d| d.opacity(0.4))
+                        secondary_button("cancel-skill", "Cancel", false, busy)
+                            .child("Cancel")
                             .when(!busy, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_management(window, cx)
-                                    }))
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_management(window, cx)
+                                }))
                             }),
                     )
                     .child(
-                        div()
-                            .id("create-skill")
-                            .role(Role::Button)
-                            .aria_label("Create skill")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(content(0.2))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(content(1.))
-                            .when(busy || !valid, |d| d.opacity(0.4))
+                        primary_button("create-skill", submit, busy || !valid)
+                            .child(submit)
                             .when(!busy && valid, |d| {
-                                d.cursor_pointer().on_click(
-                                    cx.listener(|this, _, _, cx| this.submit_management(cx)),
-                                )
-                            })
-                            .child(if busy { "Creating…" } else { "Create" }),
+                                d.on_click(cx.listener(|this, _, _, cx| this.submit_management(cx)))
+                            }),
                     ),
             )
             .into_any_element()
     }
-    fn preview_skill(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+
+    pub(in crate::settings) fn preview_skill(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.skill_availability_editor = None;
         self.skill_preview = Some(path.clone());
         self.skill_preview_text = None;
         self.skill_documents.clear();
@@ -183,13 +172,32 @@ impl SettingsView {
             .discovery
             .skills
             .iter()
+            .filter(|skill| {
+                let path = skill.path.to_string_lossy();
+                let rule = self.skill_rule(skill);
+                let project =
+                    skill.scope == "project" || rule.is_some_and(|rule| rule.projects.is_some());
+                let provider = rule.is_some_and(|rule| rule.providers.is_some());
+                match self.skill_scope_filter.as_str() {
+                    "global" => skill.availability.is_ok() && !project && !provider,
+                    "project" => project,
+                    "provider" => provider,
+                    "disabled" => self
+                        .prefs
+                        .disabled_skill_paths
+                        .iter()
+                        .any(|key| key == &*path),
+                    _ => true,
+                }
+            })
             .filter(|s| {
                 format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {}",
                     s.name,
                     s.description,
                     s.path.display(),
-                    s.provider
+                    s.provider,
+                    s.scope
                 )
                 .to_lowercase()
                 .contains(&query)
@@ -199,7 +207,7 @@ impl SettingsView {
         let adding = self
             .management
             .as_ref()
-            .is_some_and(|e| matches!(e.target, Target::Skill));
+            .is_some_and(|e| matches!(e.target, Target::Skill(_)));
         let busy = self.management.as_ref().is_some_and(|e| e.busy);
         let preview_open = self
             .skill_preview
@@ -217,7 +225,7 @@ impl SettingsView {
             .map(|d| if preview_open { d.px_4() } else { d.px_8() })
             .child(page_header(
                 "Skills",
-                "Discover and manage file skills from project, personal, and harness folders.",
+                "Choose which projects and providers can use each skill.",
             ))
             .child(
                 div()
@@ -287,6 +295,55 @@ impl SettingsView {
                             ),
                     )
                     .child(
+                        self.select(
+                            "skill-scope-filter",
+                            "Filter by availability",
+                            &self.skill_scope_filter,
+                            [
+                                ("all", "All skills"),
+                                ("global", "All projects and providers"),
+                                ("project", "Limited by project"),
+                                ("provider", "Limited by provider"),
+                                ("disabled", "Disabled"),
+                            ]
+                            .into_iter()
+                            .map(|(key, label)| (key.into(), label.into(), None))
+                            .collect(),
+                            None,
+                            cx,
+                            |this, filter, cx| {
+                                this.skill_scope_filter = filter;
+                                cx.notify();
+                            },
+                        ),
+                    )
+                    .when(!self.ctx.projects.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(content(0.55))
+                                        .child("Project files from"),
+                                )
+                                .child(self.project_picker(cx)),
+                        )
+                    })
+                    .child(
+                        secondary_button(
+                            "import-skill",
+                            "Import skill folder",
+                            false,
+                            busy || self.skill_installing,
+                        )
+                        .debug_selector(|| "settings-import-skill".into())
+                        .child("Import folder")
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_skill_folder(cx))),
+                    )
+                    .child(
                         secondary_button(
                             "add-skill",
                             if adding {
@@ -303,15 +360,18 @@ impl SettingsView {
                             if this
                                 .management
                                 .as_ref()
-                                .is_some_and(|e| matches!(e.target, Target::Skill))
+                                .is_some_and(|e| matches!(e.target, Target::Skill(_)))
                             {
                                 this.close_management(window, cx);
                             } else {
-                                this.open_management(Target::Skill, window, cx);
+                                this.open_management(Target::Skill(None), window, cx);
                             }
                         })),
                     ),
             );
+        if let Some(error) = &self.skill_install_error {
+            list = list.child(note(error.clone()));
+        }
         if adding {
             list = list.child(
                 div()
@@ -354,13 +414,35 @@ impl SettingsView {
                 let path = skill.path.clone();
                 let skill_path = path.display().to_string();
                 let enabled = !self.prefs.disabled_skill_paths.contains(&skill_path);
+                let global = skill.scope == GLOBAL_SCOPE;
+                let install = path.parent().map(PathBuf::from);
                 let preview = path.clone();
                 let copy = path.clone();
                 let reveal = path.clone();
+                let edit = path.clone();
                 let name = skill.name.clone();
+                let availability = path.clone();
+                let rule = self.skill_rule(&skill);
+                let scope_label =
+                    match (skill.scope.as_str(), rule.and_then(|r| r.projects.as_ref())) {
+                        ("project", _) => "This project".to_owned(),
+                        (_, Some(projects)) if projects.len() == 1 => "1 project".into(),
+                        (_, Some(projects)) => format!("{} projects", projects.len()),
+                        (GLOBAL_SCOPE, _) if skill.availability.is_err() => {
+                            "Availability error".into()
+                        }
+                        _ => "All projects".into(),
+                    };
+                let provider_label = match rule.and_then(|r| r.providers.as_ref()) {
+                    Some(ids) if ids.len() == 1 => monocode_core::provider::Kind::parse(&ids[0])
+                        .map_or_else(|| ids[0].clone(), |kind| kind.label().to_owned()),
+                    Some(ids) => format!("{} providers", ids.len()),
+                    None => "All providers".into(),
+                };
                 rows.push(
                     div()
                         .id(SharedString::from(format!("settings-skill-{ix}")))
+                        .debug_selector(move || format!("settings-skill-{ix}"))
                         .when(!enabled, |d| d.opacity(0.5))
                         .when(self.skill_preview.as_ref() == Some(&path), |d| {
                             d.bg(content(0.05))
@@ -401,13 +483,7 @@ impl SettingsView {
                                         .py(px(2.))
                                         .text_size(px(10.))
                                         .text_color(content(0.6))
-                                        .child(if skill.scope == "user" {
-                                            "PERSONAL"
-                                        } else if skill.scope == "builtin" {
-                                            "MONOCODE"
-                                        } else {
-                                            "PROJECT"
-                                        }),
+                                        .child(scope_label),
                                 )
                                 .child(
                                     div()
@@ -417,11 +493,11 @@ impl SettingsView {
                                         .text_right()
                                         .text_size(px(11.))
                                         .text_color(content(0.4))
-                                        .child(skill.provider),
+                                        .child(provider_label),
                                 )
                                 .child(self.toggle(
                                     "include-skill",
-                                    format!("Include {} in MonoCode catalog", skill.name),
+                                    format!("Enable {} in Monocode", skill.name),
                                     enabled,
                                     false,
                                     cx,
@@ -452,6 +528,50 @@ impl SettingsView {
                                 .items_center()
                                 .gap_1()
                                 .child(
+                                    secondary_button(
+                                        "skill-availability",
+                                        format!("Edit availability for {name}"),
+                                        false,
+                                        busy || adding,
+                                    )
+                                    .py(px(1.))
+                                    .text_size(px(11.))
+                                    .child("Availability")
+                                    .debug_selector(|| "skill-availability-action".into())
+                                    .when(
+                                        !busy && !adding,
+                                        |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(skill) = this
+                                                    .discovery
+                                                    .skills
+                                                    .iter()
+                                                    .find(|skill| skill.path == availability)
+                                                else {
+                                                    return;
+                                                };
+                                                let rule = this
+                                                    .skill_rule(skill)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                let library = skill.scope == GLOBAL_SCOPE;
+                                                let error =
+                                                    skill.availability.as_ref().err().cloned();
+                                                this.preview_skill(availability.clone(), cx);
+                                                this.skill_availability_editor =
+                                                    Some(AvailabilityEditor {
+                                                        path: availability.clone(),
+                                                        rule,
+                                                        library,
+                                                        busy: false,
+                                                        error,
+                                                    });
+                                                cx.notify();
+                                            }))
+                                        },
+                                    ),
+                                )
+                                .child(
                                     div()
                                         .min_w_0()
                                         .flex_1()
@@ -460,6 +580,28 @@ impl SettingsView {
                                         .text_color(content(0.35))
                                         .child(path.display().to_string()),
                                 )
+                                .when_some(install.filter(|_| !global), |d, source| {
+                                    d.child(
+                                        icon_action(
+                                            "add-skill-to-library",
+                                            format!("Add {name} to library"),
+                                            "folder-add",
+                                            20.,
+                                            12.,
+                                            0.4,
+                                            busy,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_management(
+                                                    Target::Skill(Some(source.clone())),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(
                                     icon_action(
                                         "skill-preview",
@@ -499,6 +641,27 @@ impl SettingsView {
                                 )
                                 .child(
                                     icon_action(
+                                        "skill-edit",
+                                        format!("Edit {name}"),
+                                        "pencil-edit",
+                                        20.,
+                                        12.,
+                                        0.4,
+                                        false,
+                                    )
+                                    .debug_selector(|| "skill-edit-action".into())
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_management(
+                                                Target::EditFile(edit.clone()),
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_action(
                                         "skill-reveal",
                                         format!("Reveal {name} in file explorer"),
                                         "folder-open",
@@ -523,8 +686,14 @@ impl SettingsView {
                     .children(rows),
             );
         }
-        list = list.child(div().pt_3().text_size(px(12.)).line_height(px(16.)).text_color(content(0.4))
-            .child("Hidden skills stay on disk but leave MonoCode's picker. Provider-managed skills and commands are unchanged."));
+        list = list.child(
+            div()
+                .pt_3()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(content(0.4))
+                .child("The / picker shows enabled skills available to the current project and provider."),
+        );
         let surface = self.skill_surface.clone();
         let view = cx.weak_entity();
         let mut layout = div()
@@ -574,6 +743,10 @@ impl SettingsView {
             .and_then(|p| self.discovery.skills.iter().find(|s| &s.path == p))
             .cloned()
         {
+            let availability = self
+                .skill_availability_editor
+                .as_ref()
+                .filter(|editor| editor.path == skill.path);
             let source = self
                 .prefs
                 .skill_source_paths
@@ -638,6 +811,8 @@ impl SettingsView {
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.skill_preview = None;
+                                        this.skill_availability_editor = None;
+                                        this.select_open = None;
                                         window.focus(
                                             &this.skill_filter.read(cx).focus_handle(cx),
                                             cx,
@@ -655,23 +830,27 @@ impl SettingsView {
                             .flex_shrink_0()
                             .border_b_1()
                             .border_color(content(0.1))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(content(0.5))
-                                    .child(skill.path.display().to_string()),
-                            )
-                            .child(
-                                div()
-                                    .mt_3()
-                                    .flex()
-                                    .justify_end()
-                                    .child(self.skill_mode_toggle(source, cx)),
-                            ),
+                            .when(availability.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(px(16.))
+                                        .text_color(content(0.5))
+                                        .child(skill.path.display().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .mt_3()
+                                        .flex()
+                                        .justify_end()
+                                        .child(self.skill_mode_toggle(source, cx)),
+                                )
+                            }),
                     )
                     .child(div().min_w_0().min_h_0().flex_1().child(
-                        if let Some(Err(error)) = &self.skill_preview_text {
+                        if let Some(editor) = availability {
+                            self.skill_availability_form(editor, skill.scope == "project", cx)
+                        } else if let Some(Err(error)) = &self.skill_preview_text {
                             div()
                                 .px_4()
                                 .py_5()

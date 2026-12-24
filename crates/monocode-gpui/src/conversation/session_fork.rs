@@ -218,7 +218,7 @@ mod tests {
     use monocode_core::{store::Store, transcript::Transcript};
     use std::sync::Mutex;
     #[gpui::test]
-    fn visible_fork_button_creates_a_child_and_preserves_the_source_draft(
+    fn whole_session_fork_creates_a_child_and_preserves_the_source_draft(
         cx: &mut gpui::TestAppContext,
     ) {
         let mut store = Store::open(Path::new(":memory:")).unwrap();
@@ -246,13 +246,10 @@ mod tests {
                 chat.input
                     .update(cx, |input, cx| input.set_text("keep this draft".into(), cx));
                 assert!(chat.can_duplicate(cx));
-                cx.notify();
+                chat.duplicate_session(ForkBoundary::Whole, cx);
             })
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.refresh().unwrap();
-        let fork = visual.debug_bounds("composer-fork-session").unwrap();
-        visual.simulate_click(fork.center(), Default::default());
         visual.run_until_parked();
         window
             .update(visual, |chat, _, cx| {

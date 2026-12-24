@@ -8,7 +8,7 @@ use objc2::{
     runtime::ProtocolObject,
 };
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSView, NSWindowOrderingMode};
+use objc2_app_kit::{NSEventModifierFlags, NSView, NSWindowOrderingMode};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSObject, NSObjectProtocol};
 #[cfg(target_os = "macos")]
@@ -67,7 +67,8 @@ define_class!(
                     || url.to_string().starts_with("http://"))
             {
                 let url = url.to_string();
-                self.ivars().clone().update(|cx| cx.open_url(&url));
+                let external = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command);
+                self.ivars().clone().update(|cx| crate::web_links::request_active(&url, external, cx));
             }
             let allowed = url.is_none_or(|url| {
                 let s = url.to_string();

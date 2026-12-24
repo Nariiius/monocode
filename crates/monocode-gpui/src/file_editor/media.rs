@@ -212,6 +212,24 @@ impl MediaPreview {
     pub(super) fn same_video(&self, size: u64, modified: Option<std::time::SystemTime>) -> bool {
         self.image.is_none() && self.size == size && self.modified == modified
     }
+    pub(super) fn has_native_view(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.video.is_some() && !self.failed {
+            return true;
+        }
+        false
+    }
+    pub(super) fn is_native_focused(&self, window: &Window) -> bool {
+        #[cfg(target_os = "macos")]
+        if !self.failed
+            && let Some(video) = &self.video
+        {
+            return video.is_native_focused(window);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
+        false
+    }
     pub(super) fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
         #[cfg(target_os = "macos")]

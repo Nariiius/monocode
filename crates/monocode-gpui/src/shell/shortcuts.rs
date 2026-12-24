@@ -53,7 +53,7 @@ pub(super) fn install(owner: WeakEntity<Shell>, window: &Window, cx: &mut App) -
     let window_id = window.window_handle().window_id();
     let forwarding = Rc::new(Forwarding::default());
     #[cfg(target_os = "macos")]
-    let native = macos::NativeKeys::new(window, forwarding.clone());
+    let native = macos::NativeKeys::new(window, forwarding.clone(), owner.clone(), cx.to_async());
     let pending = RefCell::new(Vec::<Keystroke>::new());
     let keys = cx.intercept_keystrokes(move |event, window, cx| {
         if window.window_handle().window_id() != window_id {

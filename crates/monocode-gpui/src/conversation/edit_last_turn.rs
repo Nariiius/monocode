@@ -44,6 +44,7 @@ impl Prepared {
 #[derive(Default)]
 pub(super) struct State {
     active: bool,
+    retry: bool,
     prepared: Option<Prepared>,
     original_draft: Option<(String, Vec<PathBuf>)>,
     /// A confirmed provider mutation followed by a storage conflict requires a
@@ -61,15 +62,45 @@ impl Conversation {
     /// Retry uses the same transactional provider rewind as message replacement.
     /// It resubmits the original prompt and attachments, never an inferred continuation.
     pub(super) fn retry_failed_submission(&mut self, cx: &mut Context<Self>) {
-        if !self.has_native_rewind() {
-            self.status = "This provider does not support backend retry (history rewind).".into();
-            cx.notify();
-            return;
-        }
         let rows = self.transcript.read(cx).source_rows().to_vec();
         let Some(start) = rows.iter().rposition(|row| row.first && row.role == "user") else {
             return;
         };
+        if !self.has_native_rewind() {
+            let history = self.transcript.read(cx).history_rows();
+            if !self.transcript.read(cx).history_complete() {
+                self.status = "Load older history before retrying with copied context.".into();
+                cx.notify();
+                return;
+            }
+            let user_index = history
+                .iter()
+                .filter(|r| r.first && r.role == "user")
+                .count()
+                .saturating_sub(1);
+            let result = locked(&self.store).and_then(|store| {
+                store.prepare_session_fork(self.summary.id, ForkBoundary::BeforeUser { user_index })
+            });
+            match result {
+                Ok(snapshot) => {
+                    let prepared = Prepared::Copied(Box::new(snapshot));
+                    let prompt = prepared.prompt().to_owned();
+                    self.editing_last_turn.retry = true;
+                    self.editing_last_turn.original_draft = Some((
+                        self.input.read(cx).content.to_string(),
+                        std::mem::take(&mut self.attachments),
+                    ));
+                    self.attachments = prepared.attachments().to_vec();
+                    self.editing_last_turn.prepared = Some(prepared);
+                    self.input
+                        .update(cx, |input, cx| input.set_text(prompt, cx));
+                    self.submit_edited(cx);
+                }
+                Err(error) => self.status = format!("Could not prepare retry: {error}"),
+            }
+            cx.notify();
+            return;
+        }
         let turn_id = self
             .settings
             .turns
@@ -83,7 +114,11 @@ impl Conversation {
             Ok(edit) if edit.start == start => {
                 let prompt = edit.prompt.clone();
                 let attachments = edit.attachments.clone();
-                self.editing_last_turn.original_draft = Some((String::new(), Vec::new()));
+                self.editing_last_turn.retry = true;
+                self.editing_last_turn.original_draft = Some((
+                    self.input.read(cx).content.to_string(),
+                    std::mem::take(&mut self.attachments),
+                ));
                 self.editing_last_turn.prepared = Some(Prepared::Native(Box::new(edit)));
                 self.input
                     .update(cx, |input, cx| input.set_text(prompt, cx));
@@ -106,6 +141,7 @@ impl Conversation {
         if self.editing_last_turn.prepared.take().is_none() {
             return false;
         }
+        self.editing_last_turn.retry = false;
         self.restore_edit_draft(cx);
         self.status = "Ready".into();
         self.run_history_actions(cx);
@@ -137,8 +173,14 @@ impl Conversation {
         at: usize,
         cx: &mut Context<Self>,
     ) {
+        let retry = std::mem::take(&mut self.editing_last_turn.retry);
         if self.input.read(cx).content.as_str() == prompt && self.attachments == attachments {
+            let previous = self.settings.turn_intent;
+            if retry {
+                self.settings.turn_intent = monocode_core::agent::TurnIntent::Retry;
+            }
             self.send(cx);
+            self.settings.turn_intent = previous;
             // A late account/worktree change can reject Send after it takes
             // the composer. Retain that replacement instead of losing it when
             // restoring the draft displaced by Edit.
@@ -286,6 +328,7 @@ impl Conversation {
             cx.notify();
             return;
         }
+        self.editing_last_turn.retry = false;
         let work = match self.prepare_edit_work(turn, cx) {
             Ok(work) => work,
             Err(error) => {
@@ -525,6 +568,9 @@ impl Conversation {
         };
         self.attach_account(cx);
         let mut settings = self.settings.clone();
+        if self.editing_last_turn.retry {
+            settings.turn_intent = monocode_core::agent::TurnIntent::Retry;
+        }
         settings.rewind_target = Some(provider::RewindTarget {
             user_index: edit.rows[..edit.start]
                 .iter()

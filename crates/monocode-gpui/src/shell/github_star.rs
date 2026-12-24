@@ -79,7 +79,7 @@ impl Shell {
                 } else {
                     // Starring through `gh` failed; let them do it on the web.
                     this.github_star.phase = Phase::Visible;
-                    cx.open_url(github_star::REPOSITORY_URL);
+                    crate::web_links::request_active(github_star::REPOSITORY_URL, false, cx);
                 }
                 cx.notify();
             });

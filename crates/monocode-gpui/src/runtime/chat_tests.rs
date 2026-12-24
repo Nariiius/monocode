@@ -237,12 +237,12 @@ for line in sys.stdin:
         assert_eq!(received.contains("browser help"), injected);
         assert_eq!(received.contains("computer-use help"), injected);
         if prompt.contains("browser") {
-            assert!(received.contains("explicitly grant Agent control"));
+            assert!(received.contains("approve or reject in the app"));
             assert!(
                 received.contains(
                     monocode_core::browser::project_directory(
                         &fixture.0,
-                        fixture.0.to_str().unwrap()
+                        fixture.0.to_str().unwrap(),
                     )
                     .to_str()
                     .unwrap()

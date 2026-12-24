@@ -799,7 +799,7 @@ impl Automations {
                             editor.draft.session_folder_id.clear();
                             editor
                                 .completion
-                                .update(cx, |completion, cx| completion.set_cwd(path, cx));
+                                .update(cx, |completion, cx| completion.set_cwd(path, path, cx));
                             editor.dirty = true;
                         }
                         this.load_folders(cx);
@@ -837,8 +837,9 @@ impl Automations {
                     }
                     if let Some(e) = &mut this.editor {
                         e.draft.cwd = path;
-                        e.completion
-                            .update(cx, |completion, cx| completion.set_cwd(&e.draft.cwd, cx));
+                        e.completion.update(cx, |completion, cx| {
+                            completion.set_cwd(&e.draft.cwd, &e.draft.cwd, cx)
+                        });
                         e.draft.session_folder_id.clear();
                         e.dirty = true;
                     }

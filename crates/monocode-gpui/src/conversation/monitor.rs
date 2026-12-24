@@ -16,19 +16,38 @@ impl EventEmitter<OpenAgentSession> for Conversation {}
 impl Conversation {
     pub(super) fn monitor_button(&self, cx: &mut Context<Self>) -> AnyElement {
         workspace_button("live-agent-monitor", "dashboard", "Agents".into(), true)
-            .aria_label("Monitor main agent and subagents")
+            .debug_selector(|| "live-agent-monitor".into())
+            .aria_label("Conversation agents")
             .aria_expanded(self.monitor.open)
             .child(self.monitor.anchor.probe())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.monitor.open = !this.monitor.open;
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.monitor.open {
+                    if this.add_agent_picker_open() {
+                        window.focus(&this.input.focus_handle(cx), cx);
+                    }
+                    this.close_monitor(cx);
+                    return;
+                }
+                this.monitor.open = true;
                 this.menu = None;
+                if this.response_menu.is_some() {
+                    this.close_response_menu(cx);
+                }
                 this.omp_tasks.open = false;
                 this.tree.open = false;
-                this.team.open = false;
                 this.close_inspector(cx);
                 cx.notify();
             }))
             .into_any_element()
+    }
+    pub(super) fn close_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.monitor.open {
+            self.monitor.open = false;
+            if self.add_agent_picker_open() {
+                self.close_response_menu(cx);
+            }
+            cx.notify();
+        }
     }
     fn inspect_agent(&mut self, run: AgentRun, cx: &mut Context<Self>) {
         let ids: Vec<_> = run
@@ -187,14 +206,22 @@ impl Conversation {
         .side(Side::Top)
         .width(400.)
         .height(480.)
-        .on_dismiss(move |_, cx| {
+        .allow_outside_press()
+        .on_dismiss(move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                this.monitor.open = false;
-                cx.notify();
+                if this.add_agent_picker_open() {
+                    window.focus(&this.input.focus_handle(cx), cx);
+                }
+                this.close_monitor(cx);
             });
         });
+        let picker = self
+            .response_menu
+            .as_ref()
+            .filter(|_| self.add_agent_picker_open());
         let mut body = div()
             .id("agent-monitor-content")
+            .debug_selector(|| "agent-monitor-content".into())
             .role(Role::Group)
             .aria_label("Live agents")
             .size_full()
@@ -211,14 +238,35 @@ impl Conversation {
                     .items_center()
                     .gap_2()
                     .child(provider_icon(&self.summary.provider, 16.))
-                    .child(div().flex_1().child("Main agent"))
-                    .child(self.status.clone()),
+                    .child(div().flex_shrink_0().child("Main agent"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.status.clone()),
+                    )
+                    .when(!self.is_remote(), |d| d.child(self.add_agent_button(cx))),
             )
             .child(div().text_color(content(0.5)).child(format!(
                 "{} · {}",
                 self.model_label(),
                 self.settings.account.id
             )))
+            .when_some(picker, |d, picker| {
+                d.child(
+                    div()
+                        .debug_selector(|| "inline-agent-picker".into())
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .max_h(px(320.))
+                        .border_t_1()
+                        .border_color(content(0.08))
+                        .pt_2()
+                        .child(picker.menu.clone()),
+                )
+            })
             .when_some(thinking, |d, text| {
                 d.child(self.monitor_thinking_block("main".into(), text, cx))
             });
@@ -312,6 +360,7 @@ impl Conversation {
                 }
                 body = body.child(card);
             }
+            body = body.children(self.linked_agents(cx));
         }
         body = body
             .when(self.monitor.loading, |d| {

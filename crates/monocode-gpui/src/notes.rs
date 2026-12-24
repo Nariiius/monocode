@@ -1146,12 +1146,8 @@ impl gpui::Render for Notes {
                         .text_color(gpui::rgb(0xf87171))
                         .child(div().flex_1().child(error))
                         .child(
-                            div()
-                                .id("retry-note-save")
-                                .role(Role::Button)
+                            chip_button("retry-note-save", Some("refresh-cw"), "Retry", Chip::Danger)
                                 .aria_label("Retry saving note")
-                                .underline()
-                                .child("Retry")
                                 .on_click(cx.listener(|this, _, _, cx| this.flush(cx))),
                         ),
                 )

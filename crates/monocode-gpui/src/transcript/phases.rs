@@ -1,4 +1,4 @@
-//! Tool activity phases, with separate thinking for full-prose harnesses.
+//! Shared transcript phases for tools and reported thinking.
 use monocode_core::{
     tool::{ToolCall, ToolState, tasks::Panel},
     transcript::Row,
@@ -28,17 +28,6 @@ impl Phases {
 }
 
 pub(crate) fn collect(rows: &[Row], from: usize, streaming: bool) -> Phases {
-    collect_separate_thinking(rows, from, streaming, |_| false)
-}
-
-/// Some harnesses report full thinking prose rather than short summaries. Keep
-/// those disclosures between tool phases, instead of hiding them inside one.
-pub(crate) fn collect_separate_thinking(
-    rows: &[Row],
-    from: usize,
-    streaming: bool,
-    separate: impl Fn(usize) -> bool,
-) -> Phases {
     let mut result = Phases::default();
     let mut members = Vec::new();
     let mut calls = Vec::new();
@@ -76,12 +65,7 @@ pub(crate) fn collect_separate_thinking(
         if matches!(role, "reasoning" | "assistant") && !readable {
             result.hidden.insert(at);
         } else if role == "reasoning" {
-            if separate(at) {
-                flush(at, &mut members, &mut calls, &mut result);
-                leading = false;
-            } else {
-                members.push(at);
-            }
+            members.push(at);
         } else if role == "tool"
             && let Ok(mut call) = serde_json::from_str::<ToolCall>(&rows[at].text)
         {
@@ -159,41 +143,6 @@ mod tests {
             "tool",
             &serde_json::to_string(&ToolCall::new("read", "Read")).unwrap(),
         )
-    }
-    #[test]
-    fn separate_thinking_preserves_prose_between_independent_tool_groups() {
-        let rows = [
-            row("user", "Check"),
-            row("reasoning", "First reported thought"),
-            row("assistant", "I will inspect this."),
-            tool(),
-            tool(),
-            row("reasoning", "The files show a mismatch."),
-            tool(),
-            row("assistant", "Fixed."),
-        ];
-        let phases = collect_separate_thinking(&rows, 0, false, |at| rows[at].role == "reasoning");
-        for at in [1, 5] {
-            assert!(!phases.hidden.contains(&at));
-            assert!(
-                phases.at(at).is_none(),
-                "thinking is not nested in tool activity"
-            );
-        }
-        let first = phases.at(3).unwrap();
-        assert_eq!(
-            (first.start, first.end, first.steps, first.calls.len()),
-            (3, 5, 2, 2)
-        );
-        assert_eq!(phases.at(4).unwrap().start, 3);
-        let next = phases.at(6).unwrap();
-        assert_eq!(
-            (next.start, next.end, next.steps, next.calls.len()),
-            (6, 7, 1, 1)
-        );
-        let suffix = collect_separate_thinking(&rows, 5, true, |_| true);
-        assert!(suffix.at(5).is_none());
-        assert_eq!(suffix.at(6).unwrap().start, 6);
     }
     #[test]
     fn empty_thoughts_are_invisible_and_do_not_split_calls() {

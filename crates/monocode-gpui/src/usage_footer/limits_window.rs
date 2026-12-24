@@ -1,7 +1,7 @@
 //! Provider usage limits as a title tab, like the usage dashboard. It lists only
 //! providers the user has signed in to or has recorded usage for.
 use super::*;
-use crate::limits_dashboard::local_usage;
+use crate::limits_dashboard::has_usage;
 use monocode_core::usage_history::{Ledger, ProviderUsage, UsageFilter, UsagePeriod};
 
 /// The provider, account and model the tab starts on.
@@ -122,12 +122,9 @@ impl ProviderLimitsView {
                 if kind == selected || kind == self.origin.kind {
                     return true;
                 }
-                let local = local_usage(&self.ledger, kind);
-                local.requests > 0
-                    || local.tokens > 0
+                has_usage(&self.ledger, kind)
                     || center.is_some_and(|center| {
-                        !center.book.list(kind).is_empty()
-                            || center.identities.keys().any(|(known, _)| *known == kind)
+                        center.identities.keys().any(|(known, _)| *known == kind)
                             || center
                                 .usage
                                 .iter()

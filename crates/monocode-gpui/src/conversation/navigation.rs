@@ -180,42 +180,45 @@ impl Conversation {
             ),
             ("browse-next", "Next", "Next message (Down / J)", true, 1),
             ("browse-copy", "Copy", "Copy selected message (C)", true, 2),
-            (
-                "browse-recall",
-                "Recall",
-                "Recall selected user prompt (requires an empty draft)",
-                user && !draft,
-                3,
-            ),
+            // One Edit button. It rewrites the message in place when the history
+            // allows it, and otherwise copies the text into an empty draft
+            // (the R key always recalls without touching history).
             (
                 "browse-edit",
                 "Edit",
-                if native {
+                if edit && native {
                     "Edit selected message; sending replaces it and later turns (Enter / E)"
-                } else {
+                } else if edit {
                     "Edit selected message; sending creates a branch with copied context (Enter / E)"
+                } else {
+                    "Copy this prompt into your draft (R). Needs an empty draft"
                 },
-                edit,
-                4,
+                edit || (user && !draft),
+                3,
             ),
             (
                 "browse-fork",
-                "Fork",
-                "Fork from selected user prompt",
+                "Fork from here",
+                "Start a new session from this prompt",
                 user && self.can_duplicate(cx) && self.transcript.read(cx).history_complete(),
-                5,
+                4,
             ),
-            ("browse-return", "Return", "Return to your draft", true, 6),
+            ("browse-return", "Return", "Return to your draft", true, 5),
         ];
         Some(
             div()
                 .id("chat-browse-hint")
-                .w_full()
+                .mx_2()
+                .mb(px(6.))
                 .min_w_0()
                 .role(Role::Group)
                 .aria_label("Browse conversation")
-                .px_4()
-                .py_1()
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(content(0.08))
+                .bg(content(0.03))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -231,11 +234,10 @@ impl Conversation {
                                 "chevron-down",
                                 "response-copy",
                                 "pencil",
-                                "pencil",
                                 "git-branch-2",
                                 "x",
                             ][action];
-                            composer_button(id, glyph, label.into(), enabled)
+                            workspace_button(id, glyph, label.into(), enabled)
                                 .debug_selector(move || id.into())
                                 .role(Role::Button)
                                 .aria_label(description)
@@ -253,9 +255,8 @@ impl Conversation {
                                         0 => this.browse(-1, false, window, cx),
                                         1 => this.browse(1, false, window, cx),
                                         2 => this.copy_browse(cx),
-                                        3 => this.recall_browse(false, window, cx),
-                                        4 => this.recall_browse(true, window, cx),
-                                        5 => this.fork_browse(cx),
+                                        3 => this.recall_browse(edit, window, cx),
+                                        4 => this.fork_browse(cx),
                                         _ => this.exit_browse(window, cx),
                                     }
                                 }))
@@ -732,14 +733,10 @@ mod tests {
             })
             .unwrap();
         visual.refresh().unwrap();
-        let recall = visual.debug_bounds("browse-recall").unwrap();
-        visual.simulate_click(recall.center(), Default::default());
-        window
-            .update(visual, |chat, _, cx| {
-                assert!(chat.transcript.read(cx).browsing());
-                assert_eq!(chat.input.read(cx).content.as_str(), "unsent draft");
-            })
-            .unwrap();
+        assert!(
+            visual.debug_bounds("browse-recall").is_none(),
+            "Recall is folded into Edit; the R key still recalls"
+        );
         visual.refresh().unwrap();
         let previous = visual.debug_bounds("browse-previous").unwrap();
         visual.simulate_click(previous.center(), Default::default());

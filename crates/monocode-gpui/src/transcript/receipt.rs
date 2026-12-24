@@ -2,13 +2,87 @@ use crate::theme::content;
 use gpui::{AnyElement, div, prelude::*, px};
 use monocode_core::agent::TurnInfo;
 
+#[derive(Clone, Copy)]
+pub(super) struct ReplyTiming {
+    pub duration_ms: u64,
+    pub completed_at: Option<u64>,
+}
+
+impl super::TranscriptView {
+    /// Each displayed reply covers the time from its prompt to the next steer
+    /// or to completion. A group of replies can share one measured provider run.
+    pub(super) fn reply_timing(&self, first: usize, last: usize) -> Option<ReplyTiming> {
+        let root = self
+            .turns
+            .get(&last)?
+            .joined_turn
+            .filter(|&root| root < last)
+            .unwrap_or(last);
+        let info = self.turns.get(&root)?;
+        let active = self.started.filter(|_| {
+            self.streaming && root >= self.live_start && self.active_turn() == Some(root)
+        });
+        let elapsed = active
+            .map(|started| started.elapsed().as_millis() as u64)
+            .or_else(|| info.has_duration().then_some(info.duration_ms))?;
+        let completed_at = if active.is_some() {
+            Some(monocode_core::time::now_ms())
+        } else {
+            info.completed_at
+                .or_else(|| info.started_at.and_then(|at| at.checked_add(elapsed)))
+        };
+        let started_at = if active.is_some() {
+            completed_at.and_then(|at| at.checked_sub(elapsed))
+        } else {
+            info.started_at
+                .or_else(|| completed_at.and_then(|at| at.checked_sub(elapsed)))
+        };
+        let run = started_at.zip(completed_at);
+        let steer_sent_at = |prompt: usize| {
+            let (start, end) = run?;
+            self.source
+                .get(prompt)?
+                .sent_at
+                .filter(|at| (start..=end).contains(at))
+        };
+        let next_steer = self.source.get(last..).and_then(|rows| {
+            let prompt = last + rows.iter().position(|row| row.is_prompt())?;
+            let next = prompt
+                + self.source[prompt..]
+                    .iter()
+                    .take_while(|row| row.is_prompt())
+                    .count();
+            if self.turns.get(&next)?.joined_turn == Some(root) {
+                steer_sent_at(prompt)
+            } else {
+                None
+            }
+        });
+        if first <= root && next_steer.is_none() {
+            return Some(ReplyTiming {
+                duration_ms: elapsed,
+                completed_at,
+            });
+        }
+        let start = if first <= root {
+            started_at?
+        } else {
+            steer_sent_at(self.prompt_start(first))?
+        };
+        let end = next_steer.or(completed_at)?;
+        Some(ReplyTiming {
+            duration_ms: end.checked_sub(start)?,
+            completed_at: Some(end),
+        })
+    }
+}
+
 /// Format a duration in milliseconds into a compact, human-readable string.
 pub fn format_duration(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
-    } else if ms < 10_000 {
-        let s = ms as f64 / 1000.0;
-        format!("{s:.1}s")
+    } else if ms < 10_000 && !ms.is_multiple_of(1000) {
+        format!("{:.1}s", ms as f64 / 1000.0)
     } else if ms < 60_000 {
         let s = (ms as f64 / 1000.0).round();
         format!("{s:.0}s")
@@ -49,13 +123,17 @@ fn local_date(
 }
 
 /// Only measured values, in the compact order requested for each reply.
-pub fn receipt_items(completed_at: Option<u64>, info: &TurnInfo) -> Vec<String> {
+fn receipt_items(
+    completed_at: Option<u64>,
+    info: &TurnInfo,
+    elapsed_ms: Option<u64>,
+) -> Vec<String> {
     let mut items = Vec::new();
     if let Some(date) = local_date(completed_at, info) {
         items.push(date.format("%H:%M").to_string());
     }
-    if info.has_duration() {
-        items.push(format_duration(info.duration_ms));
+    if let Some(ms) = elapsed_ms.or_else(|| info.has_duration().then_some(info.duration_ms)) {
+        items.push(format_duration(ms));
     }
     if let Some(metrics) = &info.metrics {
         let tokens = monocode_core::context::format_tokens;
@@ -80,17 +158,23 @@ pub fn receipt_items(completed_at: Option<u64>, info: &TurnInfo) -> Vec<String> 
     items
 }
 
-fn receipt_details(completed_at: Option<u64>, info: &TurnInfo) -> Option<String> {
+fn receipt_details(
+    completed_at: Option<u64>,
+    info: &TurnInfo,
+    elapsed_ms: Option<u64>,
+) -> Option<String> {
     let mut details = Vec::new();
     if let Some(date) = local_date(completed_at, info) {
         details.push(date.format("%Y-%m-%d %H:%M:%S %Z (UTC%:z)").to_string());
     }
-    if info.has_duration() {
-        details.push(format!(
-            "Turn time: {} ({} ms)",
-            format_duration(info.duration_ms),
-            info.duration_ms
-        ));
+    if let Some(ms) = elapsed_ms.or_else(|| info.has_duration().then_some(info.duration_ms)) {
+        details.push(format!("Reply time: {} ({ms} ms)", format_duration(ms),));
+        if info.has_duration() && ms != info.duration_ms {
+            details.push(format!(
+                "Full provider run: {}",
+                format_duration(info.duration_ms)
+            ));
+        }
     }
     if let Some(m) = info.metrics {
         for (label, count) in [
@@ -148,14 +232,15 @@ pub fn render_receipt(
     turn: usize,
     completed_at: Option<u64>,
     info: &TurnInfo,
+    elapsed_ms: Option<u64>,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> Option<AnyElement> {
-    let items = receipt_items(completed_at, info);
+    let items = receipt_items(completed_at, info, elapsed_ms);
     if items.is_empty() {
         return None;
     }
-    let details = receipt_details(completed_at, info).unwrap_or_default();
+    let details = receipt_details(completed_at, info, elapsed_ms).unwrap_or_default();
     Some(
         div()
             .flex()
@@ -166,15 +251,13 @@ pub fn render_receipt(
             .line_height(px(16.))
             .children(items.into_iter().enumerate().map(|(index, item)| {
                 let details = details.clone();
-                crate::theme::hover_surface(
-                    gpui::SharedString::from(format!("{scope}-receipt-{turn}-{index}")),
-                    window,
-                    cx,
-                )
-                .px(px(3.))
-                .flex_shrink_0()
-                .child(item)
-                .tooltip(move |_, cx| cx.new(|_| ReceiptTooltip(details.clone())).into())
+                let id = format!("{scope}-receipt-{turn}-{index}");
+                crate::theme::hover_surface(gpui::SharedString::from(id.clone()), window, cx)
+                    .debug_selector(move || id)
+                    .px(px(3.))
+                    .flex_shrink_0()
+                    .child(item)
+                    .tooltip(move |_, cx| cx.new(|_| ReceiptTooltip(details.clone())).into())
             }))
             .into_any_element(),
     )
@@ -217,7 +300,7 @@ mod tests {
     #[test]
     fn empty_turn_info_produces_no_fake_metrics() {
         let info = TurnInfo::default();
-        let items = receipt_items(None, &info);
+        let items = receipt_items(None, &info, None);
         assert!(
             items.is_empty(),
             "Empty TurnInfo must produce no receipt items"
@@ -236,12 +319,13 @@ mod tests {
                 output_tokens: 300,
                 cache_read_tokens: 800,
                 cache_write_tokens: 200,
+                kiro_credits: None,
                 cache_hit_percent: Some(75.0),
                 other_tokens: 0,
             }),
             ..Default::default()
         };
-        let items = receipt_items(None, &info);
+        let items = receipt_items(None, &info, None);
         assert_eq!(
             items,
             vec![
@@ -261,11 +345,11 @@ mod tests {
             completed_at: Some(1_700_000_000_000),
             ..Default::default()
         };
-        let items = receipt_items(None, &info);
+        let items = receipt_items(None, &info, None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].len(), 5);
         assert_eq!(&items[0][2..3], ":");
-        let detail = receipt_details(None, &info).unwrap();
+        let detail = receipt_details(None, &info, None).unwrap();
         assert!(detail.contains("2023-11-"));
         assert!(detail.contains("UTC"));
         assert!(
@@ -274,7 +358,7 @@ mod tests {
                 .chars()
                 .any(|ch| matches!(ch, '*' | '·' | '•'))
         );
-        assert!(receipt_items(Some(u64::MAX), &TurnInfo::default()).is_empty());
+        assert!(receipt_items(Some(u64::MAX), &TurnInfo::default(), None).is_empty());
     }
 
     #[test]
@@ -288,12 +372,15 @@ mod tests {
                 cache_read_tokens: 25,
                 cache_write_tokens: 10,
                 other_tokens: 5,
+                kiro_credits: None,
                 cache_hit_percent: Some(50.0),
             }),
             ..Default::default()
         };
-        let detail = receipt_details(None, &info).unwrap();
+        let detail = receipt_details(None, &info, Some(250)).unwrap();
         for value in [
+            "Reply time: 250ms",
+            "Full provider run: 1s",
             "Input tokens: 100",
             "Output tokens: 50",
             "Cache read: 25",

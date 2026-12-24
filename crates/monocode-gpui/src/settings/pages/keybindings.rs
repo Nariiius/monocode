@@ -266,6 +266,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         fixed: false,
     },
     Binding {
+        command: "Pane: Maximize",
+        keys: "⌘⇧Enter",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
         command: "Pane: Focus Left",
         keys: "⌘⌥←",
         when: "Always",
@@ -371,6 +377,7 @@ pub(crate) fn shortcut_label(shortcut: &str) -> String {
             }
             .into(),
             "space" => "Space".into(),
+            "enter" => "Enter".into(),
             "up" => "↑".into(),
             "down" => "↓".into(),
             "left" => "←".into(),
@@ -668,6 +675,7 @@ fn default_shortcuts(row: &Binding) -> Vec<String> {
         .replace('↓', "down")
         .replace('←', "left")
         .replace('→', "right")
+        .replace('↵', "enter")
         .replace('+', "=")
         .to_lowercase();
     let chords = if shortcut.contains('…') {

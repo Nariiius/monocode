@@ -589,7 +589,7 @@ impl Terminal {
     }
     /// A click that pressed and released on the same link, without
     /// dragging out a selection, opens it as the web build's xterm does.
-    fn mouse_up(&mut self, event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_selection();
         let Some(link) = self.pressed_link.take() else {
             return;
@@ -601,7 +601,7 @@ impl Terminal {
             .as_ref()
             .is_some_and(|selection| !selection.is_empty());
         if !selected && self.link_at(event.position).as_ref() == Some(&link) {
-            cx.open_url(&link.uri);
+            crate::web_links::request(&link.uri, crate::web_links::system_modifier(event.modifiers), window, cx);
         }
     }
     fn stop_selection(&mut self) {
@@ -1045,9 +1045,9 @@ impl Element for Grid {
             }
         });
         let terminal = self.terminal.downgrade();
-        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
-                let _ = terminal.update(cx, |terminal, cx| terminal.mouse_up(event, cx));
+                let _ = terminal.update(cx, |terminal, cx| terminal.mouse_up(event, window, cx));
             }
         });
         if let Some(hitbox) = &painted.link_hitbox {

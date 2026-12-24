@@ -15,13 +15,13 @@ use gpui::{
     AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, KeyDownEvent, ListAlignment, ListState,
     MouseButton, MouseDownEvent, Point, PromptLevel, Role, SharedString, StyleRefinement,
-    Subscription, Window, actions, div, list, prelude::*, px, rgb,
+    Subscription, Task, Window, actions, div, list, prelude::*, px, rgb,
 };
 use monocode_core::files::{self, DirEntry, NameIssueKind, Severity};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MOD: &str = if cfg!(target_os = "macos") {
@@ -86,6 +86,7 @@ actions!(
         Collapse,
         Activate,
         OpenSelected,
+        ParentFolder,
         Rename,
         Delete,
         ClearCut,
@@ -114,7 +115,8 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("right", Expand, c),
         KeyBinding::new("left", Collapse, c),
         KeyBinding::new("enter", Activate, c),
-        KeyBinding::new("cmd-down", OpenSelected, c),
+        KeyBinding::new(&format!("{m}-down"), OpenSelected, c),
+        KeyBinding::new("alt-up", ParentFolder, c),
         KeyBinding::new("f2", Rename, c),
         KeyBinding::new("delete", Delete, c),
         KeyBinding::new("backspace", Delete, c),
@@ -186,6 +188,7 @@ struct Saved {
 
 pub(crate) struct Explorer {
     git: Entity<ProjectGit>,
+    project: String,
     cwd: String,
     enabled: bool,
     show_excluded: bool,
@@ -196,6 +199,9 @@ pub(crate) struct Explorer {
     /// listCachedDir: the last listing of each folder, or its error.
     dirs: HashMap<String, Result<Vec<DirEntry>, String>>,
     reading: HashSet<String>,
+    reread: HashSet<String>,
+    listing_generation: u64,
+    watcher: Option<Task<()>>,
     naming: Option<NameMode>,
     name_input: Entity<Input>,
     name_attempted: bool,
@@ -223,7 +229,10 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub(crate) struct OpenFile(pub String);
+pub(crate) struct OpenFile {
+    pub cwd: String,
+    pub path: String,
+}
 impl EventEmitter<OpenFile> for Explorer {}
 /// Shared file-action toast state. Name validation remains local to its field.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,6 +289,7 @@ impl Explorer {
         ];
         Self {
             git,
+            project: String::new(),
             cwd: String::new(),
             enabled: false,
             show_excluded: false,
@@ -288,6 +298,9 @@ impl Explorer {
             saved: HashMap::new(),
             dirs: HashMap::new(),
             reading: HashSet::new(),
+            reread: HashSet::new(),
+            listing_generation: 0,
+            watcher: None,
             naming: None,
             name_input,
             name_attempted: false,
@@ -315,13 +328,15 @@ impl Explorer {
         }
     }
     pub(crate) fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let was = self.enabled;
+        let changed = self.enabled != enabled;
         self.enabled = enabled;
         if enabled {
-            self.sync_project(cx);
-            if !was {
+            if !self.sync_project(cx) && changed {
+                self.start_watcher(cx);
                 self.refresh_loaded(cx);
             }
+        } else if changed {
+            self.watcher = None;
         }
         if let Some(search) = &self.search {
             search.update(cx, |search, cx| search.set_active(enabled, cx));
@@ -373,17 +388,48 @@ impl Explorer {
             self.refresh_loaded(cx);
         }
     }
-    fn git_changed(&mut self, cx: &mut Context<Self>) {
-        if self.enabled {
-            if !self.sync_project(cx) {
-                self.refresh_loaded(cx);
+    fn start_watcher(&mut self, cx: &mut Context<Self>) {
+        self.watcher = None;
+        if !self.enabled || !self.available() {
+            return;
+        }
+        let root = PathBuf::from(&self.cwd);
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::fs_watch::watch_explorer(root) });
+        self.watcher = Some(cx.spawn(async move |this, cx| {
+            if let Some((_watch, changes)) = work.await {
+                // Close the gap between the initial listing and watch setup.
+                if this.update(cx, |this, cx| this.refresh_loaded(cx)).is_err() {
+                    return;
+                }
+                while changes.recv().await.is_ok() {
+                    if this.update(cx, |this, cx| this.refresh_loaded(cx)).is_err() {
+                        return;
+                    }
+                }
             }
-        } else if self.git.read(cx).root != self.cwd {
-            // Keep the hidden tree intact; rebuild it when Files is shown.
+            // Remote or unavailable local watchers still update while visible.
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                if this.update(cx, |this, cx| this.refresh_loaded(cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    fn git_changed(&mut self, cx: &mut Context<Self>) {
+        if self.enabled && !self.sync_project(cx) {
+            self.refresh_loaded(cx);
         }
     }
     fn sync_project(&mut self, cx: &mut Context<Self>) -> bool {
-        let root = self.git.read(cx).root.clone();
+        let git = self.git.read(cx);
+        let root = git.panel(cx).root.clone();
+        if git.project() != self.project {
+            self.project = git.project().to_owned();
+            self.clip = None;
+        }
         if root == self.cwd {
             return false;
         }
@@ -397,6 +443,9 @@ impl Explorer {
             );
         }
         self.cwd = root.clone();
+        self.listing_generation += 1;
+        self.reading.clear();
+        self.reread.clear();
         if let Some(search) = &self.search {
             search.update(cx, |search, cx| search.set_root(root.clone(), cx));
         }
@@ -406,22 +455,50 @@ impl Explorer {
         });
         self.expanded = saved.expanded;
         self.selected = saved.selected;
+        self.typeahead = Default::default();
         self.naming = None;
-        self.clip = None;
         self.menu = None;
+        self.drag_over = None;
         self.set_operation_error(None, cx);
         self.list.scroll_to(gpui::ListOffset::default());
-        self.read_dir(root, cx);
+        self.start_watcher(cx);
+        self.refresh_loaded(cx);
         self.rebuild(cx);
         true
+    }
+    fn open_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        if path == self.cwd || !self.available() || self.name_busy {
+            return;
+        }
+        self.git
+            .update(cx, |git, cx| git.set_panel_folder(path, cx));
+        self.sync_project(cx);
+    }
+    fn open_parent(&mut self, cx: &mut Context<Self>) {
+        if self.cwd != self.project {
+            let parent = parent_of(&self.cwd);
+            let folder = self.cwd.clone();
+            self.open_folder(parent, cx);
+            if self.cwd != folder {
+                self.select(folder, cx);
+            }
+        }
+    }
+    fn open_file(&self, path: String, cx: &mut Context<Self>) {
+        cx.emit(OpenFile {
+            cwd: self.cwd.clone(),
+            path,
+        });
     }
     fn available(&self) -> bool {
         !self.cwd.is_empty() && self.cwd != "~"
     }
     fn read_dir(&mut self, path: String, cx: &mut Context<Self>) {
         if !self.reading.insert(path.clone()) {
+            self.reread.insert(path);
             return;
         }
+        let generation = self.listing_generation;
         let dir = PathBuf::from(&path);
         let work = cx
             .background_executor()
@@ -429,10 +506,16 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                if this.listing_generation != generation {
+                    return;
+                }
                 this.reading.remove(&path);
                 if this.dirs.get(&path) != Some(&result) {
-                    this.dirs.insert(path, result);
+                    this.dirs.insert(path.clone(), result);
                     this.rebuild(cx);
+                }
+                if this.reread.remove(&path) {
+                    this.read_dir(path, cx);
                 }
             });
         })
@@ -440,15 +523,26 @@ impl Explorer {
     }
     /// Rereads every folder shown, keeping the current rows meanwhile.
     fn refresh_loaded(&mut self, cx: &mut Context<Self>) {
-        let mut shown: Vec<String> = self
+        if !self.available() {
+            return;
+        }
+        let root = Path::new(&self.cwd);
+        let shown: Vec<String> = self
             .expanded
             .iter()
-            .filter(|p| *p == &self.cwd || self.dirs.contains_key(&parent_of(p)))
+            .filter(|path| {
+                let path = Path::new(path);
+                path != root
+                    && path.starts_with(root)
+                    && path
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|parent| *parent != root)
+                        .all(|parent| self.expanded.contains(parent.to_str().unwrap_or_default()))
+            })
             .cloned()
             .collect();
-        if !shown.contains(&self.cwd) {
-            shown.push(self.cwd.clone());
-        }
+        self.read_dir(self.cwd.clone(), cx);
         for path in shown {
             self.read_dir(path, cx);
         }
@@ -626,9 +720,7 @@ impl Explorer {
     fn toggle(&mut self, path: &str, cx: &mut Context<Self>) {
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_owned());
-            if !self.dirs.contains_key(path) {
-                self.read_dir(path.to_owned(), cx);
-            }
+            self.refresh_loaded(cx);
         }
         self.rebuild(cx);
     }
@@ -1043,7 +1135,7 @@ impl Explorer {
                 && (paste_parent == c.path || paste_parent.starts_with(&format!("{}/", c.path)))
         });
         let root = target.root;
-        let items: Vec<MenuItem> = vec![
+        let mut items: Vec<MenuItem> = vec![
             MenuAction::new("new-file", "New File").into(),
             MenuAction::new("new-folder", "New Folder").into(),
             MenuItem::Separator,
@@ -1078,8 +1170,20 @@ impl Explorer {
                 .danger()
                 .into(),
             MenuItem::Separator,
+            MenuAction::new("open-in-default-app", "Open in Default App")
+                .disabled(files::remote::is_remote(Path::new(&target.path)))
+                .into(),
             MenuAction::new("reveal", REVEAL_LABEL).into(),
         ];
+        if target.is_dir && !root {
+            items.splice(
+                0..0,
+                [
+                    MenuAction::new("open-folder", "Open Folder").into(),
+                    MenuItem::Separator,
+                ],
+            );
+        }
         self.menu = None;
         let menu = cx.new(|cx| Menu::new("File actions", items, window, cx));
         let events = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, window, cx| {
@@ -1107,6 +1211,10 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         match id {
+            "open-folder" => {
+                window.focus(&self.focus, cx);
+                self.open_folder(target.path, cx);
+            }
             "new-file" => self.start_create(false, Some(target.path), window, cx),
             "new-folder" => self.start_create(true, Some(target.path), window, cx),
             "cut" | "copy" if !target.root => {
@@ -1125,6 +1233,13 @@ impl Explorer {
             )),
             "rename" => self.start_rename(target.path, window, cx),
             "delete" => self.delete(target.path, window, cx),
+            "open-in-default-app" => self.run(
+                move || files::open_path_with_default_app(Path::new(&target.path)).map(|_| None),
+                Vec::new(),
+                None,
+                window,
+                cx,
+            ),
             "reveal" => self.reveal(target.path, window, cx),
             _ => {}
         }
@@ -1173,12 +1288,16 @@ impl Explorer {
         let is_dir = self.is_dir_at(&path);
         (path, is_dir)
     }
-    fn activate(&mut self, cx: &mut Context<Self>) {
+    fn activate(&mut self, open_folder: bool, cx: &mut Context<Self>) {
         let (path, is_dir) = self.current();
         if is_dir {
-            self.toggle(&path, cx);
+            if open_folder && path != self.cwd {
+                self.open_folder(path, cx);
+            } else {
+                self.toggle(&path, cx);
+            }
         } else {
-            cx.emit(OpenFile(path));
+            self.open_file(path, cx);
         }
     }
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1191,7 +1310,7 @@ impl Explorer {
             return;
         }
         if keystroke.key == "space" {
-            self.activate(cx);
+            self.activate(false, cx);
             cx.stop_propagation();
             return;
         }
@@ -1267,7 +1386,7 @@ impl Explorer {
     }
 
     fn line(&self, ix: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        let statuses = &self.git.read(cx).statuses;
+        let statuses = &self.git.read(cx).panel(cx).statuses;
         let pad = |depth: usize| px(28. + depth as f32 * 12.);
         match self.lines[ix].clone() {
             Line::Note { depth, text } => div()
@@ -1367,6 +1486,7 @@ impl Explorer {
                 let is_dir = entry.is_dir;
                 div()
                     .id(("explorer-row", ix))
+                    .debug_selector(move || format!("explorer-row-{ix}"))
                     .role(Role::TreeItem)
                     .aria_label(SharedString::from(entry.path.clone()))
                     .when(is_dir, |d| d.aria_expanded(open))
@@ -1391,16 +1511,22 @@ impl Explorer {
                         cx.new(|_| file.clone())
                     })
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.keyboard = false;
-                        window.focus(&this.focus, cx);
-                        this.select(path.clone(), cx);
-                        if is_dir {
-                            this.toggle(&path, cx);
-                        } else {
-                            cx.emit(OpenFile(path.clone()));
-                        }
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            this.keyboard = false;
+                            window.focus(&this.focus, cx);
+                            if is_dir && event.click_count() >= 2 {
+                                this.open_folder(path.clone(), cx);
+                            } else {
+                                this.select(path.clone(), cx);
+                                if is_dir {
+                                    this.toggle(&path, cx);
+                                } else {
+                                    this.open_file(path.clone(), cx);
+                                }
+                            }
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1496,7 +1622,13 @@ impl Render for Explorer {
                 .into_any_element();
         }
         let root_open = self.expanded.contains(&self.cwd);
-        let name: SharedString = basename(&self.cwd).to_uppercase().into();
+        let scoped = self.cwd != self.project;
+        let name: SharedString = if scoped {
+            files::display_path(&self.cwd, Some(&self.project))
+        } else {
+            basename(&self.cwd).to_uppercase()
+        }
+        .into();
         let root_selected = self.drag_over.as_deref() == Some(self.cwd.as_str());
         let focused = self.focus.contains_focused(window, cx);
         let entity = cx.entity();
@@ -1553,8 +1685,9 @@ impl Render for Explorer {
                     this.focus_row(parent_of(&path), cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &Activate, _, cx| this.activate(cx)))
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.activate(cx)))
+            .on_action(cx.listener(|this, _: &Activate, _, cx| this.activate(true, cx)))
+            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.activate(true, cx)))
+            .on_action(cx.listener(|this, _: &ParentFolder, _, cx| this.open_parent(cx)))
             .on_action(cx.listener(|this, _: &Rename, window, cx| {
                 let (path, _) = this.current();
                 this.start_rename(path, window, cx)
@@ -1662,9 +1795,28 @@ impl Render for Explorer {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .when(scoped, |d| {
+                        d.child(
+                            icon_action(
+                                "explorer-parent",
+                                "Open Parent Folder",
+                                "arrow-left",
+                                true,
+                            )
+                            .debug_selector(|| "explorer-parent".into())
+                            .ml_2()
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.open_parent(cx);
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         div()
                             .id("explorer-root")
+                            .debug_selector(|| "explorer-root".into())
                             .role(Role::TreeItem)
                             .aria_label(SharedString::from(cwd.clone()))
                             .aria_expanded(root_open)
@@ -1776,5 +1928,124 @@ mod changed_range_tests {
         assert_eq!(changed_range(&old, &new), (1, 4, 2));
         assert_eq!(changed_range(&old, &old), (5, 5, 5));
         assert_eq!(changed_range::<i32>(&[], &[1]), (0, 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext, point};
+
+    #[gpui::test]
+    fn visible_explorer_watches_external_creates_renames_and_deletes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = std::env::temp_dir().join(format!(
+            "monocode-live-explorer-{}",
+            monocode_core::mono::new_id()
+        ));
+        let subfolder = folder.join("nested");
+        std::fs::create_dir_all(&subfolder).unwrap();
+        let window = cx.add_window(|window, cx| {
+            let git = cx.new(|cx| ProjectGit::new(folder.to_string_lossy().into_owned(), cx));
+            let mut explorer = Explorer::new(git, window, cx);
+            explorer.set_enabled(true, cx);
+            explorer
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |explorer, _, cx| {
+                explorer.toggle(&subfolder.to_string_lossy(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let wait_for = |cx: &mut TestAppContext, expected: &[&str], missing: &[&str]| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                cx.run_until_parked();
+                let matched = window
+                    .update(cx, |explorer, _, _| {
+                        let names: HashSet<&str> = explorer
+                            .lines
+                            .iter()
+                            .filter_map(|line| match line {
+                                Line::Entry { entry, .. } => Some(entry.name.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        expected.iter().all(|name| names.contains(name))
+                            && missing.iter().all(|name| !names.contains(name))
+                    })
+                    .unwrap();
+                if matched {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected:?} and missing {missing:?}"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        std::fs::write(subfolder.join("one.txt"), "new").unwrap();
+        wait_for(cx, &["nested", "one.txt"], &[]);
+        std::fs::rename(subfolder.join("one.txt"), folder.join("two.txt")).unwrap();
+        wait_for(cx, &["nested", "two.txt"], &["one.txt"]);
+        std::fs::remove_file(folder.join("two.txt")).unwrap();
+        wait_for(cx, &["nested"], &["one.txt", "two.txt"]);
+
+        window
+            .update(cx, |explorer, _, cx| explorer.set_enabled(false, cx))
+            .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn open_in_default_app_dispatches_the_context_menu_target(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!(
+            "monocode-missing-explore-file-{}",
+            std::process::id()
+        ));
+        let path = folder.join("Open in Default App.txt");
+        assert!(!path.exists());
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new(folder.to_string_lossy().into_owned(), cx));
+                cx.new(|cx| {
+                    let mut explorer = Explorer::new(git, window, cx);
+                    explorer.set_enabled(true, cx);
+                    explorer.open_menu(
+                        Target {
+                            path: path.to_string_lossy().into_owned(),
+                            is_dir: false,
+                            root: false,
+                        },
+                        point(px(40.), px(40.)),
+                        window,
+                        cx,
+                    );
+                    explorer
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let button = visual
+            .debug_bounds("menu-action-open-in-default-app")
+            .unwrap();
+        visual.simulate_click(button.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |explorer, _, _| {
+                assert!(explorer.menu.is_none());
+                assert!(
+                    explorer
+                        .op_error
+                        .as_deref()
+                        .is_some_and(|error| { error.contains("Open in Default App.txt") })
+                );
+            })
+            .unwrap();
     }
 }

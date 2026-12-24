@@ -157,6 +157,39 @@ fn eased_shift(
 }
 
 impl Shell {
+    fn dock_maximize_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let maximized = self.dock_maximized;
+        div()
+            .id("maximize-terminal-dock")
+            .debug_selector(|| "maximize-terminal-dock".into())
+            .role(Role::Button)
+            .aria_label(if maximized {
+                "Restore terminal"
+            } else {
+                "Maximize terminal"
+            })
+            .group("maximize-terminal-dock")
+            .size(px(20.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .when(maximized, |d| d.bg(content(0.08)))
+            .hover(|s| s.bg(content(0.1)))
+            .child(
+                icon(if maximized { "minimize-2" } else { "maximize-2" }, 12.)
+                    .text_color(if maximized { content(0.9) } else { content(0.5) })
+                    .group_hover("maximize-terminal-dock", |s| s.text_color(content(1.))),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.toggle_dock_maximize(window, cx);
+            }))
+            .into_any_element()
+    }
     fn live_terminals(&self) -> Vec<Entity<Terminal>> {
         self.terminals
             .get(&self.workspace.project)
@@ -178,7 +211,7 @@ impl Shell {
             })
             .collect()
     }
-    fn dock_open(&self, cx: &App) -> bool {
+    pub(super) fn dock_open(&self, cx: &App) -> bool {
         if self.terminal_in_panel(cx) {
             return self.panel_terminal_shown(cx);
         }
@@ -901,6 +934,16 @@ impl Shell {
                         )
                     }),
             )
+            .when(in_panel, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .pr(px(6.))
+                        .child(self.dock_maximize_button(cx)),
+                )
+            })
             .when(!in_panel, |d| {
                 d.child(
                     div()
@@ -914,6 +957,7 @@ impl Shell {
                                 cx.listener(|this, _, window, cx| this.new_terminal(window, cx)),
                             ),
                         )
+                        .child(self.dock_maximize_button(cx))
                         .child(
                             icon_button("move-terminal", "Move Terminal", side)
                                 .child(move_anchor.probe())

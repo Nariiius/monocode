@@ -8,8 +8,9 @@ use crate::{
     theme::*,
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, Focusable, KeyBinding, MouseButton, Role, SharedString,
-    Subscription, Window, actions, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, Focusable, KeyBinding, ListSizingBehavior, MouseButton,
+    Role, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions,
+    div, prelude::*, px, uniform_list,
 };
 use monocode_core::{
     composer::{self, Token, Trigger},
@@ -80,6 +81,7 @@ pub(crate) struct Completion {
     notes: Vec<monocode_core::notes::Note>,
     sessions: Vec<monocode_core::store::Session>,
     cwd: String,
+    project: String,
     token: Option<Token>,
     dismissed: Option<Token>,
     skills: Vec<DiscoveredSkill>,
@@ -91,6 +93,8 @@ pub(crate) struct Completion {
     selected_mcp: Vec<(String, monocode_core::mcp::McpConnection)>,
     mcp_open: bool,
     disabled_paths: Vec<String>,
+    skill_availability: std::collections::HashMap<String, monocode_core::skills::Availability>,
+    catalog_revision: u64,
     known: std::collections::HashSet<String>,
     files: Vec<ProjectFile>,
     /// `@name` → `@relative/path` for file names unique in the project; the
@@ -98,7 +102,7 @@ pub(crate) struct Completion {
     short_mentions: std::collections::HashMap<String, String>,
     choices: Vec<Choice>,
     active: usize,
-    scroll: gpui::ScrollHandle,
+    scroll: UniformListScrollHandle,
     loading: bool,
     loaded: Option<Instant>,
     error: Option<String>,
@@ -125,6 +129,7 @@ impl Completion {
             store: None,
             notes: Vec::new(),
             sessions: Vec::new(),
+            project: cwd.clone(),
             cwd,
             token: None,
             dismissed: None,
@@ -137,6 +142,8 @@ impl Completion {
             selected_mcp: Vec::new(),
             mcp_open: false,
             disabled_paths: Vec::new(),
+            skill_availability: Default::default(),
+            catalog_revision: monocode_core::provider::configuration_revision(),
             known: [
                 "/plan",
                 "/operator",
@@ -157,7 +164,7 @@ impl Completion {
             short_mentions: Default::default(),
             choices: Vec::new(),
             active: 0,
-            scroll: gpui::ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             loading: false,
             loaded: None,
             error: None,
@@ -196,13 +203,14 @@ impl Completion {
             .inset(px(-1.))
             .child(self.composer_anchor.layout_probe())
     }
-    pub(crate) fn set_cwd(&mut self, cwd: &str, cx: &mut Context<Self>) {
-        if self.cwd == cwd {
+    pub(crate) fn set_cwd(&mut self, cwd: &str, project: &str, cx: &mut Context<Self>) {
+        if self.cwd == cwd && self.project == project {
             return;
         }
         self.cancel.store(true, Ordering::Relaxed);
         self.generation += 1;
         self.cwd = cwd.into();
+        self.project = project.into();
         self.skills.clear();
         self.native_commands.clear();
         self.native_loading = false;
@@ -239,6 +247,15 @@ impl Completion {
     pub(crate) fn set_provider(&mut self, provider: &str, cx: &mut Context<Self>) {
         let provider = monocode_core::provider::Kind::from_id(provider);
         if self.provider != provider {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.generation += 1;
+            self.loading = false;
+            self.loaded = None;
+            self.token = None;
+            self.dismissed = None;
+            for skill in self.skills.drain(..) {
+                self.known.remove(&format!("/{}", skill.name));
+            }
             for command in &self.native_commands {
                 self.known.remove(&format!("/{}", command.invocation));
             }
@@ -250,9 +267,7 @@ impl Completion {
             self.native_loading = false;
             self.native_revision = self.native_revision.wrapping_add(1);
             self.selected_mcp.clear();
-            if self.token.is_some() {
-                self.load_native(cx);
-            }
+            self.sync(cx);
             self.highlight(cx);
             self.rank();
             cx.notify();
@@ -390,12 +405,17 @@ impl Completion {
             });
             return;
         }
-        let disabled = cx
-            .try_global::<crate::settings::Preferences>()
-            .map(|p| p.disabled_skill_paths.clone())
-            .unwrap_or_default();
-        if self.disabled_paths != disabled {
-            self.disabled_paths = disabled;
+        let prefs = cx.try_global::<crate::settings::Preferences>();
+        let policy_changed = prefs.is_some_and(|prefs| {
+            self.disabled_paths != prefs.disabled_skill_paths
+                || self.skill_availability != prefs.skill_availability
+        });
+        let revision = monocode_core::provider::configuration_revision();
+        if policy_changed || self.catalog_revision != revision {
+            for skill in self.skills.drain(..) {
+                self.known.remove(&format!("/{}", skill.name));
+            }
+            self.catalog_revision = revision;
             self.loaded = None;
             self.token = None;
         }
@@ -494,7 +514,14 @@ impl Completion {
         let cancel = self.cancel.clone();
         let cwd = self.cwd.clone();
         let generation = self.generation;
-        let disabled = self.disabled_paths.clone();
+        let skill_catalog = crate::settings::skill_catalog(cx, &self.project);
+        let disabled_paths = skill_catalog.disabled_paths.clone();
+        let skill_availability = skill_catalog.availability.clone();
+        let provider = self.provider;
+        let catalog_revision = monocode_core::provider::configuration_revision();
+        self.catalog_revision = catalog_revision;
+        self.disabled_paths = disabled_paths.clone();
+        self.skill_availability = skill_availability.clone();
         let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
             let sessions = store
@@ -512,8 +539,7 @@ impl Completion {
                         .and_then(|s| s.list_notes().ok())
                 })
                 .unwrap_or_default();
-            let skills =
-                monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
+            let skills = skill_catalog.list_for(&cwd, Some(provider));
             let files =
                 monocode_core::files::list_project_files_sync_cancellable(&cwd, Some(&cancel));
             let mcp = monocode_core::mcp::mcp_discover(cwd).unwrap_or_default();
@@ -526,6 +552,19 @@ impl Completion {
                     return;
                 }
                 this.loading = false;
+                if catalog_revision != monocode_core::provider::configuration_revision()
+                    || cx
+                        .try_global::<crate::settings::Preferences>()
+                        .is_some_and(|prefs| {
+                            disabled_paths != prefs.disabled_skill_paths
+                                || skill_availability != prefs.skill_availability
+                        })
+                {
+                    this.loaded = None;
+                    this.token = None;
+                    this.sync(cx);
+                    return;
+                }
                 this.loaded = Some(Instant::now());
                 this.skills = skills;
                 this.mcp = mcp;
@@ -653,12 +692,7 @@ impl Completion {
                 short_mentions: self.short_mentions.clone(),
                 phone: false,
             };
-            let limit = if self.native_commands.is_empty() {
-                60
-            } else {
-                usize::MAX
-            };
-            self.choices = catalog::complete(token, &sources, limit)
+            self.choices = catalog::complete(token, &sources, usize::MAX)
                 .into_iter()
                 .map(|item| Choice {
                     label: item.label,
@@ -672,13 +706,15 @@ impl Completion {
                 .collect();
         }
         self.active = self.active.min(self.choices.len().saturating_sub(1));
-        self.scroll.scroll_to_item(self.active);
+        self.scroll
+            .scroll_to_item(self.active, ScrollStrategy::Nearest);
     }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if !self.choices.is_empty() {
             self.active =
                 (self.active as isize + delta).rem_euclid(self.choices.len() as isize) as usize;
-            self.scroll.scroll_to_item(self.active);
+            self.scroll
+                .scroll_to_item(self.active, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
@@ -750,6 +786,71 @@ impl Completion {
         window.focus(&self.input.focus_handle(cx), cx);
         cx.notify();
     }
+    fn choice_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let choice = &self.choices[ix];
+        let (icon_path, icon_color) = choice.icon();
+        div()
+            .id(("completion-row", ix))
+            .debug_selector(move || format!("completion-row-{ix}"))
+            .role(Role::ListItem)
+            .aria_label(choice.label.clone())
+            .px_3()
+            .py_1p5()
+            .line_height(px(16.))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(if ix == self.active {
+                content(0.1)
+            } else {
+                content(0.)
+            })
+            .hover(|s| s.bg(content(0.08)))
+            .child(
+                div()
+                    .size(px(30.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .bg(content(0.05))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if choice.file {
+                        crate::file_icons::file_type_icon(
+                            &choice.label,
+                            choice.detail.ends_with('/'),
+                            false,
+                            16.,
+                        )
+                    } else {
+                        icon(icon_path, 16.)
+                            .text_color(icon_color)
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .truncate()
+                            .child(choice.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(content(0.45))
+                            .truncate()
+                            .child(choice.detail.clone()),
+                    ),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
+            .into_any_element()
+    }
 }
 impl Render for Completion {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -792,73 +893,7 @@ impl Render for Completion {
             }))
             .child(self.input.clone());
         if open {
-            let rows: Vec<_> = self
-                .choices
-                .iter()
-                .enumerate()
-                .map(|(ix, choice)| {
-                    let (icon_path, icon_color) = choice.icon();
-                    div()
-                        .id(("completion-row", ix))
-                        .role(Role::ListItem)
-                        .aria_label(choice.label.clone())
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .bg(if ix == self.active {
-                            content(0.1)
-                        } else {
-                            content(0.)
-                        })
-                        .hover(|s| s.bg(content(0.08)))
-                        .child(
-                            div()
-                                .size(px(30.))
-                                .flex_shrink_0()
-                                .rounded(px(6.))
-                                .bg(content(0.05))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if choice.file {
-                                    crate::file_icons::file_type_icon(
-                                        &choice.label,
-                                        choice.detail.ends_with('/'),
-                                        false,
-                                        16.,
-                                    )
-                                } else {
-                                    icon(icon_path, 16.)
-                                        .text_color(icon_color)
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .truncate()
-                                        .child(choice.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(content(0.45))
-                                        .truncate()
-                                        .child(choice.detail.clone()),
-                                ),
-                        )
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
-                        .into_any_element()
-                })
-                .collect();
+            let entity = cx.entity();
             let weak = cx.weak_entity();
             let title = if self.mcp_open {
                 "MCP SERVERS"
@@ -935,16 +970,24 @@ impl Render for Completion {
                                     .text_color(content(0.4))
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .id("composer-completion-rows")
+                            .when(!self.choices.is_empty(), |d| {
+                                d.child(
+                                    uniform_list(
+                                        "composer-completion-rows",
+                                        self.choices.len(),
+                                        move |range, _, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                range.map(|ix| this.choice_row(ix, cx)).collect()
+                                            })
+                                        },
+                                    )
+                                    .with_sizing_behavior(ListSizingBehavior::Infer)
+                                    .track_scroll(&self.scroll)
                                     .min_h_0()
                                     .max_h(px(320.))
-                                    .pr_1()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll)
-                                    .children(rows),
-                            )
+                                    .pr_1(),
+                                )
+                            })
                             .when(self.choices.is_empty(), |d| {
                                 d.child(
                                     div()
@@ -984,7 +1027,10 @@ impl Render for Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, WindowHandle};
+    use gpui::{
+        ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext, WindowHandle,
+        point,
+    };
     fn window(cx: &mut TestAppContext) -> WindowHandle<Completion> {
         let window = cx.update(|cx| {
             input::bind(cx);
@@ -1006,6 +1052,54 @@ mod tests {
         cx.run_until_parked();
         window
     }
+    #[gpui::test]
+    fn slash_picker_scrolls_to_and_inserts_skills_beyond_sixty(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.inline_field = true;
+                view.skills = (0..80)
+                    .map(|index| DiscoveredSkill {
+                        name: format!("skill-{index:02}"),
+                        description: "Example skill".into(),
+                        path: format!("/skills/skill-{index:02}/SKILL.md"),
+                        scope: monocode_core::skills::GLOBAL_SCOPE.into(),
+                        source: "monocode".into(),
+                    })
+                    .collect();
+                view.input
+                    .update(cx, |input, cx| input.set_text("/".into(), cx));
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let (index, viewport) = window
+            .update(visual, |view, _, _| {
+                assert!(view.native_commands.is_empty());
+                let last = view.choices.len() - 1;
+                assert_eq!(view.choices[last].insertion, "/skill-79");
+                (last, view.scroll.0.borrow().base_handle.bounds())
+            })
+            .unwrap();
+        let last = format!("completion-row-{index}").leak();
+        assert!(viewport.size.height > px(0.));
+        assert!(visual.debug_bounds(last).is_none());
+        visual.simulate_event(ScrollWheelEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-6000.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        visual.run_until_parked();
+        let row = visual.debug_bounds(last).expect("last skill is visible");
+        visual.simulate_click(row.center(), Default::default());
+        window
+            .update(visual, |view, _, cx| {
+                assert_eq!(view.input.read(cx).content.as_str(), "/skill-79 ");
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn session_picker_searches_titles_and_inserts_stable_ids(cx: &mut TestAppContext) {
         let window = window(cx);

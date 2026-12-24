@@ -155,6 +155,7 @@ pub(crate) struct FileEditor {
     formatting: Option<Task<()>>,
     pub show_diff: bool,
     change_index: usize,
+    revealed_change: bool,
     match_index: usize,
     document: Option<TextDocument>,
     image: Option<Arc<Image>>,
@@ -186,13 +187,15 @@ impl Focusable for FileEditor {
     }
 }
 impl FileEditor {
+    #[cfg(test)]
     pub(crate) fn new(path: String, git: Entity<ProjectGit>, cx: &mut Context<Self>) -> Self {
-        let mut this = Self::new_deferred(path, git, cx);
+        let mut this = Self::new_deferred(path, git.read(cx).project().to_owned(), git, cx);
         this.load(false, cx);
         this
     }
     pub(crate) fn new_deferred(
         path: String,
+        cwd: String,
         git: Entity<ProjectGit>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -275,7 +278,7 @@ impl FileEditor {
         .detach();
         let mut this = Self {
             path,
-            cwd: git.read(cx).project().to_owned(),
+            cwd,
             git,
             git_original: None,
             git_staged: false,
@@ -299,6 +302,7 @@ impl FileEditor {
             formatting: None,
             show_diff: false,
             change_index: 0,
+            revealed_change: false,
             matches: Vec::new(),
             match_index: 0,
             document: None,
@@ -424,6 +428,8 @@ impl FileEditor {
                         let first = this.document.is_none();
                         let text = doc.text.clone();
                         this.document = Some(doc);
+                        this.autosave = None;
+                        this.begin_text_reload(&text, force, cx);
                         this.input.update(cx, |input, cx| {
                             input.reload_file(text, !first && !force, cx);
                         });
@@ -580,13 +586,15 @@ impl FileEditor {
         else {
             return;
         };
+        let review = self.show_diff;
         let work = cx.background_executor().spawn(async move {
             let files = monocode_core::scm::diff_files(&cwd).ok()?;
-            let staged = files
-                .files
-                .iter()
-                .find(|f| f.relative == relative)
-                .is_some_and(|f| f.staged && !f.unstaged);
+            let staged = !review
+                && files
+                    .files
+                    .iter()
+                    .find(|f| f.relative == relative)
+                    .is_some_and(|f| f.staged && !f.unstaged);
             let diff = monocode_core::scm::file_diff(&cwd, &relative, staged).ok()?;
             (!diff.binary && !diff.too_large).then(|| {
                 (
@@ -645,9 +653,24 @@ impl FileEditor {
             let _ = this.update(cx, |this, cx| {
                 if this.input.read(cx).content == text && this.git_original == original {
                     match result {
-                        Ok(analysis) => this
-                            .input
-                            .update(cx, |input, cx| input.set_editor_analysis(analysis, cx)),
+                        Ok(analysis) => {
+                            let first = analysis.changes.first().map(|change| change.from);
+                            let reveal = this.show_diff
+                                && !this.revealed_change
+                                && !this.dirty
+                                && this.document.is_some()
+                                && first.is_some();
+                            this.revealed_change |= reveal;
+                            this.input.update(cx, |input, cx| {
+                                input.set_editor_analysis(analysis, cx);
+                                if reveal
+                                    && input.selection_range() == (0..0)
+                                    && let Some(at) = first
+                                {
+                                    input.select_range(at..at, cx);
+                                }
+                            });
+                        }
                         Err(error) => eprintln!("monocode: editor analysis failed: {error}"),
                     }
                 }
@@ -1012,6 +1035,20 @@ impl FileEditor {
         } else {
             cx.propagate();
         }
+    }
+    pub(crate) fn has_native_view(&self, cx: &App) -> bool {
+        self.has_native_studio_view()
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|media| media.read(cx).has_native_view())
+    }
+    pub(crate) fn is_native_focused(&self, window: &Window, cx: &App) -> bool {
+        self.is_native_studio_focused(window, cx)
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|media| media.read(cx).is_native_focused(window))
     }
 }
 impl gpui::Render for FileEditor {

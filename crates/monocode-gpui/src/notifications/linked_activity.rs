@@ -6,8 +6,8 @@ use gpui::{Context, EventEmitter, Render, Role, Window, div, prelude::*, px};
 pub(crate) enum LinkedActivityEvent {
     Acknowledge(i64),
     Dismiss(i64),
-    OpenUrl(String),
-    OpenDiscussion(i64),
+    OpenUrl(String, bool),
+    OpenDiscussion(i64, bool),
     AddToChat(i64, String),
     Archive(i64),
     Delete(i64),
@@ -145,9 +145,9 @@ impl Render for LinkedActivity {
                         .id("open-linked-work-item")
                         .role(Role::Button)
                         .cursor_pointer()
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                        .on_click(cx.listener(move |_, event: &gpui::ClickEvent, _, cx| {
                             cx.emit(LinkedActivityEvent::Acknowledge(session));
-                            cx.emit(LinkedActivityEvent::OpenUrl(item_url.clone()));
+                            cx.emit(LinkedActivityEvent::OpenUrl(item_url.clone(), crate::web_links::system_modifier(event.modifiers())));
                         }))
                         .child(
                             div()
@@ -205,9 +205,9 @@ impl Render for LinkedActivity {
                     .when(!url.is_empty(), |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(content(0.05)))
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(cx.listener(move |_, event: &gpui::ClickEvent, _, cx| {
                                 cx.emit(LinkedActivityEvent::Acknowledge(session));
-                                cx.emit(LinkedActivityEvent::OpenUrl(url.clone()));
+                                cx.emit(LinkedActivityEvent::OpenUrl(url.clone(), crate::web_links::system_modifier(event.modifiers())));
                             }))
                     })
                     .child(
@@ -359,12 +359,12 @@ impl Render for LinkedActivity {
                         .py(px(4.))
                         .bg(content(0.1))
                         .hover(|s| s.bg(content(0.15)))
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                        .on_click(cx.listener(move |_, event: &gpui::ClickEvent, _, cx| {
                             cx.emit(LinkedActivityEvent::Acknowledge(session));
                             if discussion {
-                                cx.emit(LinkedActivityEvent::OpenDiscussion(session));
+                                cx.emit(LinkedActivityEvent::OpenDiscussion(session, crate::web_links::system_modifier(event.modifiers())));
                             } else {
-                                cx.emit(LinkedActivityEvent::OpenUrl(open_url.clone()));
+                                cx.emit(LinkedActivityEvent::OpenUrl(open_url.clone(), crate::web_links::system_modifier(event.modifiers())));
                             }
                         }))
                         .child(open_label),

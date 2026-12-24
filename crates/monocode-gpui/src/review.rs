@@ -140,6 +140,7 @@ pub(crate) enum ReviewEvent {
     Changed,
     Comment(String),
     DragPane(Point<Pixels>),
+    ToggleMaximize,
     /// The last tab closed.
     Empty,
     WordWrap(bool),
@@ -275,6 +276,8 @@ pub(crate) struct ReviewPane {
     revealed: Option<PaneReveal>,
     hovered_tab: Option<usize>,
     pub(crate) pane_draggable: bool,
+    pub(crate) can_maximize: bool,
+    pub(crate) maximized: bool,
     tab_scroll: ScrollHandle,
     /// Tab animations: opening and closing file tabs, with each tab's last look.
     tab_motion: crate::tab_motion::TabMotion<String, ReviewTab>,
@@ -394,6 +397,8 @@ impl ReviewPane {
             revealed: None,
             hovered_tab: None,
             pane_draggable: false,
+            can_maximize: false,
+            maximized: false,
             tab_scroll: ScrollHandle::new(),
             tab_motion: Default::default(),
             tab_drag: None,
@@ -427,25 +432,36 @@ impl ReviewPane {
                 .try_global::<crate::settings::Preferences>()
                 .is_none_or(|p| p.diff_view == "editor");
         let editor_path = match &tab {
-            ReviewTab::File { path, .. } => Some((path, false)),
+            ReviewTab::File { cwd, path } => Some((cwd, path, false)),
             ReviewTab::Changes {
-                path: Some(path), ..
-            } => Some((path, true)),
+                cwd,
+                path: Some(path),
+                staged,
+                ..
+            } if *staged != Some(true)
+                && ![self.git.read(cx).panel(cx), self.git.read(cx)]
+                    .into_iter()
+                    .find(|git| git.project() == cwd)
+                    .and_then(|git| git.index.as_ref())
+                    .is_some_and(|index| {
+                        index
+                            .files
+                            .iter()
+                            .any(|file| file.path == *path && file.status == "deleted")
+                    }) =>
+            {
+                Some((cwd, path, true))
+            }
             _ => None,
         };
-        let editor = if let Some((path, show_diff)) = editor_path {
-            Some(cx.new(|cx| {
-                let mut editor = if self.deferred || !editor_mode {
-                    FileEditor::new_deferred(path.clone(), self.git.clone(), cx)
-                } else {
-                    FileEditor::new(path.clone(), self.git.clone(), cx)
-                };
+        let editor = editor_path.map(|(cwd, path, show_diff)| {
+            cx.new(|cx| {
+                let mut editor =
+                    FileEditor::new_deferred(path.clone(), cwd.clone(), self.git.clone(), cx);
                 editor.show_diff = show_diff;
                 editor
-            }))
-        } else {
-            None
-        };
+            })
+        });
         let editor_events = editor.as_ref().map(|editor| {
             cx.subscribe(editor, |this, editor, event: &FileEvent, cx| {
                 if matches!(event, FileEvent::Dirty) {
@@ -741,6 +757,23 @@ impl ReviewPane {
         // deferred or showing an error. Rendering hands focus to a ready body.
         window.focus(&self.focus, cx);
     }
+    pub(crate) fn has_native_view(&self, cx: &gpui::App) -> bool {
+        self.sources
+            .get(self.state.active)
+            .filter(|source| source.editor_mode)
+            .and_then(|source| source.editor.as_ref())
+            .is_some_and(|editor| editor.read(cx).has_native_view(cx))
+    }
+    pub(crate) fn contains_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+    pub(crate) fn is_native_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.sources
+            .get(self.state.active)
+            .filter(|source| source.editor_mode)
+            .and_then(|source| source.editor.as_ref())
+            .is_some_and(|editor| editor.read(cx).is_native_focused(window, cx))
+    }
     fn remember_body_focus(&mut self, cx: &gpui::App) {
         if let Some(source) = self.sources.get(self.state.active) {
             for handle in std::iter::once(source.view.focus_handle(cx))
@@ -878,6 +911,18 @@ impl ReviewPane {
             cx.notify();
         }
     }
+    pub(crate) fn set_maximize_state(
+        &mut self,
+        can_maximize: bool,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_maximize != can_maximize || self.maximized != maximized {
+            self.can_maximize = can_maximize;
+            self.maximized = maximized;
+            cx.notify();
+        }
+    }
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.closed {
             return;
@@ -966,11 +1011,14 @@ impl ReviewPane {
         let generation = source.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let tab = source.tab.clone();
         let counter = source.generation.clone();
-        let known_index = match &tab {
-            ReviewTab::Changes { cwd, .. } if self.git.read(cx).project() == cwd => {
-                self.git.read(cx).index.clone()
-            }
-            _ => None,
+        let known_index = if let ReviewTab::Changes { cwd, .. } = &tab {
+            let git = self.git.read(cx);
+            [git.panel(cx), git]
+                .into_iter()
+                .find(|snapshot| snapshot.project() == cwd)
+                .and_then(|snapshot| snapshot.index.clone())
+        } else {
+            None
         };
         let list = cx.background_executor().spawn({
             let tab = tab.clone();
@@ -1604,12 +1652,62 @@ impl ReviewPane {
                     .items_center()
                     .gap(px(2.))
                     .pl(px(if self.pane_draggable { 2. } else { 6. }))
-                    .pr(px(10.))
+                    .pr(px(if self.pane_draggable && self.can_maximize {
+                        4.
+                    } else {
+                        10.
+                    }))
                     // Every tab fits, sharing the strip however many there are.
                     .overflow_hidden()
                     .track_scroll(&self.tab_scroll)
                     .children(elements),
             )
+            .when(self.pane_draggable && self.can_maximize, |d| {
+                let maximized = self.maximized;
+                d.child(
+                    div()
+                        .id("maximize-review-pane")
+                        .debug_selector(|| "maximize-review-pane".into())
+                        .role(Role::Button)
+                        .aria_label(if maximized {
+                            "Restore pane"
+                        } else {
+                            "Maximize pane"
+                        })
+                        .group("maximize-review-pane")
+                        .size(px(20.))
+                        .mr_2()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(maximized, |d| d.bg(content(0.08)))
+                        .hover(|s| s.bg(content(0.1)))
+                        .child(
+                            icon(
+                                if maximized {
+                                    "minimize-2"
+                                } else {
+                                    "maximize-2"
+                                },
+                                12.,
+                            )
+                            .text_color(if maximized {
+                                content(0.9)
+                            } else {
+                                content(0.5)
+                            })
+                            .group_hover("maximize-review-pane", |s| s.text_color(content(1.))),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(ReviewEvent::ToggleMaximize);
+                        })),
+                )
+            })
     }
     fn tab_elements(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.sources
@@ -2221,7 +2319,9 @@ mod tests {
         let path = repo.0.join("a.txt").to_string_lossy().into_owned();
         let window = cx.update(|cx| {
             cx.open_window(Default::default(), |_, cx| {
-                let git = cx.new(|cx| ProjectGit::new(cwd.clone(), cx));
+                let git = cx.new(|cx| {
+                    ProjectGit::new(repo.0.parent().unwrap().to_string_lossy().into_owned(), cx)
+                });
                 cx.new(|cx| {
                     let mut pane = ReviewPane::new(git, Default::default(), cx);
                     pane.open(
@@ -2239,11 +2339,23 @@ mod tests {
             .unwrap()
         });
         cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
         let editor = window
             .update(cx, |pane, w, cx| {
                 assert!(pane.sources[0].editor_mode);
                 let editor = pane.active_editor().unwrap();
                 assert!(editor.read(cx).show_diff);
+                assert!(
+                    !editor
+                        .read(cx)
+                        .input
+                        .read(cx)
+                        .editor_analysis()
+                        .changes
+                        .is_empty()
+                );
                 editor
                     .read(cx)
                     .input

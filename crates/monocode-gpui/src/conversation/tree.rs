@@ -15,6 +15,7 @@ impl EventEmitter<OpenBranchSession> for Conversation {}
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
+    hovered: bool,
     pub anchor: AnchorSlot,
     pub family: Option<BranchFamily>,
     pub loading: bool,
@@ -22,7 +23,6 @@ pub(super) struct State {
 }
 
 impl Conversation {
-    /// The Tree button placed beside existing Agents / Tasks controls in the bar.
     pub(super) fn tree_button(&self, cx: &mut Context<Self>) -> AnyElement {
         workspace_button(
             "conversation-branch-tree",
@@ -30,25 +30,134 @@ impl Conversation {
             "Tree".into(),
             true,
         )
-        .aria_label("Monocode branches and conversation tree")
+        .debug_selector(|| "conversation-branch-tree".into())
+        .aria_label("Conversation tree")
         .aria_expanded(self.tree.open)
         .child(self.tree.anchor.probe())
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            this.tree.hovered = *hovered && !this.tree.open;
+            if this.tree.hovered {
+                this.refresh_tree(cx);
+            }
+            cx.notify();
+        }))
         .on_click(cx.listener(|this, _, _, cx| {
             this.toggle_tree(cx);
         }))
+        .when(self.tree.hovered && !self.tree.open, |d| {
+            d.child(self.tree_preview())
+        })
         .into_any_element()
+    }
+
+    fn tree_preview(&self) -> impl IntoElement {
+        const PREVIEW_NODES: usize = 5;
+        let mut body = div()
+            .id("tree-preview-content")
+            .debug_selector(|| "tree-preview-content".into())
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .text_size(px(12.))
+            .text_color(content(0.85))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Conversation tree"),
+            );
+        if self.tree.error.is_some() {
+            body = body.child(
+                div()
+                    .text_color(content(0.5))
+                    .child("Could not load branches"),
+            );
+        } else if let Some(family) = &self.tree.family {
+            let order = &family.display_order;
+            let active = order
+                .iter()
+                .position(|&id| id == family.active_id)
+                .unwrap_or(0);
+            let start = active
+                .saturating_sub(2)
+                .min(order.len().saturating_sub(PREVIEW_NODES));
+            let nodes = order
+                .iter()
+                .skip(start)
+                .take(PREVIEW_NODES)
+                .filter_map(|id| family.nodes.get(id));
+            let min_depth = nodes.clone().map(|node| node.depth).min().unwrap_or(0);
+            for node in nodes {
+                let depth = node.depth.saturating_sub(min_depth).min(4);
+                let is_active = node.is_active;
+                body = body.child(
+                    div()
+                        .debug_selector(move || {
+                            if is_active {
+                                "tree-preview-current".into()
+                            } else {
+                                "tree-preview-branch".into()
+                            }
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .pl(px(10. * depth as f32))
+                        .text_color(content(if node.is_active { 1. } else { 0.65 }))
+                        .child(icon(
+                            if depth > 0 {
+                                "git-branch-dot"
+                            } else {
+                                "git-branch"
+                            },
+                            12.,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(branch_title(node)),
+                        )
+                        .when(node.is_active, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(content(0.5))
+                                    .child("Current"),
+                            )
+                        }),
+                );
+            }
+            if order.len() > PREVIEW_NODES {
+                body = body.child(
+                    div()
+                        .text_color(content(0.5))
+                        .child(format!("{} more", order.len() - PREVIEW_NODES)),
+                );
+            }
+        } else {
+            body = body.child(div().text_color(content(0.5)).child("Loading branches…"));
+        }
+        popover("tree-preview", Anchor::Slot(self.tree.anchor.clone()))
+            .side(Side::Top)
+            .width(300.)
+            .child(body)
     }
 
     /// Toggles the tree popover and requests an async refresh if opened.
     pub(super) fn toggle_tree(&mut self, cx: &mut Context<Self>) {
         self.tree.open = !self.tree.open;
         if self.tree.open {
+            self.tree.hovered = false;
             self.menu = None;
-            self.monitor.open = false;
-            self.team.open = false;
+            if self.response_menu.is_some() {
+                self.close_response_menu(cx);
+            }
+            self.close_monitor(cx);
             self.close_inspector(cx);
             self.omp_tasks.open = false;
-            self.refresh_tree(true, cx);
+            self.refresh_tree(cx);
         }
         cx.notify();
     }
@@ -62,17 +171,10 @@ impl Conversation {
     /// Refreshes the local fork family from SQLite asynchronously off the UI thread.
     ///
     /// Avoids repeated disk scans on every render frame.
-    pub(super) fn refresh_tree(&mut self, force: bool, cx: &mut Context<Self>) {
+    fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         if self.tree.loading {
             return;
         }
-        if !force
-            && self.tree.family.as_ref().map(|f| f.active_id) == Some(self.summary.id)
-            && !self.tree.loading
-        {
-            return;
-        }
-
         self.tree.loading = true;
         self.tree.error = None;
         let store = self.store.clone();
@@ -118,6 +220,7 @@ impl Conversation {
         .side(Side::Top)
         .width(460.)
         .height(520.)
+        .allow_outside_press()
         .on_dismiss(move |_, cx| {
             let _ = weak.update(cx, |this, cx| {
                 this.close_tree(cx);
@@ -126,6 +229,7 @@ impl Conversation {
 
         let mut body = div()
             .id("conversation-branch-tree-content")
+            .debug_selector(|| "conversation-branch-tree-content".into())
             .role(Role::Group)
             .aria_label("Monocode branches")
             .size_full()
@@ -179,7 +283,7 @@ impl Conversation {
                             "Refresh"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_tree(true, cx);
+                            this.refresh_tree(cx);
                         })),
                 ),
         );
@@ -268,12 +372,6 @@ impl Conversation {
         let indent = px(node.depth as f32 * 16.);
         let target_id = node.session_id;
 
-        let title = node
-            .session
-            .as_ref()
-            .map(|s| s.title.clone())
-            .unwrap_or_else(|| format!("Session #{} (original removed)", node.session_id));
-
         let provider = node
             .session
             .as_ref()
@@ -332,7 +430,7 @@ impl Conversation {
                     } else {
                         gpui::FontWeight::NORMAL
                     })
-                    .child(title),
+                    .child(branch_title(node)),
             );
 
         let mut badges = div().flex().items_center().gap_1p5();
@@ -498,6 +596,13 @@ impl Conversation {
 
         list.into_any_element()
     }
+}
+
+fn branch_title(node: &BranchNode) -> String {
+    node.session
+        .as_ref()
+        .map(|session| session.title.clone())
+        .unwrap_or_else(|| format!("Session #{} (original removed)", node.session_id))
 }
 
 #[cfg(test)]

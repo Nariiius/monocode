@@ -3,6 +3,7 @@
 use super::*;
 use monocode_core::diagnostics::{self, Artifact, Policy, RequestRow, Snapshot};
 use monocode_core::provider::{self, Kind, Request};
+use gpui::Div;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -20,6 +21,43 @@ enum Tab {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    fn artifact(kind: &str, scope: &str, path: &str, text: &str) -> Artifact {
+        Artifact {
+            kind: kind.into(),
+            path: path.into(),
+            scope: scope.into(),
+            evidence: String::new(),
+            text: text.into(),
+            revision: String::new(),
+        }
+    }
+
+    #[test]
+    fn context_overview_splits_active_files_from_files_on_disk() {
+        let artifacts = vec![
+            artifact("instructions", "project", "/p/AGENTS.md", &"x".repeat(4000)),
+            artifact("memory", "pinned", "/m/a.md", &"y".repeat(800)),
+            artifact("memory", "project", "/m/b.md", &"z".repeat(8000)),
+            artifact("attachment", "current message", "/tmp/shot.png", "90000 bytes"),
+            artifact("configuration", "global", "/c/settings.json", "{}"),
+        ];
+        let active: Vec<_> = artifacts.iter().map(in_context).collect();
+        assert_eq!(active, [true, true, false, true, false]);
+        let usage = monocode_core::context::Usage {
+            used: 10_000,
+            window: Some(100_000),
+            estimated: false,
+        };
+        let rows = context_breakdown(&artifacts, Some(usage));
+        let tokens = |name: &str| rows.iter().find(|r| r.0 == name).unwrap().1;
+        assert_eq!(tokens("Instructions"), 1_000);
+        assert_eq!(tokens("Pinned memory"), 200);
+        assert_eq!(tokens("Attachments"), 1_500, "images use a flat allowance");
+        assert_eq!(tokens("Conversation"), 10_000 - 1_000 - 200 - 1_500);
+        assert!(context_breakdown(&artifacts, None).iter().all(|r| r.0 != "Conversation"));
+    }
+
     use monocode_core::store::Store;
     use std::sync::{Arc, Mutex};
 
@@ -131,6 +169,93 @@ mod tests {
                 assert_eq!(chat.inspector.policy.cache_retention_seconds, Some(123))
             })
             .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opt-in offscreen Metal snapshots"]
+    fn capture_inspector_tabs() {
+        let tabs = [
+            (Tab::Context, "inspector-context"),
+            (Tab::Configuration, "inspector-config"),
+            (Tab::Requests, "inspector-requests"),
+            (Tab::Cache, "inspector-cache"),
+            (Tab::Memory, "inspector-memory"),
+            (Tab::Compaction, "inspector-compaction"),
+        ];
+        let mut cx = crate::ui_test::context();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        let window = cx
+            .open_window(gpui::size(px(900.), px(780.)), |_, cx| {
+                cx.new(|cx| {
+                    let mut chat = Conversation::new(session, Arc::new(Mutex::new(store)), cx);
+                    chat.loaded = true;
+                    chat.summary.has_messages = true;
+                    chat
+                })
+            })
+            .unwrap();
+        let fixture = |chat: &mut Conversation| {
+            chat.context = Some(monocode_core::context::Usage {
+                used: 58_000,
+                window: Some(200_000),
+                estimated: false,
+            });
+            chat.inspector.snapshot.artifacts = vec![
+                Artifact {
+                    kind: "instructions".into(),
+                    path: "/project/AGENTS.md".into(),
+                    scope: "project".into(),
+                    evidence: "Instruction file. Providers that read it load it on every turn".into(),
+                    text: "x".repeat(6_000),
+                    revision: "1".into(),
+                },
+                Artifact {
+                    kind: "attachment".into(),
+                    path: "/tmp/screenshot.png".into(),
+                    scope: "current message".into(),
+                    evidence: "Attached to your next message. Sent when you press Send".into(),
+                    text: "245000 bytes".into(),
+                    revision: String::new(),
+                },
+                Artifact {
+                    kind: "memory".into(),
+                    path: "/project/MEMORY.md".into(),
+                    scope: "pinned".into(),
+                    evidence: "Pinned. Included in your next prompts".into(),
+                    text: "y".repeat(1_200),
+                    revision: "2".into(),
+                },
+                Artifact {
+                    kind: "configuration".into(),
+                    path: "/Users/me/.claude/settings.json".into(),
+                    scope: "global".into(),
+                    evidence: "Available on disk; provider loading is not reported".into(),
+                    text: "{}".into(),
+                    revision: "3".into(),
+                },
+            ];
+        };
+        cx.update_window(window.into(), |view, window, cx| {
+            let chat = view.downcast::<Conversation>().unwrap();
+            chat.update(cx, |chat, cx| chat.toggle_inspector(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for (tab, name) in tabs {
+            cx.update_window(window.into(), |view, _, cx| {
+                let chat = view.downcast::<Conversation>().unwrap();
+                chat.update(cx, |chat, cx| {
+                    fixture(chat);
+                    chat.inspector.tab = tab;
+                    chat.inspector.tab_reveal = None;
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            crate::ui_test::capture(&mut cx, window.into(), name);
+        }
     }
 
     #[gpui::test]
@@ -281,12 +406,207 @@ pub(super) struct State {
     policy_pending: std::collections::VecDeque<(PathBuf, Policy, Policy, u64)>,
 }
 fn inspector_action(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    tool_pill(id, label)
-        .bg(content(0.035))
+    // The same chip look as every other small action. Callers add the label.
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .group(id)
+        .cursor_pointer()
+        .relative()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .h(px(24.))
+        .px(px(9.))
+        .rounded_md()
+        .border_1()
+        .border_color(content(0.1))
+        .bg(content(0.04))
         .text_size(px(11.))
-        .text_color(content(0.8))
-        .active(|s| s.bg(content(0.13)))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(content(0.75))
+        .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
+        .active(|s| s.opacity(0.8))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
+/// A small caps heading that starts a group inside the inspector.
+fn group_heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .mt_2()
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(content(0.5))
+        .child(text.into())
+}
+/// Muted explanatory text.
+fn note(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(content(0.45))
+        .child(text.into())
+}
+/// A bordered tile with a label above its value. Unreported values are dimmed.
+fn stat_tile(label: &str, value: impl Into<SharedString>, reported: bool) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(180.))
+        .p_3()
+        .rounded_lg()
+        .bg(content(0.035))
+        .border_1()
+        .border_color(content(0.06))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(content(0.45))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(content(if reported { 0.92 } else { 0.4 }))
+                .child(value.into()),
+        )
+}
+/// A surface that groups related controls.
+fn surface_panel() -> Div {
+    div()
+        .p_3()
+        .rounded_lg()
+        .bg(content(0.035))
+        .border_1()
+        .border_color(content(0.06))
+        .flex()
+        .flex_col()
+        .gap_2()
+}
+/// A placeholder for a list with nothing in it yet.
+fn empty_note(title: &str, detail: &str) -> Div {
+    div()
+        .p_4()
+        .rounded_lg()
+        .border_1()
+        .border_color(content(0.06))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(content(0.7))
+                .child(title.to_owned()),
+        )
+        .child(note(detail.to_owned()))
+}
+/// One of several exclusive choices; the current one is highlighted.
+fn choice(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> gpui::Stateful<Div> {
+    chip_button(
+        id,
+        selected.then_some("check"),
+        label,
+        if selected { Chip::Primary } else { Chip::Quiet },
+    )
+}
+/// A request's outcome as a coloured pill.
+fn state_pill(state: &str) -> Div {
+    let lower = state.to_lowercase();
+    let color: gpui::Hsla = if lower.contains("fail") || lower.contains("error") {
+        gpui::rgb(0xf87171).into()
+    } else if lower.contains("complete") || lower.contains("success") || lower == "ok" {
+        gpui::rgb(0x34d399).into()
+    } else {
+        content(0.6)
+    };
+    div()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .bg(color.opacity(0.14))
+        .text_size(px(10.))
+        .text_color(color)
+        .child(state.to_owned())
+}
+/// Whether an artifact is part of what the model receives, as opposed to a
+/// file that merely exists on disk.
+fn in_context(artifact: &Artifact) -> bool {
+    match artifact.kind.as_str() {
+        "attachment" | "instructions" | "routed instructions" => true,
+        "memory" => artifact.scope == "pinned",
+        _ => false,
+    }
+}
+
+/// A rough token cost. The provider reports only a total, so files are counted
+/// at about four characters per token and images at a flat allowance.
+fn estimated_tokens(artifact: &Artifact) -> u64 {
+    if artifact.kind == "attachment" {
+        let image = artifact
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp"
+                )
+            });
+        if image {
+            return 1_500;
+        }
+        let bytes = artifact
+            .text
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        return bytes / 4;
+    }
+    artifact.text.chars().count() as u64 / 4
+}
+
+/// The categories of the context bar, in display order.
+fn context_breakdown(
+    artifacts: &[Artifact],
+    usage: Option<monocode_core::context::Usage>,
+) -> Vec<(&'static str, u64, gpui::Hsla)> {
+    let sum = |keep: &dyn Fn(&Artifact) -> bool| -> u64 {
+        artifacts
+            .iter()
+            .filter(|a| keep(a))
+            .map(estimated_tokens)
+            .sum()
+    };
+    let instructions = sum(&|a| matches!(a.kind.as_str(), "instructions" | "routed instructions"));
+    let memory = sum(&|a| a.kind == "memory" && a.scope == "pinned");
+    let attachments = sum(&|a| a.kind == "attachment");
+    let mut rows = vec![
+        ("Instructions", instructions, gpui::rgb(0x60a5fa).into()),
+        ("Pinned memory", memory, gpui::rgb(0xa78bfa).into()),
+        ("Attachments", attachments, gpui::rgb(0xfbbf24).into()),
+    ];
+    if let Some(usage) = usage {
+        let known = instructions + memory + attachments;
+        rows.push((
+            "Conversation",
+            usage.used.saturating_sub(known),
+            gpui::rgb(0x34d399).into(),
+        ));
+    }
+    rows
+}
+
 struct InspectorTip(&'static str);
 impl Render for InspectorTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -477,7 +797,7 @@ impl Conversation {
             .map(|slide| slide.retarget(1., std::time::Instant::now()));
         self.context_hovered = false;
         if self.inspector.open {
-            self.monitor.open = false;
+            self.close_monitor(cx);
             self.omp_tasks.open = false;
             self.tree.open = false;
             if self.inspector.query.is_none() {
@@ -606,6 +926,104 @@ impl Conversation {
             })
             .into_any_element()
     }
+    /// The summary at the top of the Context tab: how full the window is and
+    /// what the space is spent on, with the actions that free it.
+    fn context_overview(&self, cx: &mut Context<Self>) -> Div {
+        let usage = self.context;
+        let rows = context_breakdown(&self.inspector.snapshot.artifacts, usage);
+        let window = usage.and_then(|u| u.window).filter(|w| *w > 0);
+        let used = usage.map_or(0, |u| u.used);
+        let denominator = window.unwrap_or_else(|| rows.iter().map(|r| r.1).sum::<u64>().max(1));
+        let headline = match (usage, window) {
+            (Some(u), Some(w)) => format!(
+                "{}{} of {} tokens · {:.0}% used",
+                if u.estimated { "≈" } else { "" },
+                monocode_core::context::format_tokens(u.used),
+                monocode_core::context::format_tokens(w),
+                u.used as f64 / w as f64 * 100.
+            ),
+            (Some(u), None) => format!(
+                "{} tokens used · window size unknown",
+                monocode_core::context::format_tokens(u.used)
+            ),
+            _ => "No context reported yet. It appears after the first reply".to_string(),
+        };
+        let mut bar = div()
+            .h(px(10.))
+            .w_full()
+            .rounded_full()
+            .bg(content(0.08))
+            .overflow_hidden()
+            .flex();
+        for (_, tokens, color) in &rows {
+            if *tokens > 0 {
+                bar = bar.child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative((*tokens as f32 / denominator as f32).min(1.)))
+                        .bg(*color),
+                );
+            }
+        }
+        let legend = rows.iter().map(|(label, tokens, color)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(11.))
+                .text_color(content(0.7))
+                .child(div().size(px(8.)).rounded_full().bg(*color))
+                .child(format!(
+                    "{label} · ≈{}",
+                    monocode_core::context::format_tokens(*tokens)
+                ))
+        });
+        let free = window.map(|w| w.saturating_sub(used));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(content(0.035))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(content(0.9))
+                    .child("What the model sees now"),
+            )
+            .child(div().text_color(content(0.75)).child(headline))
+            .child(bar)
+            .child(div().flex().flex_wrap().gap_x_4().gap_y_1().children(legend))
+            .when_some(free, |d, free| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(content(0.45))
+                        .child(format!(
+                            "{} tokens free. Sizes are estimates (about four characters per token); the provider reports only the total.",
+                            monocode_core::context::format_tokens(free)
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        inspector_action("context-compact", "Summarize older conversation to free space")
+                            .child("Compact now")
+                            .on_click(cx.listener(|this, _, _, cx| this.compact_context(cx))),
+                    )
+                    .child(
+                        inspector_action("context-refresh", "Reload files and settings")
+                            .child("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_inspector(cx))),
+                    ),
+            )
+    }
     fn pinned_balance_label(&self, cx: &gpui::App) -> Option<String> {
         let id = self.inspector.policy.pinned_balance.as_ref()?;
         let (provider, account, billing, meter_id) =
@@ -667,31 +1085,26 @@ impl Conversation {
                     .model_settings
                     .get(&control.id)
                     .unwrap_or(&control.current);
-                let mut card = div()
-                    .id((prefix, ix))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(control.name.clone());
-                for (choice, (value, label)) in control.choices.iter().enumerate() {
+                let mut options = div().flex().flex_wrap().gap_2();
+                for (position, (value, label)) in control.choices.iter().enumerate() {
                     let encoded = format!(
                         "model-setting:{}",
                         serde_json::to_string(&(control.id.clone(), value.clone())).unwrap()
                     );
-                    card = card.child(
-                        div()
-                            .id(("provider-option", choice))
-                            .cursor_pointer()
-                            .p_2()
-                            .rounded_md()
-                            .when(current == value, |d| d.bg(content(0.1)))
-                            .hover(|s| s.bg(content(0.08)))
-                            .child(label.clone())
+                    options = options.child(
+                        choice(("provider-option", position), label.clone(), current == value)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.menu_choice(&encoded, cx)),
                             ),
                     );
                 }
+                let card = div()
+                    .id((prefix, ix))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(group_heading(control.name.to_uppercase()))
+                    .child(options);
                 items.push(card.into_any_element());
             }
         }
@@ -1074,6 +1487,9 @@ impl Conversation {
         match self.inspector.tab {
             Tab::Context | Tab::Memory => {
                 let memory = self.inspector.tab == Tab::Memory;
+                if !memory && query.is_empty() {
+                    body = body.child(self.context_overview(cx));
+                }
                 if !memory {
                     if let Some(request) = &self.inspector.latest_request
                         && let Some(sources) = request.data["supplied_context"].as_array()
@@ -1102,7 +1518,14 @@ impl Conversation {
                         body = body.child(finding.clone());
                     }
                 }
-                for (ix, artifact) in self.inspector.snapshot.artifacts.iter().enumerate() {
+                let artifacts = &self.inspector.snapshot.artifacts;
+                let mut order: Vec<usize> = (0..artifacts.len()).collect();
+                if !memory {
+                    order.sort_by_key(|&i| (!in_context(&artifacts[i]), i));
+                }
+                let mut last_group: Option<bool> = None;
+                for ix in order {
+                    let artifact = &artifacts[ix];
                     if (memory && artifact.kind != "memory")
                         || !matches(&format!(
                             "{} {} {}",
@@ -1113,14 +1536,35 @@ impl Conversation {
                     {
                         continue;
                     }
+                    if !memory && last_group != Some(in_context(artifact)) {
+                        last_group = Some(in_context(artifact));
+                        let active = in_context(artifact);
+                        let count = artifacts
+                            .iter()
+                            .filter(|other| in_context(other) == active)
+                            .count();
+                        body = body.child(
+                            div()
+                                .mt_2()
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(content(if active { 0.85 } else { 0.5 }))
+                                .child(if active {
+                                    format!("ACTIVE IN CONTEXT · {count}")
+                                } else {
+                                    format!("ON DISK, NOT SENT UNLESS USED · {count}")
+                                }),
+                        );
+                    }
                     let a = artifact.clone();
                     let path = a.path.clone();
                     let mut card = div()
                         .id(("inspector-artifact", ix))
                         .debug_selector(move || format!("inspector-artifact-{ix}"))
-                        .px_1()
-                        .py_2()
-                        .border_b_1()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(content(0.03))
+                        .border_1()
                         .border_color(content(0.06))
                         .flex()
                         .flex_col()
@@ -1130,25 +1574,44 @@ impl Conversation {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .text_color(content(0.8))
+                                .text_color(content(0.9))
                                 .child(
                                     icon(if memory { "brain" } else { "file" }, 14.)
-                                        .text_color(content(0.4)),
+                                        .text_color(content(0.45)),
                                 )
-                                .child(a.kind.clone())
                                 .child(
                                     div()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(a.kind.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(content(0.07))
                                         .text_size(px(10.))
-                                        .text_color(content(0.4))
+                                        .text_color(content(0.55))
                                         .child(a.scope.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .ml_auto()
+                                        .text_size(px(11.))
+                                        .text_color(content(0.45))
+                                        .child(format!(
+                                            "≈{} tokens",
+                                            monocode_core::context::format_tokens(estimated_tokens(&a))
+                                        )),
                                 ),
                         )
                         .child(
                             div()
-                                .text_color(content(0.55))
+                                .text_size(px(12.))
+                                .text_color(content(0.65))
                                 .child(a.path.display().to_string()),
                         )
-                        .child(div().text_color(content(0.55)).child(a.evidence.clone()));
+                        .child(note(a.evidence.clone()));
                     let mut actions = div().flex().flex_wrap().items_center().gap_2();
                     if memory {
                         let pinned = self.inspector.policy.pinned_memories.contains(&path);
@@ -1247,6 +1710,35 @@ impl Conversation {
                                     } else {
                                         paths.push(path.clone())
                                     }
+                                    this.save_inspector_policy(cx);
+                                })),
+                        );
+                    }
+                    if !memory && artifact.kind == "attachment" {
+                        let attached = artifact.path.clone();
+                        actions = actions.child(
+                            inspector_action("inspector-detach", "Remove from the next message")
+                                .child("Remove from message")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.attachments.retain(|p| p != &attached);
+                                    this.inspector.snapshot.artifacts.retain(|a| {
+                                        !(a.kind == "attachment" && a.path == attached)
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if !memory && artifact.kind == "memory" && artifact.scope == "pinned" {
+                        let pinned = artifact.path.clone();
+                        actions = actions.child(
+                            inspector_action("inspector-unpin", "Stop including this memory")
+                                .child("Unpin")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.inspector.policy.pinned_memories.retain(|p| p != &pinned);
+                                    this.inspector
+                                        .snapshot
+                                        .artifacts
+                                        .retain(|a| !(a.kind == "memory" && a.path == pinned && a.scope == "pinned"));
                                     this.save_inspector_policy(cx);
                                 })),
                         );
@@ -1375,90 +1867,185 @@ impl Conversation {
                 }
             }
             Tab::Configuration => {
+                let mut shown = 0;
                 for (key, value) in &self.inspector.snapshot.config {
-                    if matches(&format!("{key} {value}")) {
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(format!("{key} = {value}"))
-                                .child(
-                                    div().text_color(content(0.4)).child(
-                                        self.inspector
-                                            .snapshot
-                                            .config_sources
-                                            .get(key)
-                                            .cloned()
-                                            .unwrap_or_default(),
-                                    ),
-                                ),
-                        );
+                    if !matches(&format!("{key} {value}")) {
+                        continue;
                     }
+                    shown += 1;
+                    let source = self
+                        .inspector
+                        .snapshot
+                        .config_sources
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default();
+                    body = body.child(
+                        div()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(content(0.06))
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(content(0.9))
+                                            .child(key.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(content(0.6))
+                                            .child(value.to_string().trim_matches('"').to_owned()),
+                                    ),
+                            )
+                            .when(!source.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(220.))
+                                        .px_2()
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(content(0.06))
+                                        .text_size(px(10.))
+                                        .text_color(content(0.5))
+                                        .truncate()
+                                        .child(source),
+                                )
+                            }),
+                    );
+                }
+                if shown == 0 {
+                    body = body.child(empty_note(
+                        "No settings to show",
+                        "Provider, model and account settings for this chat appear here once they load. Use Refresh above to reload them.",
+                    ));
                 }
             }
             Tab::Requests => {
                 let own = self.inspector.only_session;
-                body=body.child(inspector_action("request-scope","Filter request log by session").child(if own{"This session · show all"}else{"All sessions · show this session"}).on_click(cx.listener(move|this,_,_,cx|{this.inspector.only_session = !own;this.refresh_related_memory(cx);cx.notify();})))
-                    .child(div().text_color(content(0.45)).child("Filters: lane:naming state:failed effort:high session:123. Quote multi-word lanes, for example lane:\"side question\"."));
+                body = body
+                    .child(
+                        chip_button(
+                            "request-scope",
+                            Some("filter"),
+                            if own { "This session" } else { "All sessions" },
+                            Chip::Quiet,
+                        )
+                        .aria_label("Filter request log by session")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inspector.only_session = !own;
+                            this.refresh_related_memory(cx);
+                            cx.notify();
+                        })),
+                    )
+                    .child(note("Filter the log by typing lane:naming, state:failed, effort:high or session:123. Quote lanes with spaces: lane:\"side question\"."));
                 if self.inspector.search_pending {
-                    body = body.child("Searching…");
+                    body = body.child(note("Searching…"));
+                }
+                if self.inspector.requests.is_empty() && !self.inspector.search_pending {
+                    body = body.child(empty_note(
+                        "No requests recorded",
+                        "Each request Monocode sends appears here with its model, timing and token counts.",
+                    ));
                 }
                 for row in self.inspector.requests.iter().take(200) {
-                    if !self.inspector.search_pending {
-                        let number = |key: &str| {
-                            row.data[key]
-                                .as_u64()
-                                .map(|v| format!("{v} ms"))
-                                .unwrap_or("not reported".into())
-                        };
-                        body = body.child(
-                            div()
-                                .p_3()
-                                .rounded_md()
-                                .bg(content(0.04))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(format!(
-                                    "{} · {} · {} · {}",
-                                    row.lane,
-                                    row.provider,
-                                    row.data["resolved_model"]
-                                        .as_str()
-                                        .or(row.model.as_deref())
-                                        .unwrap_or("provider default"),
-                                    row.state
-                                ))
-                                .child(div().text_color(content(0.5)).child(format!(
-                                        "Session {} · Effort {} · Latency {} · First token {}",
-                                        row.session
-                                            .map(|s| s.to_string())
-                                            .unwrap_or("background".into()),
-                                        row.effort.as_deref().unwrap_or("provider default"),
-                                        number("latency_ms"),
-                                        number("first_token_ms")
-                                    )))
-                                .when_some(row.data.get("metrics"), |d, metrics| {
-                                    d.child(format!(
-                                        "Input {} · Output {} · Cache read {} · Cache write {}",
-                                        metrics["input_tokens"],
-                                        metrics["output_tokens"],
-                                        metrics["cache_read_tokens"],
-                                        metrics["cache_write_tokens"]
-                                    ))
-                                })
-                                .child(
-                                    row.data["estimated_api_cost_usd"]
-                                        .as_f64()
-                                        .map(|cost| format!("API-equivalent estimate: ${cost:.6}"))
-                                        .unwrap_or("API cost not reported or unpriced".into()),
-                                )
-                                .when_some(row.data["error"].as_str(), |d, error| {
-                                    d.child(error.to_owned())
-                                }),
-                        );
+                    if self.inspector.search_pending {
+                        continue;
                     }
+                    let number = |key: &str| {
+                        row.data[key]
+                            .as_u64()
+                            .map(|v| format!("{v} ms"))
+                            .unwrap_or("not reported".into())
+                    };
+                    let metric = |key: &str| {
+                        row.data["metrics"][key]
+                            .as_u64()
+                            .map(monocode_core::context::format_tokens)
+                            .unwrap_or_else(|| "-".into())
+                    };
+                    body = body.child(
+                        surface_panel()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(content(0.9))
+                                            .child(row.lane.clone()),
+                                    )
+                                    .child(state_pill(&row.state))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(content(0.5))
+                                            .child(format!(
+                                                "{} · {}",
+                                                row.provider,
+                                                row.data["resolved_model"]
+                                                    .as_str()
+                                                    .or(row.model.as_deref())
+                                                    .unwrap_or("provider default")
+                                            )),
+                                    ),
+                            )
+                            .child(note(format!(
+                                "Session {} · effort {} · latency {} · first token {}",
+                                row.session
+                                    .map(|s| s.to_string())
+                                    .unwrap_or("background".into()),
+                                row.effort.as_deref().unwrap_or("provider default"),
+                                number("latency_ms"),
+                                number("first_token_ms")
+                            )))
+                            .when(row.data.get("metrics").is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_x_4()
+                                        .gap_y_1()
+                                        .text_size(px(11.))
+                                        .text_color(content(0.7))
+                                        .child(format!("Input {}", metric("input_tokens")))
+                                        .child(format!("Output {}", metric("output_tokens")))
+                                        .child(format!("Cache read {}", metric("cache_read_tokens")))
+                                        .child(format!("Cache write {}", metric("cache_write_tokens"))),
+                                )
+                            })
+                            .child(note(
+                                row.data["estimated_api_cost_usd"]
+                                    .as_f64()
+                                    .map(|cost| format!("API-equivalent estimate ${cost:.6}"))
+                                    .unwrap_or("API cost not reported or unpriced".into()),
+                            ))
+                            .when_some(row.data["error"].as_str(), |d, error| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(gpui::rgb(0xf87171))
+                                        .child(error.to_owned()),
+                                )
+                            }),
+                    );
                 }
             }
             Tab::Cache => {
@@ -1475,41 +2062,66 @@ impl Conversation {
                     self.inspector.policy.cache_retention_seconds,
                     monocode_core::time::now_ms(),
                 );
-                body=body.child(metrics.map(|m|format!("Cache read: {} tokens · Cache write: {} tokens",m.cache_read_tokens,m.cache_write_tokens)).unwrap_or("Cache token counts have not been reported".into()))
-                    .child(data["estimated_seconds_remaining"].as_u64().map(|s|format!("Configured retention estimate: {s}s remaining")).unwrap_or("Cache residency is not reported".into()))
-                    .child("Cache residency and warming are controlled by the selected provider. A configured retention interval is an estimate, not a provider guarantee.");
+                let tokens = metrics.map(|m| {
+                    format!(
+                        "{} read · {} written",
+                        monocode_core::context::format_tokens(m.cache_read_tokens),
+                        monocode_core::context::format_tokens(m.cache_write_tokens)
+                    )
+                });
+                let remaining = data["estimated_seconds_remaining"]
+                    .as_u64()
+                    .map(|s| format!("About {s}s left (estimate)"));
+                body = body
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(stat_tile(
+                                "Cache tokens, last turn",
+                                tokens.clone().unwrap_or_else(|| "Not reported".into()),
+                                tokens.is_some(),
+                            ))
+                            .child(stat_tile(
+                                "Cache residency",
+                                remaining.clone().unwrap_or_else(|| "Not reported".into()),
+                                remaining.is_some(),
+                            )),
+                    )
+                    .child(note("The provider controls cache residency and warming. A retention interval you set is an estimate, not a guarantee."));
                 let kind = Kind::from_id(&self.summary.provider);
                 if kind == Kind::Omp {
-                    body=body.child("Native OMP exact-prefix warming")
-                        .child("OMP replays the same main-loop provider request, preserving its model, account, tools and prompt prefix. Refreshes may incur provider usage. The provider applies model support, savings checks and bounded idle/run windows.");
+                    body = body
+                        .child(group_heading("EXACT-PREFIX WARMING"))
+                        .child(note("OMP replays the same main-loop request, keeping its model, account, tools and prompt prefix. Refreshes may use provider quota. The provider applies model support, savings checks and bounded idle and run windows."));
+                    let enabled = !self.busy && !self.inspector.cache_applying;
+                    let mut modes = div().flex().flex_wrap().gap_2();
                     for (mode, label) in [
-                        ("off", "Warming off"),
-                        ("streaming", "Protect active runs"),
-                        ("idle", "Protect active runs and idle gaps"),
+                        ("off", "Off"),
+                        ("streaming", "Active runs"),
+                        ("idle", "Active runs and idle gaps"),
                     ] {
                         let selected = self.settings.cache_warming.as_deref() == Some(mode);
-                        let enabled = !self.busy && !self.inspector.cache_applying;
-                        body =
-                            body.child(
-                                inspector_action(
-                                    match mode {
-                                        "off" => "cache-warm-off",
-                                        "streaming" => "cache-warm-streaming",
-                                        _ => "cache-warm-idle",
-                                    },
-                                    label,
-                                )
-                                .child(if selected {
-                                    format!("✓ {label}")
-                                } else {
-                                    label.into()
-                                })
-                                .opacity(if enabled { 1. } else { 0.45 })
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| this.apply_cache_warming(mode, cx),
-                                )),
-                            );
+                        modes = modes.child(
+                            choice(
+                                match mode {
+                                    "off" => "cache-warm-off",
+                                    "streaming" => "cache-warm-streaming",
+                                    _ => "cache-warm-idle",
+                                },
+                                label,
+                                selected,
+                            )
+                            .opacity(if enabled { 1. } else { 0.45 })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if enabled {
+                                    this.apply_cache_warming(mode, cx)
+                                }
+                            })),
+                        );
                     }
+                    body = body.child(modes);
                     let cache = &self.inspector.cache_evidence;
                     body=body.child(cache["mode"].as_str().map(|m|format!("Provider acknowledged mode: {m}")).unwrap_or("No native warming acknowledgement for this session yet".into()))
                         .child(cache["last_outcome"].as_str().map(|v|format!("Last actual refresh: {v} · {}",cache["last_metrics"])).unwrap_or("No cache refresh outcome reported".into()))
@@ -1528,7 +2140,7 @@ impl Conversation {
                     }
                     body=body.child("Use Refresh to read the latest off-transcript warming evidence. Actual warm requests appear in Requests under cache-warming.");
                 } else {
-                    body=body.child("This harness has no native exact-prefix warming API exposed to Monocode. Its cache is automatic/provider-managed; no synthetic chat pings are sent. Advertised model retention controls appear below when available.");
+                    body = body.child(note("This harness manages its cache itself and exposes no warming control. Monocode sends no keep-alive requests. Retention options the model advertises appear below."));
                 }
                 if let Some(model) = self.model_info() {
                     for (ix, control) in model.controls.iter().enumerate().filter(|(_, control)| {
@@ -1538,26 +2150,31 @@ impl Conversation {
                                 .contains(word)
                         })
                     }) {
-                        body = body.child(control.name.clone());
-                        for (choice, (value, label)) in control.choices.iter().enumerate() {
+                        body = body.child(group_heading(control.name.to_uppercase()));
+                        let current = self
+                            .settings
+                            .model_settings
+                            .get(&control.id)
+                            .unwrap_or(&control.current);
+                        let mut options = div().flex().flex_wrap().gap_2();
+                        for (position, (value, label)) in control.choices.iter().enumerate() {
                             let encoded = format!(
                                 "model-setting:{}",
                                 serde_json::to_string(&(control.id.clone(), value.clone()))
                                     .unwrap()
                             );
-                            body = body.child(
-                                div()
-                                    .id(("cache-provider-control", ix * 1000 + choice))
-                                    .cursor_pointer()
-                                    .p_2()
-                                    .rounded_md()
-                                    .hover(|s| s.bg(content(0.08)))
-                                    .child(label.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.menu_choice(&encoded, cx)
-                                    })),
+                            options = options.child(
+                                choice(
+                                    ("cache-provider-control", ix * 1000 + position),
+                                    label.clone(),
+                                    current == value,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.menu_choice(&encoded, cx)
+                                })),
                             );
                         }
+                        body = body.child(options);
                     }
                 }
                 if let Some(accounts) = crate::accounts::get(cx) {
@@ -1623,55 +2240,87 @@ impl Conversation {
                         }
                     }
                 }
-                for seconds in [None, Some(300), Some(3600)] {
-                    body = body.child(
-                        div()
-                            .id(("cache-retention", seconds.unwrap_or(0) as usize))
-                            .cursor_pointer()
-                            .rounded_md()
-                            .p_2()
-                            .hover(|s| s.bg(content(0.08)))
-                            .child(
-                                seconds
-                                    .map(|s| format!("Estimate {s}s retention"))
-                                    .unwrap_or("No retention estimate".into()),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.inspector.policy.cache_retention_seconds = seconds;
-                                this.save_inspector_policy(cx);
-                            })),
-                    )
+                body = body.child(group_heading("RETENTION ESTIMATE"));
+                let mut estimates = div().flex().flex_wrap().gap_2();
+                for (seconds, label) in [(None, "None"), (Some(300), "5 minutes"), (Some(3600), "1 hour")] {
+                    estimates = estimates.child(
+                        choice(
+                            ("cache-retention", seconds.unwrap_or(0) as usize),
+                            label,
+                            self.inspector.policy.cache_retention_seconds == seconds,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inspector.policy.cache_retention_seconds = seconds;
+                            this.save_inspector_policy(cx);
+                        })),
+                    );
                 }
+                body = body.child(estimates);
             }
             Tab::Compaction => {
-                body=body.child("Compaction is performed by the provider. The full local transcript and recorded edits remain available after compaction.")
-                    .child(inspector_action("inspector-compact","Compact this conversation").child("Compact now").on_click(cx.listener(|this,_,_,cx|{if this.settings.mono.is_none(){this.compact_context(cx)}else{this.status="Compaction of managed workers is owned by their provider".into();cx.notify();}})))
-                    .child(inspector_action("inspector-recover","Continue from saved history").child("Continue in copied-context branch").on_click(cx.listener(|this,_,_,cx|this.duplicate_session_as_context(cx))))
-                    .children(self.inspector_model_controls(&["compact","prun","repeat"],"compaction-control",cx));
-                for minutes in [None, Some(5), Some(15), Some(60)] {
-                    body = body.child(
-                        div()
-                            .id(("idle-compact", minutes.unwrap_or(0) as usize))
-                            .cursor_pointer()
-                            .p_2()
-                            .rounded_md()
-                            .hover(|s| s.bg(content(0.08)))
-                            .child(
-                                minutes
-                                    .map(|m| {
-                                        format!("Compact after {m} idle minutes, above 70% context")
-                                    })
-                                    .unwrap_or("Idle compaction off".into()),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.inspector.policy.idle_compact_minutes = minutes;
-                                this.inspector.policy.compact_threshold_percent = 70;
-                                this.save_inspector_policy(cx);
-                            })),
-                    )
-                }
                 body = body
-                    .child("Recorded compaction and repeated output · local transcript retained");
+                    .child(note("The provider compacts the conversation. Your full local transcript and recorded edits stay available afterwards."))
+                    .child(
+                        surface_panel()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(content(0.9))
+                                    .child("Free up context"),
+                            )
+                            .child(note("Summarise older messages now, or start a branch that carries the saved history into a fresh context."))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        chip_button("inspector-compact", Some("refresh-cw"), "Compact now", Chip::Primary)
+                                            .aria_label("Compact this conversation")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.settings.mono.is_none() {
+                                                    this.compact_context(cx)
+                                                } else {
+                                                    this.status = "Compaction of managed workers is owned by their provider".into();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        chip_button("inspector-recover", Some("git-branch-2"), "Continue in a branch", Chip::Quiet)
+                                            .aria_label("Continue from saved history in a copied-context branch")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.duplicate_session_as_context(cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .children(self.inspector_model_controls(&["compact", "prun", "repeat"], "compaction-control", cx))
+                    .child(group_heading("COMPACT WHEN IDLE"))
+                    .child(note("Compact automatically after the chat sits idle, once context passes 70%."));
+                let mut idle = div().flex().flex_wrap().gap_2();
+                for (minutes, label) in [
+                    (None, "Off"),
+                    (Some(5), "After 5 min"),
+                    (Some(15), "After 15 min"),
+                    (Some(60), "After 1 hour"),
+                ] {
+                    idle = idle.child(
+                        choice(
+                            ("idle-compact", minutes.unwrap_or(0) as usize),
+                            label,
+                            self.inspector.policy.idle_compact_minutes == minutes,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inspector.policy.idle_compact_minutes = minutes;
+                            this.inspector.policy.compact_threshold_percent = 70;
+                            this.save_inspector_policy(cx);
+                        })),
+                    );
+                }
+                body = body.child(idle).child(group_heading("COMPACTION AND REPEATED OUTPUT"));
+                let mut any = false;
                 for (ix, evidence) in self
                     .inspector
                     .snapshot
@@ -1681,33 +2330,51 @@ impl Conversation {
                     .chain(&self.inspector.snapshot.maintenance.repeated_outputs)
                     .enumerate()
                 {
+                    any = true;
                     let evidence = evidence.clone();
                     body = body.child(
-                        div()
+                        surface_panel()
                             .id(("context-evidence", ix))
-                            .p_2()
-                            .rounded_md()
-                            .bg(content(0.04))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(format!(
-                                "{} · {} occurrence(s)\n{}",
-                                evidence.label, evidence.count, evidence.excerpt
-                            ))
                             .child(
-                                inspector_action(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(content(0.9))
+                                            .child(evidence.label.clone()),
+                                    )
+                                    .child(note(format!("{} occurrence(s)", evidence.count))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(content(0.6))
+                                    .child(evidence.excerpt.clone()),
+                            )
+                            .child(
+                                chip_button(
                                     "reveal-context-evidence",
-                                    "Reveal original transcript evidence",
+                                    None,
+                                    "Reveal in conversation",
+                                    Chip::Quiet,
                                 )
-                                .child("Reveal in conversation")
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.reveal_inspector_evidence(&evidence, window, cx)
-                                    },
-                                )),
+                                .aria_label("Reveal original transcript evidence")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reveal_inspector_evidence(&evidence, window, cx)
+                                })),
                             ),
                     );
+                }
+                if !any {
+                    body = body.child(empty_note(
+                        "Nothing compacted yet",
+                        "When a chat is compacted or repeats long output, the evidence is listed here and you can jump to it.",
+                    ));
                 }
             }
         }

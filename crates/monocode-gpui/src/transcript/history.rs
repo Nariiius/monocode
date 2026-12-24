@@ -91,15 +91,23 @@ impl TranscriptView {
     pub(crate) fn set_turns(&mut self, turns: HashMap<usize, monocode_core::agent::TurnInfo>) {
         let base = self.base;
         self.turns.retain(|&turn, _| turn <= base);
-        self.turns
-            .extend(turns.into_iter().map(|(turn, info)| (turn + base, info)));
+        self.turns.extend(turns.into_iter().map(|(turn, mut info)| {
+            info.joined_turn = info.joined_turn.map(|root| root + base);
+            (turn + base, info)
+        }));
     }
     /// The window's turn receipts, keyed by store row, as settings save them.
     pub(crate) fn window_turns(&self) -> HashMap<usize, monocode_core::agent::TurnInfo> {
         self.turns
             .iter()
             .filter(|(turn, _)| **turn > self.base)
-            .map(|(turn, info)| (turn - self.base, info.clone()))
+            .map(|(turn, info)| {
+                let mut info = info.clone();
+                info.joined_turn = info
+                    .joined_turn
+                    .and_then(|root| root.checked_sub(self.base));
+                (turn - self.base, info)
+            })
             .collect()
     }
     /// Reveal a saved search hit. Its row counts from the first turn, so read
@@ -266,7 +274,9 @@ impl TranscriptView {
         map(&mut self.reveals, f);
         map(&mut self.step_queue, f);
         map(&mut self.turns, f);
-        map(&mut self.elapsed, f);
+        for info in self.turns.values_mut() {
+            info.joined_turn = info.joined_turn.and_then(f);
+        }
         map(&mut self.fold_targets, f);
         for target in self.fold_targets.values_mut() {
             *target = target.and_then(f);
@@ -342,7 +352,6 @@ impl TranscriptView {
         self.prompt_rise_pending = false;
         self.introduced_prompt = None;
         self.turns.retain(|&start, _| start < len);
-        self.elapsed.retain(|&start, _| start < len);
         self.expanded.retain(|&start| start < len);
         self.phases.retain(|&start, _| start < len);
         self.phase_layouts.clear();
@@ -648,13 +657,22 @@ mod tests {
             view.mono_mode("mono", 0xffffff, "Mono");
             view.install_prepared_history(PreparedHistory::new(full[50..].to_vec(), true), cx);
             view.set_history_pager(Some(50), Some(pager));
-            view.set_turns(HashMap::from([(
-                1,
-                TurnInfo {
-                    model: "Window".into(),
-                    ..Default::default()
-                },
-            )]));
+            view.set_turns(HashMap::from([
+                (
+                    1,
+                    TurnInfo {
+                        model: "Window".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    3,
+                    TurnInfo {
+                        joined_turn: Some(1),
+                        ..Default::default()
+                    },
+                ),
+            ]));
             assert!(!view.history_complete());
             view.list.pause_following_tail();
             view.list.scroll_to(ListOffset {
@@ -675,7 +693,9 @@ mod tests {
             assert_eq!(view.turns[&1].model, "Model 15");
             assert_eq!(view.turns[&21].model, "Window");
             assert_eq!(view.window_turns()[&1].model, "Window");
-            assert_eq!(view.window_turns().len(), 1);
+            assert_eq!(view.turns[&23].joined_turn, Some(21));
+            assert_eq!(view.window_turns()[&3].joined_turn, Some(1));
+            assert_eq!(view.window_turns().len(), 2);
             let restored = view.list.logical_scroll_top();
             assert_eq!(view.rows[restored.item_ix].key, (key.0 + 20, key.1));
             assert_eq!(restored.offset_in_item, px(5.));
@@ -696,13 +716,15 @@ mod tests {
             assert_eq!(view.turns[&1].model, "Model 0");
             assert_eq!(view.turns[&31].model, "Model 15");
             assert_eq!(view.turns[&51].model, "Window");
+            assert_eq!(view.turns[&53].joined_turn, Some(51));
 
             // Reopening numbers rows from the window again.
             view.restore_history(full[50..].to_vec(), cx);
             assert_eq!(view.base, 0);
             assert_eq!(view.history_rows(), &full[50..]);
-            assert_eq!(view.turns.len(), 1);
+            assert_eq!(view.turns.len(), 2);
             assert_eq!(view.turns[&1].model, "Window");
+            assert_eq!(view.turns[&3].joined_turn, Some(1));
         });
     }
 

@@ -13,7 +13,8 @@ use {
         runtime::{AnyObject, ProtocolObject},
     },
     objc2_app_kit::{
-        NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView, NSWindowOrderingMode,
+        NSBitmapImageFileType, NSBitmapImageRep, NSEventModifierFlags, NSImage, NSView,
+        NSWindowOrderingMode,
     },
     objc2_foundation::{
         NSData, NSDictionary, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -45,6 +46,8 @@ pub(crate) struct Page {
     downloads: PathBuf,
     visible: bool,
     locked: bool,
+    #[cfg(target_os = "macos")]
+    system_links: bool,
     remote: Option<monocode_core::browser::remote::Remote>,
     remote_pending: std::cell::RefCell<Vec<RemoteReply>>,
     remote_image: Option<std::sync::Arc<gpui::Image>>,
@@ -192,6 +195,8 @@ impl Page {
             downloads,
             visible: true,
             locked: false,
+            #[cfg(target_os = "macos")]
+            system_links: false,
             remote: None,
             remote_pending: Default::default(),
             remote_image: None,
@@ -201,6 +206,10 @@ impl Page {
             #[cfg(target_os = "macos")]
             host: Rc::new(RefCell::new(None)),
         }
+    }
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_system_links(&mut self, enabled: bool) {
+        self.system_links = enabled;
     }
     pub(crate) fn visible(&mut self, visible: bool) {
         self.visible = visible;
@@ -303,57 +312,6 @@ impl Page {
             "JSON.stringify((()=>{{try{{if(location.origin!=='https://claude.ai')throw Error('Claude origin required');return {{result:(()=>{{{script}}})()}}}}catch(e){{return {{error:String(e)}}}}}})())"
         );
         evaluate(&web, &source, reply);
-    }
-    #[cfg(all(feature = "ui-audit", target_os = "macos"))]
-    pub(crate) fn audit_qwen_script(
-        &self,
-        script: &str,
-        reply: impl FnOnce(Result<Value, String>) + 'static,
-    ) {
-        let Some(web) = self.host.borrow().as_ref().map(|h| h.web.clone()) else {
-            self.defer(move || reply(Err("Qwen page is not mounted".into())));
-            return;
-        };
-        let source = format!(
-            "JSON.stringify((()=>{{try{{if(location.origin!=='https://chat.qwen.ai')throw Error('Qwen origin required');return {{result:(()=>{{{script}}})()}}}}catch(e){{return {{error:String(e)}}}}}})())"
-        );
-        evaluate(&web, &source, reply);
-    }
-    pub(crate) fn qwen(
-        &self,
-        action: &str,
-        input: &Value,
-        reply: impl FnOnce(Result<Value, String>) + 'static,
-    ) {
-        #[cfg(target_os = "macos")]
-        {
-            let Some(host) = self.host.borrow().as_ref().map(|h| h.web.clone()) else {
-                self.defer(move || reply(Err("The browser page is still opening".into())));
-                return;
-            };
-            // Qwen renders its user text on animation frames. Its background
-            // account host must continue page layout for DOM ownership checks.
-            unsafe {
-                host.configuration()
-                    .preferences()
-                    .setInactiveSchedulingPolicy(objc2_web_kit::WKInactiveSchedulingPolicy::None);
-            }
-            let source = monocode_core::provider::qwen_web::source(action, input);
-            #[cfg(feature = "ui-audit")]
-            let source = std::env::var_os("MONOCODE_QWEN_AUDIT_DIR")
-                .and_then(|r| std::fs::read_to_string(std::path::PathBuf::from(r).join("adapter.js")).ok())
-                .map(|script| {
-                    let action = serde_json::to_string(action).unwrap();
-                    format!("JSON.stringify((()=>{{try{{const run={script};return {{result:run({action},{input})}}}}catch(e){{return {{error:String(e)}}}}}})())")
-                }).unwrap_or(source);
-
-            let callbacks = self.callbacks.clone();
-            evaluate(&host, &source, move |result| {
-                queue_callback(&callbacks, move || reply(result))
-            });
-        }
-        #[cfg(not(target_os = "macos"))]
-        self.defer(move || reply(Err("Qwen Web currently requires macOS".into())));
     }
     /// Fixed, origin-checked Claude web adapter. This exposes no arbitrary
     /// script transport and never supplies a native bridge to website code.
@@ -650,6 +608,7 @@ struct DelegateState {
     entity: gpui::WeakEntity<Page>,
     app: gpui::AsyncApp,
     folder: PathBuf,
+    system_links: bool,
     downloads: RefCell<std::collections::HashMap<usize, Retained<WKDownload>>>,
 }
 #[cfg(target_os = "macos")]
@@ -680,6 +639,15 @@ define_class!(
                 .and_then(|u| u.absoluteString())
                 .map(|s| s.to_string())
                 .unwrap_or_default();
+            if self.ivars().system_links
+                && unsafe { action.navigationType() } == WKNavigationType::LinkActivated
+                && unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command)
+                && (url.starts_with("https://") || url.starts_with("http://"))
+            {
+                self.ivars().app.clone().update(|cx| cx.open_url(&url));
+                reply.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            }
             let allowed = url.starts_with("https://")
                 || url.starts_with("http://")
                 || url == "about:blank"
@@ -839,6 +807,7 @@ impl gpui::Render for Page {
             let profile = self.profile.clone();
             let visible = self.visible;
             let locked = self.locked;
+            let system_links = self.system_links;
             let app = cx.to_async();
             let entity = cx.entity().downgrade();
             let folder = self.downloads.clone();
@@ -948,6 +917,7 @@ impl gpui::Render for Page {
                                 entity: entity.clone(),
                                 app: app.clone(),
                                 folder: folder.clone(),
+                                system_links,
                                 downloads: RefCell::default(),
                             });
                             let handler: Retained<Delegate> = msg_send![super(handler), init];

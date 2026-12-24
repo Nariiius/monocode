@@ -712,9 +712,13 @@ mod tests {
     }
     #[gpui::test]
     fn documents_are_selectable_and_copy_without_chat_actions(cx: &mut TestAppContext) {
-        let view =
-            cx.new(|cx| TranscriptView::document("# QA note\n\nSelect **this** text.".into(), cx));
-        view.update(cx, |view, cx| {
+        cx.update(crate::input::bind);
+        let window = cx.add_window(|_, cx| {
+            TranscriptView::document("# QA note\n\nSelect **this** text.".into(), cx)
+        });
+        cx.run_until_parked();
+        window.update(cx, |view, window, cx| {
+            window.focus(view.selection_focus.as_ref().unwrap(), cx);
             let row = view
                 .rows
                 .iter()
@@ -732,6 +736,20 @@ mod tests {
             }
             assert_eq!(view.selected_text().as_deref(), Some("this"));
             assert!(view.selection_menu(cx).is_some());
+        }).unwrap();
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        };
+        cx.simulate_keystrokes(window.into(), shortcut);
+        cx.update(|cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("this")
+            )
         });
     }
 }

@@ -173,12 +173,32 @@ impl Conversation {
         self.save_goal(cx);
     }
 
+    /// The goal belongs to the session. When the session now runs on another
+    /// provider or account, move the goal along instead of refusing to resume.
+    fn reconcile_goal_binding(&mut self, cx: &mut Context<Self>) {
+        if self.goal.in_flight || self.busy {
+            return;
+        }
+        let binding = self.goal_binding();
+        let Some(goal) = self.goal.goal.as_mut() else {
+            return;
+        };
+        if matches!(goal.status, Status::Completed | Status::Cancelled) {
+            return;
+        }
+        if let Ok(Some(note)) = goal.rebind(&binding) {
+            self.status = note;
+            self.save_goal(cx);
+        }
+    }
+
     pub(super) fn goal_command(&mut self, request: &str, cx: &mut Context<Self>) {
         self.restore_goal();
         let command = match request.trim() {
             "stop" | "off" | "reset" | "none" | "cancel" | "drop" => "clear",
             command => command,
         };
+        self.reconcile_goal_binding(cx);
         let mut native = self.goal.goal.as_ref().is_some_and(|goal| goal.native);
         if command == "clear" && !native {
             self.cancel_goal(cx);
@@ -344,6 +364,8 @@ impl Conversation {
             return;
         }
         let mut candidate = self.goal.goal.clone();
+        let mut handed_over = false;
+        let mut seed_board: Option<(String, Vec<String>)> = None;
         if command == "resume" {
             let Some(goal) = candidate.as_mut() else {
                 self.status = "No saved goal to resume".into();
@@ -355,11 +377,28 @@ impl Conversation {
                 cx.notify();
                 return;
             }
+            match goal.rebind(&binding) {
+                Ok(Some(note)) => {
+                    handed_over = true;
+                    self.status = note;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.status = error;
+                    cx.notify();
+                    return;
+                }
+            }
             if let Err(error) = goal.resume(&binding) {
                 self.status = error;
                 cx.notify();
                 return;
             }
+            // The goal follows the session: send it natively where the
+            // provider supports that, and drive it locally otherwise.
+            goal.native = supports_native_goal(Kind::from_id(&self.summary.provider))
+                && goal.binding.provider_id.is_some()
+                && !handed_over;
         } else {
             if self
                 .goal
@@ -371,9 +410,15 @@ impl Conversation {
                 cx.notify();
                 return;
             }
-            match Goal::create(command, binding) {
+            let (objective, checks) = goal::parse_objective(command);
+            match Goal::create(&objective, binding) {
                 Ok(mut goal) => {
-                    goal.native = supports_native_goal(Kind::from_id(&self.summary.provider));
+                    seed_board = Some((goal.objective.clone(), checks.clone()));
+                    goal.checks = checks;
+                    // Done checks are run by Monocode, so a goal with checks is
+                    // always driven locally and the checks decide completion.
+                    goal.native = goal.checks.is_empty()
+                        && supports_native_goal(Kind::from_id(&self.summary.provider));
                     candidate = Some(goal);
                 }
                 Err(error) => {
@@ -395,12 +440,25 @@ impl Conversation {
         if !self.save_goal(cx) {
             return;
         }
+        if let Some((objective, checks)) = seed_board {
+            let seeded = locked(&self.store).and_then(|store| {
+                monocode_core::task_board::seed_goal(
+                    &store.discovery_data_dir(),
+                    self.summary.id,
+                    &objective,
+                    &checks,
+                )
+            });
+            if seeded.is_ok() {
+                self.sync_tasks_from_history(cx);
+            }
+        }
         self.input.update(cx, |input, cx| {
             input.take(cx);
         });
         self.goal.expanded = false;
         if let Some(goal) = self.goal.goal.as_ref().filter(|goal| goal.native) {
-            let action = if command == "resume" {
+            let action = if command == "resume" && !handed_over {
                 NativeGoalAction::Resume {
                     objective: goal.objective.clone(),
                 }
@@ -540,6 +598,57 @@ impl Conversation {
         }
         if !self.save_goal(cx) {
             return;
+        }
+        let checks = self
+            .goal
+            .goal
+            .as_ref()
+            .filter(|goal| matches!(goal.status, Status::Running | Status::Completed))
+            .map(|goal| goal.checks.clone())
+            .unwrap_or_default();
+        if !checks.is_empty() {
+            let cwd = std::path::PathBuf::from(self.execution_cwd().to_string());
+            self.status = format!("Running {} done check(s)…", checks.len());
+            cx.notify();
+            self.goal.pending = Some(cx.spawn(async move |this, cx| {
+                let outcomes = cx
+                    .background_executor()
+                    .spawn(async move {
+                        goal::run_checks(&checks, &cwd, Duration::from_secs(300))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.goal.pending = None;
+                    if let Some(goal) = this.goal.goal.as_mut() {
+                        goal.apply_checks(&outcomes);
+                    }
+                    this.status.clear();
+                    if this.save_goal(cx) {
+                        this.continue_goal(cx);
+                    }
+                });
+            }));
+            return;
+        }
+        self.continue_goal(cx);
+    }
+    /// Decide what follows a settled turn: stop, wait for the user, or start the next.
+    fn continue_goal(&mut self, cx: &mut Context<Self>) {
+        let ended = self.goal.goal.as_ref().and_then(|goal| match goal.status {
+            Status::Completed => Some((true, monocode_core::tool::tasks::TaskStatus::Completed)),
+            Status::Blocked => Some((false, monocode_core::tool::tasks::TaskStatus::Blocked)),
+            _ => None,
+        });
+        if let Some((completed, fallback)) = ended {
+            let _ = locked(&self.store).and_then(|store| {
+                monocode_core::task_board::settle_goal(
+                    &store.discovery_data_dir(),
+                    self.summary.id,
+                    completed,
+                    fallback,
+                )
+            });
+            self.sync_tasks_from_history(cx);
         }
         let Some(goal) = self.goal.goal.as_ref() else {
             return;
@@ -724,8 +833,8 @@ impl Conversation {
             .debug_selector(|| "local-goal-progress".into())
             .role(Role::Group)
             .aria_label("Goal progress")
-            .mx_3()
-            .my_2()
+            .mx_2()
+            .mb(px(6.))
             .p_3()
             .min_w_0()
             .max_h(px(180.))

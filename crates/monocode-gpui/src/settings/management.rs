@@ -7,7 +7,9 @@ use monocode_core::provider::Kind;
 pub(super) enum Target {
     Cli(Kind),
     Mcp,
-    Skill,
+    EditFile(std::path::PathBuf),
+    HermesConfig(std::path::PathBuf),
+    Skill(Option<std::path::PathBuf>),
     Worktree,
     DeleteTree(data::Tree),
     ResetMono(super::MonoSetting),
@@ -24,7 +26,9 @@ pub(super) struct Editor {
     pub busy: bool,
     pub error: Option<String>,
     pub editing: bool,
+    pub skill_availability: monocode_core::skills::Availability,
     pub inspection: Option<monocode_core::cli::Inspection>,
+    file_snapshot: Option<(std::path::PathBuf, Option<String>)>,
     previous: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -42,7 +46,7 @@ impl SettingsView {
         let (label, placeholder) = match target {
             Target::Cli(_) => ("CLI path", "Auto-detected path"),
             Target::Mcp => ("Name (optional with mcpServers)", "my-server"),
-            Target::Skill => ("Skill name", "skill-name"),
+            Target::Skill(_) => ("Skill name", "skill-name"),
             _ => ("New branch name", "feature/my-task"),
         };
         let name = cx.new(|cx| {
@@ -62,12 +66,17 @@ impl SettingsView {
                 )
             });
         }
-        if matches!(target, Target::Skill) {
+        if matches!(target, Target::Skill(_)) {
+            self.skill_availability_editor = None;
             name.update(cx, |input, cx| {
                 input.set_font_size(13.);
                 input.set_text(monocode_core::skills::slug_name(&self.skill_query), cx);
             });
         }
+        let file = match &target {
+            Target::EditFile(path) | Target::HermesConfig(path) => Some(path.clone()),
+            _ => None,
+        };
         let body=cx.new(|cx|Input::multiline_field("JSON configuration", "{\"mcpServers\":{\"my-server\":{\"command\":\"npx\",\"args\":[\"-y\",\"example-mcp\"]}}}",cx));
         let subscriptions = vec![
             cx.subscribe(&name, |_, _, _: &input::Changed, cx| cx.notify()),
@@ -82,23 +91,22 @@ impl SettingsView {
             Target::Cli(_) | Target::DeleteTree(_) | Target::ResetMono(_)
         ) {
             window.focus(&self.focus, cx);
+        } else if file.is_some() {
+            window.focus(&body.read(cx).focus_handle(cx), cx);
         } else {
             window.focus(&name.read(cx).focus_handle(cx), cx);
         }
-        let provider = if self.mcp_filter == "all" {
+        let provider = if !monocode_core::mcp::ADD_PROVIDERS
+            .iter()
+            .any(|(id, _)| *id == self.mcp_filter)
+        {
             "claude".into()
         } else {
             self.mcp_filter.clone()
         };
-        let scope = if matches!(target, Target::Skill) {
-            if self.selected_project.is_empty() || self.selected_project == "~" {
-                "user"
-            } else {
-                "project"
-            }
-        } else if matches!(provider.as_str(), "claude_desktop" | "codex") {
+        let scope = if matches!(provider.as_str(), "claude_desktop" | "codex") {
             "user"
-        } else if provider == "claude" {
+        } else if matches!(provider.as_str(), "claude" | "devin") {
             "local"
         } else {
             "project"
@@ -113,15 +121,69 @@ impl SettingsView {
             base: "HEAD".into(),
             existing: false,
             delete_sessions: false,
-            busy: false,
+            busy: file.is_some(),
             error: None,
             editing: false,
+            skill_availability: Default::default(),
             inspection: None,
+            file_snapshot: None,
             previous,
             _subscriptions: subscriptions,
         });
         if let Target::Cli(kind) = target {
             self.inspect_cli(kind, false, cx);
+        }
+        if let Some(path) = file {
+            use std::io::Read;
+            let can_create = matches!(target, Target::HermesConfig(_));
+            let generation = self.management_generation;
+            let work = cx.background_executor().spawn(async move {
+                let read = || -> std::io::Result<_> {
+                    let path = path.canonicalize()?;
+                    let file = std::fs::File::open(&path)?;
+                    let mut text = String::new();
+                    file.take(2 * 1024 * 1024 + 1).read_to_string(&mut text)?;
+                    Ok((path, Some(text)))
+                };
+                match read() {
+                    Ok((_, Some(text))) if text.len() > 2 * 1024 * 1024 => {
+                        Err("This file is too large to edit in Settings.".into())
+                    }
+                    Err(error)
+                        if can_create
+                            && error.kind() == std::io::ErrorKind::NotFound
+                            && path.symlink_metadata().is_err() =>
+                    {
+                        Ok((path, None))
+                    }
+                    result => result.map_err(|error| error.to_string()),
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.management_generation != generation {
+                        return;
+                    }
+                    if let Some(editor) = &mut this.management {
+                        editor.busy = false;
+                        match result {
+                            Ok((path, text)) => {
+                                editor.body.update(cx, |input, cx| {
+                                    input.set_text(
+                                        text.clone().unwrap_or_else(|| "mcp_servers: {}\n".into()),
+                                        cx,
+                                    )
+                                });
+                                editor.file_snapshot = Some((path, text));
+                            }
+                            Err(error) => editor.error = Some(error),
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -197,7 +259,18 @@ impl SettingsView {
                     {
                         self.selected_project = self.discovery.worktrees.main.clone();
                     }
+                    let edited_skill = self.management.as_ref().and_then(|editor| {
+                        if let Target::EditFile(path) = &editor.target
+                            && self.skill_preview.as_ref() == Some(path)
+                        {
+                            return Some(path.clone());
+                        }
+                        None
+                    });
                     self.management = None;
+                    if let Some(path) = edited_skill {
+                        self.preview_skill(path, cx);
+                    }
                     self.refresh(cx);
                 }
                 Err(e) => editor.error = Some(e),
@@ -224,7 +297,15 @@ impl SettingsView {
         let scope = editor.scope.clone();
         let base = editor.base.clone();
         let existing = editor.existing;
-        if matches!(target, Target::Worktree | Target::Skill) && name.is_empty() {
+        let snapshot = editor.file_snapshot.clone();
+        if matches!(target, Target::EditFile(_) | Target::HermesConfig(_)) && snapshot.is_none() {
+            return;
+        }
+        if matches!(target, Target::Worktree | Target::Skill(None)) && name.is_empty() {
+            return;
+        }
+        let skill_availability = editor.skill_availability.clone();
+        if matches!(target, Target::Skill(_)) && !skill_availability.valid() {
             return;
         }
         editor.busy = true;
@@ -244,11 +325,45 @@ impl SettingsView {
             return;
         }
         let generation = self.management_generation;
+        let profile = if matches!(target, Target::Mcp) {
+            Kind::parse(&provider)
+                .map(|kind| self.provider_profile(kind, cx))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let work = cx.background_executor().spawn(async move {
-            match target {
-                Target::Mcp => monocode_core::mcp::mcp_add(cwd, provider, scope, name, body),
-                Target::Skill => {
-                    monocode_core::skills::create_blank(&cwd, &name, scope == "user").map(|_| ())
+            let changed_provider_config = matches!(
+                target,
+                Target::Mcp | Target::Skill(_) | Target::EditFile(_) | Target::HermesConfig(_)
+            );
+            let mut skill_path = None;
+            let result = match target {
+                Target::Mcp => {
+                    monocode_core::mcp::mcp_add(cwd, provider, scope, name, body, &profile)
+                }
+                Target::EditFile(path) | Target::HermesConfig(path) => {
+                    let (resolved, original) = snapshot.ok_or("File was not loaded")?;
+                    if original.is_some() && path.canonicalize().ok().as_ref() != Some(&resolved) {
+                        return Err("The file moved on disk. Reopen it before saving.".into());
+                    }
+                    monocode_core::mcp::save_file_edit(&resolved, original.as_deref(), body)
+                }
+                Target::Skill(source) => {
+                    let root = super::global_skills_root();
+                    match source {
+                        Some(source) => monocode_core::skills::import_library_skill(
+                            &root,
+                            &source,
+                            &skill_availability,
+                        ),
+                        None => monocode_core::skills::create_library_skill(
+                            &root,
+                            &name,
+                            &skill_availability,
+                        ),
+                    }
+                    .map(|path| skill_path = Some(path))
                 }
                 Target::Worktree => monocode_core::git::create_project_worktree(
                     std::path::Path::new(&cwd),
@@ -258,12 +373,21 @@ impl SettingsView {
                 )
                 .map(|_| ()),
                 _ => Ok(()),
+            };
+            if result.is_ok() && changed_provider_config {
+                monocode_core::provider::configuration_changed();
             }
+            result.map(|_| skill_path)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.management_generation == generation {
+                    let result = result.map(|path| {
+                        if let Some(path) = path {
+                            this.preview_skill(path, cx);
+                        }
+                    });
                     this.management_finished(result, cx);
                 }
             });
@@ -279,6 +403,7 @@ impl SettingsView {
         let name = e.name.clone();
         let body = e.body.clone();
         let busy = e.busy;
+        let file_loaded = e.file_snapshot.is_some();
         name.update(cx, |input, _| input.set_read_only(busy));
         body.update(cx, |input, _| input.set_read_only(busy));
         let error = e.error.clone();
@@ -291,6 +416,14 @@ impl SettingsView {
         let inspection = e.inspection.clone();
         let mut rows = Vec::new();
         match &target {
+            Target::EditFile(path) | Target::HermesConfig(path) => {
+                rows.push(note(path.display().to_string()));
+                if file_loaded {
+                    rows.push(form_field("File contents", body, 140.));
+                } else if busy {
+                    rows.push(note("Reading file…"));
+                }
+            }
             Target::ResetMono(mono) => {
                 let default = monocode_core::mono::Mono {
                     name: String::new(),
@@ -400,23 +533,18 @@ impl SettingsView {
                                 "mcp-provider",
                                 "Provider",
                                 &provider,
-                                [
-                                    ("claude", "Claude Code"),
-                                    ("claude_desktop", "Claude Desktop"),
-                                    ("codex", "Codex"),
-                                    ("cursor", "Cursor"),
-                                    ("opencode", "OpenCode"),
-                                ]
-                                .into_iter()
-                                .map(|(id, label)| (id.into(), label.into(), None))
-                                .collect(),
+                                monocode_core::mcp::ADD_PROVIDERS
+                                    .iter()
+                                    .copied()
+                                    .map(|(id, label)| (id.into(), label.into(), None))
+                                    .collect(),
                                 Some(column),
                                 cx,
                                 |this, v, cx| {
                                     if let Some(e) = &mut this.management {
                                         e.provider = v;
                                         e.scope = match e.provider.as_str() {
-                                            "claude" => "local",
+                                            "claude" | "devin" => "local",
                                             "codex" | "claude_desktop" => "user",
                                             _ => "project",
                                         }
@@ -432,7 +560,7 @@ impl SettingsView {
                                 "mcp-scope",
                                 "Scope",
                                 &scope,
-                                scopes(&provider)
+                                monocode_core::mcp::add_scopes(&provider)
                                     .iter()
                                     .map(|s| {
                                         (
@@ -462,25 +590,7 @@ impl SettingsView {
                 rows.push(form_field("JSON configuration", body, 140.));
                 rows.push(note("Paste one entry from an mcpServers block, or a single server object with a name above."));
             }
-            Target::Skill => {
-                rows.push(form_field("Skill name", name, 32.));
-                rows.push(self.segmented(
-                    "skill-scope",
-                    "Skill scope",
-                    &scope,
-                    &[("project", "Project"), ("user", "Personal")],
-                    cx,
-                    |this, v, cx| {
-                        if let Some(e) = &mut this.management {
-                            e.scope = v.into();
-                        }
-                        cx.notify();
-                    },
-                ));
-                rows.push(note(
-                    "Creates a starter SKILL.md in .agents/skills. Edit it in your file editor.",
-                ));
-            }
+            Target::Skill(_) => {}
             Target::Worktree => {
                 rows.push(note(format!("An independent working copy of {}. Existing uncommitted changes stay in their current working copy.",self.selected_project)));
                 rows.push(self.select(
@@ -714,6 +824,13 @@ impl SettingsView {
         }
         let label = match target {
             Target::Cli(_) => "Save path",
+            Target::EditFile(_) | Target::HermesConfig(_) => {
+                if busy {
+                    "Working…"
+                } else {
+                    "Save file"
+                }
+            }
             Target::Mcp => {
                 if busy {
                     "Adding…"
@@ -721,7 +838,7 @@ impl SettingsView {
                     "Add server"
                 }
             }
-            Target::Skill => {
+            Target::Skill(_) => {
                 if busy {
                     "Creating…"
                 } else {
@@ -759,7 +876,8 @@ impl SettingsView {
                     } else {
                         crate::modal::primary_button("submit-management", label)
                     },
-                    busy,
+                    busy || matches!(target, Target::EditFile(_) | Target::HermesConfig(_))
+                        && !file_loaded,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.submit_management(cx))),
             );
@@ -777,12 +895,13 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let target = self.management.as_ref()?.target.clone();
-        if matches!(target, Target::Skill) {
+        if matches!(target, Target::Skill(_)) {
             return None;
         }
         let title = match target {
             Target::Cli(kind) => format!("{} CLI details", kind.label()),
             Target::Mcp => "Add MCP server".into(),
+            Target::EditFile(_) | Target::HermesConfig(_) => "Edit file".into(),
             Target::Worktree => "Create worktree".into(),
             Target::DeleteTree(_) => "Delete worktree?".into(),
             Target::ResetMono(ref mono) => format!("Reset {} to its defaults?", mono.name),
@@ -826,11 +945,16 @@ impl SettingsView {
                     .debug_selector(|| "settings-management-dialog".into())
                     .role(Role::Dialog)
                     .aria_label(title.clone())
-                    .w(px(if matches!(target, Target::Mcp) {
-                        560.
-                    } else {
-                        448.
-                    }))
+                    .w(px(
+                        if matches!(
+                            target,
+                            Target::Mcp | Target::EditFile(_) | Target::HermesConfig(_)
+                        ) {
+                            560.
+                        } else {
+                            448.
+                        },
+                    ))
                     .max_w_full()
                     .relative()
                     .rounded(px(crate::modal::RADIUS))
@@ -869,13 +993,6 @@ impl SettingsView {
                     .child(div().p_4().child(form)),
             );
         Some(crate::modal::window_overlay(window, overlay).into_any_element())
-    }
-}
-fn scopes(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "claude" => &["local", "project", "user"],
-        "codex" | "claude_desktop" => &["user"],
-        _ => &["project", "user"],
     }
 }
 fn form_field(label: &str, input: Entity<Input>, height: f32) -> AnyElement {

@@ -121,7 +121,7 @@ impl History {
     }
     /// A new checkout clears the search and opens on its cached history.
     fn sync_project(&mut self, cx: &mut Context<Self>) -> bool {
-        let root = self.git.read(cx).root.clone();
+        let root = self.git.read(cx).panel(cx).root.clone();
         if root == self.cwd {
             return false;
         }
@@ -129,6 +129,8 @@ impl History {
         self.request += 1;
         self.loading = false;
         self.error = None;
+        self.selected = None;
+        self.scroll = UniformListScrollHandle::new();
         self.search_open = false;
         self.query.clear();
         self.search
@@ -390,6 +392,7 @@ impl History {
         };
         div()
             .id(("history-row", ix))
+            .debug_selector(move || format!("history-row-{ix}"))
             .role(Role::Button)
             .aria_label(title)
             .aria_selected(active)
@@ -710,6 +713,7 @@ impl Render for History {
         };
         let list_len = self.visible.len();
         let entity = cx.entity();
+        let scope = folder_scope(self.git.read(cx), cx);
         div()
             .id("history")
             .role(Role::TabPanel)
@@ -722,6 +726,7 @@ impl Render for History {
             .flex_col()
             .overflow_hidden()
             .child(self.toolbar(cx))
+            .children(scope)
             .map(|d| match empty {
                 Some((text, centred)) => d.child(
                     div()

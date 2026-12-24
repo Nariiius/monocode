@@ -24,6 +24,25 @@ const LocalImage=Image.extend({addNodeView(){return({node})=>{const dom=document
 // Keep HTML details as one Markdown block: Marked's normal HTML token stops at
 // blank lines, which otherwise detaches nested content from its parent toggle.
 const MarkdownDetails=Details.extend({
+ addAttributes(){return{open:{default:false,parseHTML:e=>e.hasAttribute('open'),renderHTML:({open})=>open?{open:''}:{}}};},
+ addNodeView(){
+  const parent=this.parent?.();
+  if(!parent)return;
+  return props=>{
+   let lastOpen=props.node.attrs.open;
+   const view=parent(props);
+   const update=view.update;
+   if(update){
+    view.update=updatedNode=>{
+     if(updatedNode.type!==props.node.type)return false;
+     if(updatedNode.attrs.open===lastOpen)return true;
+     lastOpen=updatedNode.attrs.open;
+     return update(updatedNode);
+    };
+   }
+   return view;
+  };
+ },
  markdownTokenizer:{name:'details',level:'block',start:src=>src.search(/<details(?:\s|>)/i),tokenize(src,_tokens,lexer){
   const opening=/^<details(?:\s[^>]*)?>/i.exec(src);if(!opening)return;
   let depth=0,end=0;
@@ -259,7 +278,7 @@ function markdown(){
  const frontView=el('details',{class:'frontmatter'},el('summary',{text:'Front matter'}));frontView.open=!!state.frontmatter;
  const frontInput=el('textarea',{value:front,'aria-label':'YAML front matter',oninput:()=>{front=frontInput.value;changed();}});frontView.append(frontInput);frontView.ontoggle=()=>{state.frontmatter=frontView.open;preferences();};
  const scroll=el('div',{class:'scroll'}),mount=el('div');scroll.append(frontView,mount);app.append(scroll);
- editor=new Editor({element:mount,extensions:[StarterKit,Markdown,WikiLinks,TableKit.configure({table:{resizable:true}}),MarkdownDetails.configure({persist:true}),DetailsSummary,DetailsContent,LocalImage.configure({allowBase64:true})],content:body,contentType:'markdown',editorProps:{attributes:{'aria-label':'Markdown document'},handleKeyDown:(_,e)=>{if(e.key==='/'&&!e.metaKey&&!e.ctrlKey)setTimeout(()=>slash(),0);if(e.key==='[')setTimeout(()=>wiki(),0);return false;},handleDrop:(_,event)=>{const file=event.dataTransfer?.files?.[0];if(file?.type.startsWith('image/')){event.preventDefault();if(file.size>1024*1024){message('Image exceeds the 1 MB inline limit. Add it as a workspace file instead.',true);return true;}const reader=new FileReader();reader.onload=()=>editor.chain().focus().setImage({src:reader.result}).run();reader.readAsDataURL(file);return true;}return false;}},onUpdate(){changed();}});
+ editor=new Editor({element:mount,extensions:[StarterKit.configure({trailingNode:false}),Markdown,WikiLinks,TableKit.configure({table:{resizable:false}}),MarkdownDetails.configure({persist:false}),DetailsSummary,DetailsContent,LocalImage.configure({allowBase64:true})],content:body,contentType:'markdown',editorProps:{attributes:{'aria-label':'Markdown document',spellcheck:'false',autocorrect:'off',autocapitalize:'off',autocomplete:'off'},handleKeyDown:(_,e)=>{if(e.key==='/'&&!e.metaKey&&!e.ctrlKey)setTimeout(()=>slash(),0);if(e.key==='[')setTimeout(()=>wiki(),0);return false;},handleDrop:(_,event)=>{const file=event.dataTransfer?.files?.[0];if(file?.type.startsWith('image/')){event.preventDefault();if(file.size>1024*1024){message('Image exceeds the 1 MB inline limit. Add it as a workspace file instead.',true);return true;}const reader=new FileReader();reader.onload=()=>editor.chain().focus().setImage({src:reader.result}).run();reader.readAsDataURL(file);return true;}return false;}},onUpdate({transaction}){if(transaction?.docChanged)changed();}});
  serialize=()=>front+editor.getMarkdown()+(initial.text.endsWith('\n')?'\n':'');
  const run=(name,attrs)=>editor.chain().focus()[name](attrs).run();
  for(const[label,fn]of [['B',()=>run('toggleBold')],['I',()=>run('toggleItalic')],['Heading',()=>run('toggleHeading',{level:2})],['List',()=>run('toggleBulletList')],['Code',()=>run('toggleCodeBlock')],['Table',()=>run('insertTable',{rows:3,cols:3,withHeaderRow:true})],['+ Row',()=>run('addRowAfter')],['− Row',()=>run('deleteRow')],['+ Column',()=>run('addColumnAfter')],['− Column',()=>run('deleteColumn')],['Toggle',()=>run('setDetails')]])b.append(button(label,fn));
@@ -270,7 +289,7 @@ function markdown(){
  function popup(items){document.getElementById('insert-popup')?.remove();const p=el('div',{id:'insert-popup',class:'popup'});const pos=editor.view.coordsAtPos(editor.state.selection.from);p.style.left=Math.min(pos.left,innerWidth-300)+'px';p.style.top=Math.min(pos.bottom,innerHeight-300)+'px';for(const[label,fn]of items)p.append(button(label,()=>{p.remove();fn();}));p.append(button('Cancel',()=>p.remove()));app.append(p);}
  function slash(){const sel=editor.state.selection;if(editor.state.doc.textBetween(Math.max(0,sel.from-1),sel.from)!=='/')return;const execute=fn=>()=>{editor.chain().focus().deleteRange({from:sel.from-1,to:sel.from}).run();fn();};popup([['Heading',execute(()=>run('toggleHeading',{level:2}))],['Bullet list',execute(()=>run('toggleBulletList'))],['Code block',execute(()=>run('toggleCodeBlock'))],['Table',execute(()=>run('insertTable',{rows:3,cols:3,withHeaderRow:true}))],['Nested toggle',execute(()=>run('setDetails'))]]);}
  function wiki(){const sel=editor.state.selection;if(editor.state.doc.textBetween(Math.max(0,sel.from-2),sel.from)!=='[[')return;popup((initial.wiki||[]).slice(0,100).map(path=>[path,()=>editor.chain().focus().deleteRange({from:sel.from-2,to:sel.from}).insertContent({type:'wikiLink',attrs:{target:path.replace(/\.md$/,'')}}).run()]));}
- mount.addEventListener('click',e=>{const wiki=e.target.closest('[data-wiki]');if(wiki){send('open',{path:wiki.dataset.wiki+'.md'});return;}const a=e.target.closest('a');if(a){e.preventDefault();send('open',{path:a.getAttribute('href')});}});
+ mount.addEventListener('click',e=>{const wiki=e.target.closest('[data-wiki]');if(wiki){send('open',{path:wiki.dataset.wiki+'.md'});return;}const a=e.target.closest('a');if(a){e.preventDefault();send('open',{path:a.getAttribute('href'),external:e.metaKey});}});
 }
 
 async function pdf(){

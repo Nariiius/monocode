@@ -976,9 +976,9 @@ impl Inbox {
                                 .when(item.url.is_empty(), |d| d.opacity(0.4))
                                 .on_click({
                                     let url = item.url.clone();
-                                    move |_, _, cx| {
+                                    move |event, window, cx| {
                                         if !url.is_empty() {
-                                            cx.open_url(&url);
+                                            crate::web_links::click(&url, event, window, cx);
                                         }
                                     }
                                 }),
@@ -1324,9 +1324,9 @@ impl Inbox {
                     .text_color(content(0.5))
                     .on_click({
                         let url = comment.url.clone();
-                        move |_, _, cx| {
+                        move |event, window, cx| {
                             if !url.is_empty() {
-                                cx.open_url(&url);
+                                crate::web_links::click(&url, event, window, cx);
                             }
                         }
                     }),
@@ -1700,9 +1700,9 @@ impl Inbox {
                                                             .collect::<String>(),
                                                     ),
                                             )
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |event, window, cx| {
                                                 if !url.is_empty() {
-                                                    cx.open_url(&url);
+                                                    crate::web_links::click(&url, event, window, cx);
                                                 }
                                             }),
                                     ),
@@ -2078,7 +2078,7 @@ impl Inbox {
                             .child(div().flex_1().min_w_0().child(div().text_size(px(12.)).text_color(content(0.85)).child(check.name.clone()))
                                 .child(div().text_size(px(11.)).text_color(content(0.4)).child(check.workflow.clone())))
                             .child(div().text_size(px(11.)).text_color(color).child(check.state.replace('_', " ").to_lowercase()))
-                            .when(url.is_some(), |d| d.child(action(format!("inbox-check-link-{ix}"), "Details ↗").on_click(move |_, _, cx| { if let Some(url) = &url { cx.open_url(url); } })))
+                            .when(url.is_some(), |d| d.child(action(format!("inbox-check-link-{ix}"), "Details ↗").on_click(move |event, window, cx| { if let Some(url) = &url { crate::web_links::click(url, event, window, cx); } })))
                     }))
             }).into_any_element()
     }
@@ -2510,7 +2510,7 @@ impl Inbox {
                             .when(provider == "github", |d| {
                                 d.child(
                                     action("inbox-gh-guide", "Installation guide").on_click(
-                                        |_, _, cx| cx.open_url("https://cli.github.com/"),
+                                        |event, window, cx| crate::web_links::click("https://cli.github.com/", event, window, cx),
                                     ),
                                 )
                             })

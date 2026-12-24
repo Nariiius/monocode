@@ -23,7 +23,7 @@ use monocode_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -217,6 +217,7 @@ pub(crate) struct Changes {
     enabled: bool,
     pub(crate) text_provider: Kind,
     message: Entity<Input>,
+    drafts: HashMap<String, String>,
     amend: Option<(Option<String>, Option<String>)>,
     busy: Option<String>,
     status: Option<String>,
@@ -255,6 +256,7 @@ impl Changes {
             enabled: false,
             text_provider: Kind::Claude,
             message,
+            drafts: HashMap::new(),
             amend: None,
             busy: None,
             status: None,
@@ -301,23 +303,38 @@ impl Changes {
         }
     }
     fn index(&self, cx: &App) -> Option<DiffIndex> {
-        self.git.read(cx).index.clone()
+        self.git.read(cx).panel(cx).index.clone()
+    }
+    fn repo_actions(&self, cx: &App) -> bool {
+        let git = self.git.read(cx);
+        git.panel_folder(cx).is_none()
+            || git
+                .panel(cx)
+                .index
+                .as_ref()
+                .is_some_and(|index| index.repo_prefix.as_deref() == Some(""))
     }
     fn index_changed(&mut self, cx: &mut Context<Self>) {
-        let git = self.git.read(cx);
-        let project = git.project().to_owned();
-        if project != self.cwd {
-            // Checkouts don't share drafts or in-flight generation.
-            self.cwd = project;
+        let folder = self.git.read(cx).panel(cx).project();
+        if folder != self.cwd {
+            let previous = std::mem::replace(&mut self.cwd, folder.to_owned());
+            let message = self.message.read(cx).content.to_string();
+            if !message.is_empty() {
+                self.drafts.insert(previous, message);
+            }
+            let draft = self.drafts.remove(&self.cwd).unwrap_or_default();
             self.cancel_generate();
             self.amend = None;
             self.pr = None;
             self.pr_branch = None;
+            self.pr_request += 1;
             self.selected = None;
-            self.message
-                .update(cx, |m, cx| m.set_text(String::new(), cx));
+            self.menu = None;
+            self.status = None;
+            self.status_clear = None;
+            self.message.update(cx, |m, cx| m.set_text(draft, cx));
         }
-        let index = self.git.read(cx).index.clone();
+        let index = self.index(cx);
         if let Some((branch, head)) = &self.amend
             && (index.as_ref().map(|i| &i.branch) != Some(branch)
                 || index.as_ref().map(|i| &i.head) != Some(head))
@@ -336,13 +353,8 @@ impl Changes {
     fn load_pr(&mut self, cx: &mut Context<Self>) {
         self.pr_request += 1;
         let request = self.pr_request;
-        let branch = self
-            .git
-            .read(cx)
-            .index
-            .as_ref()
-            .and_then(|i| i.branch.clone());
-        if self.cwd.is_empty() || self.cwd == "~" || branch.is_none() {
+        let branch = self.index(cx).and_then(|i| i.branch);
+        if self.cwd.is_empty() || self.cwd == "~" || branch.is_none() || !self.repo_actions(cx) {
             self.pr = None;
             return;
         }
@@ -369,7 +381,7 @@ impl Changes {
         )
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let index = self.git.read(cx).index.clone();
+        let index = self.index(cx);
         let (staged, unstaged) = Self::staged_unstaged(index.as_ref());
         let files = index.as_ref().map_or(&[][..], |i| &i.files[..]);
         let mut lines = Vec::new();
@@ -476,13 +488,18 @@ impl Changes {
         }
         self.busy = Some(busy);
         cx.notify();
-        let path = PathBuf::from(&self.cwd);
+        let cwd = self.cwd.clone();
+        let path = PathBuf::from(&cwd);
         let task = cx.background_executor().spawn(async move { work(path) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 this.mutated(cx);
+                if this.cwd != cwd {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(()) => then(this, window, cx),
                     Err(error) => Self::fail(error, window, cx),
@@ -504,7 +521,11 @@ impl Changes {
             return;
         }
         let relative = file.relative.clone();
+        let cwd = self.cwd.clone();
         let start = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.cwd != cwd {
+                return;
+            }
             this.run_git(
                 relative.clone(),
                 move |path| match action {
@@ -549,7 +570,11 @@ impl Changes {
             FileAction::Unstage => "unstage",
             FileAction::Discard => "discard",
         };
+        let cwd = self.cwd.clone();
         let start = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.cwd != cwd {
+                return;
+            }
             this.run_git(
                 key.into(),
                 move |path| match action {
@@ -711,34 +736,41 @@ impl Changes {
             cx.notify();
             return;
         }
-        let path = PathBuf::from(&self.cwd);
+        let cwd = self.cwd.clone();
+        let path = PathBuf::from(&cwd);
         let work = cx
             .background_executor()
             .spawn(async move { scm::head_message(&path) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(head) => {
-                    if this.message.read(cx).content.trim().is_empty() {
-                        this.message.update(cx, |m, cx| m.set_text(head, cx));
-                    }
-                    let index = this.index(cx);
-                    this.amend = Some((
-                        index.as_ref().and_then(|i| i.branch.clone()),
-                        index.and_then(|i| i.head),
-                    ));
-                    cx.notify();
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.cwd != cwd {
+                    return;
                 }
-                Err(error) => Self::fail(error, window, cx),
+                match result {
+                    Ok(head) => {
+                        if this.message.read(cx).content.trim().is_empty() {
+                            this.message.update(cx, |m, cx| m.set_text(head, cx));
+                        }
+                        let index = this.index(cx);
+                        this.amend = Some((
+                            index.as_ref().and_then(|i| i.branch.clone()),
+                            index.and_then(|i| i.head),
+                        ));
+                        cx.notify();
+                    }
+                    Err(error) => Self::fail(error, window, cx),
+                }
             });
         })
         .detach();
     }
 
     fn can_commit(&self, cx: &App) -> bool {
-        let index = self.git.read(cx).index.as_ref();
+        let index = self.git.read(cx).panel(cx).index.as_ref();
         let staged = index.is_some_and(|i| i.files.iter().any(|f| f.staged));
-        (staged || self.amend.is_some())
+        self.repo_actions(cx)
+            && (staged || self.amend.is_some())
             && !self.message.read(cx).content.trim().is_empty()
             && self.busy.is_none()
     }
@@ -771,6 +803,7 @@ impl Changes {
             ));
         }
         self.menu = None;
+        let cwd = self.cwd.clone();
         cx.spawn_in(window, async move |this, cx| {
             for (question, ok) in questions {
                 let Ok(ask) =
@@ -783,7 +816,9 @@ impl Changes {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                this.commit_now(push, create_pr, window, cx)
+                if this.cwd == cwd && this.can_commit(cx) {
+                    this.commit_now(push, create_pr, window, cx);
+                }
             });
         })
         .detach();
@@ -839,7 +874,7 @@ impl Changes {
                 this.mutated(cx);
                 this.load_pr(cx);
                 match result {
-                    Ok(url) => cx.open_url(url.trim()),
+                    Ok(url) => crate::web_links::request(url.trim(), false, window, cx),
                     Err(error) => Self::fail(error, window, cx),
                 }
                 cx.notify();
@@ -972,7 +1007,7 @@ impl Changes {
         cx.notify();
     }
     fn push_options(&self, cx: &App) -> (bool, bool) {
-        let index = self.git.read(cx).index.as_ref();
+        let index = self.git.read(cx).panel(cx).index.as_ref();
         let has_remote = index.is_some_and(|i| i.remote.is_some());
         let diverged = index.is_some_and(|i| i.ahead > 0 && i.behind > 0);
         let head_pushed = index.is_some_and(|i| i.head_pushed);
@@ -985,7 +1020,7 @@ impl Changes {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let index = self.git.read(cx).index.clone();
+        let index = self.index(cx);
         let busy = self.busy.is_some();
         let menu_open = self
             .menu
@@ -1041,7 +1076,7 @@ impl Changes {
                 )
             })
             .child(div().ml_auto())
-            .when(branch.is_some(), |d| {
+            .when(branch.is_some() && self.repo_actions(cx), |d| {
                 d.child(
                     div()
                         .id("branch-actions")
@@ -1078,7 +1113,7 @@ impl Changes {
     }
 
     fn commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let index = self.git.read(cx).index.clone();
+        let index = self.index(cx);
         let has_files = index.as_ref().is_some_and(|i| !i.files.is_empty());
         let generating = self.busy.as_deref() == Some("generate");
         let can_generate = has_files && self.busy.is_none();
@@ -1407,7 +1442,11 @@ impl Changes {
                         } else {
                             "View PR".into()
                         }))
-                        .when(enabled, |d| d.on_click(move |_, _, cx| cx.open_url(&url))),
+                        .when(enabled, |d| {
+                            d.on_click(move |event, window, cx| {
+                                crate::web_links::click(&url, event, window, cx)
+                            })
+                        }),
                 )
             })
             .into_any_element()
@@ -1427,7 +1466,7 @@ impl Changes {
         }
     }
     fn line(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let index = self.git.read(cx).index.clone();
+        let index = self.index(cx);
         let files = index.as_ref().map_or(&[][..], |i| &i.files[..]);
         let busy = self.busy.is_some();
         match self.lines[ix].clone() {
@@ -1681,7 +1720,6 @@ impl Changes {
                 };
                 let relative = file.relative.clone();
                 let open_path = file.path.clone();
-                let can_open = file.status != "deleted";
                 let row_file = file.clone();
                 let stage_file = file.clone();
                 div()
@@ -1705,6 +1743,7 @@ impl Changes {
                     .child(
                         div()
                             .id(("change-open", ix))
+                            .debug_selector(move || format!("change-open-{ix}"))
                             .role(Role::Button)
                             .aria_label(SharedString::from(file.relative.clone()))
                             .h_full()
@@ -1742,17 +1781,15 @@ impl Changes {
                                         )
                                     }),
                             )
-                            .when(can_open, |d| {
-                                d.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected = Some((relative.clone(), kind));
-                                    cx.emit(ChangesEvent::OpenDiff {
-                                        cwd: this.cwd.clone(),
-                                        path: Some(open_path.clone()),
-                                        staged: kind == Kind2::Staged,
-                                    });
-                                    cx.notify();
-                                }))
-                            }),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected = Some((relative.clone(), kind));
+                                cx.emit(ChangesEvent::OpenDiff {
+                                    cwd: this.cwd.clone(),
+                                    path: Some(open_path.clone()),
+                                    staged: kind == Kind2::Staged,
+                                });
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
@@ -1955,14 +1992,18 @@ impl Render for Changes {
                 .child("No project folder")
                 .into_any_element();
         }
-        let index = self.git.read(cx).index.clone();
+        let index = self.index(cx);
+        let repo_actions = self.repo_actions(cx);
+        let scope = folder_scope(self.git.read(cx), cx);
         let empty = match &index {
             None => Some("Loading changes…".to_owned()),
-            Some(i) if i.files.is_empty() => Some(if i.ahead > 0 || i.behind > 0 {
-                sync_status_label(i)
-            } else {
-                "No uncommitted changes".into()
-            }),
+            Some(i) if i.files.is_empty() => {
+                Some(if repo_actions && (i.ahead > 0 || i.behind > 0) {
+                    sync_status_label(i)
+                } else {
+                    "No uncommitted changes".into()
+                })
+            }
             _ => None,
         };
         let count = self.lines.len();
@@ -1984,7 +2025,8 @@ impl Render for Changes {
             .flex_col()
             .overflow_hidden()
             .child(self.header(cx))
-            .child(self.commit_box(cx))
+            .children(scope)
+            .when(repo_actions, |d| d.child(self.commit_box(cx)))
             .map(|d| match empty {
                 Some(text) => d.child(
                     div().py_1().child(

@@ -108,3 +108,159 @@ for line in sys.stdin:
     assert_eq!(settled.summary().0, "Transferred from Opus 5.5");
     assert!(saved.rows.iter().any(|row| row.text == "Answer"));
 }
+
+#[test]
+fn deterministic_switch_keeps_facts_and_a_private_full_record_for_every_provider() {
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "monocode-handoff-record-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let rows = vec![
+        Row {
+            role: "user".into(),
+            first: true,
+            sent_at: None,
+            text: format!(
+                "## Goal\n{} preserve-all-requests",
+                "important ".repeat(500)
+            ),
+        },
+        Row {
+            role: "assistant".into(),
+            first: true,
+            sent_at: None,
+            text: "Decision: preserve legacy IDs; TODO: verify restart".into(),
+        },
+        Row {
+            role: "tool".into(),
+            first: true,
+            sent_at: None,
+            text: "Read /src/a.rs; edit /src/b.rs; cargo check: exit 0".into(),
+        },
+        Row {
+            role: "error".into(),
+            first: true,
+            sent_at: None,
+            text: "Unresolved: authentication".into(),
+        },
+    ];
+    for kind in Kind::ALL {
+        let source = monocode_core::agent::ProviderSwitch {
+            from: kind.id().into(),
+            skip_outgoing_recap: true,
+            ..Default::default()
+        };
+        let prepared = handoff::prepare(
+            42,
+            &source,
+            "/tmp",
+            "continue",
+            &rows,
+            Some(fixture.0.clone()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        for fact in [
+            "preserve-all-requests",
+            "preserve legacy IDs",
+            "verify restart",
+            "/src/a.rs",
+            "/src/b.rs",
+            "exit 0",
+            "authentication",
+        ] {
+            assert!(prepared.brief.contains(fact), "{} lost {fact}", kind.id());
+        }
+        for target in Kind::ALL {
+            let prompt = monocode_core::response::wrap_handoff_prompt(
+                kind.id(),
+                &prepared.brief,
+                target.id(),
+            );
+            assert!(prompt.contains("## Goal"));
+            assert!(prompt.contains("preserve-all-requests"));
+        }
+    }
+    let directory = fixture.0.join("sessions/42/handoff");
+    let files: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(files.len(), Kind::ALL.len());
+    for file in files {
+        assert_eq!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            monocode_core::response::handoff_transcript(&rows)
+        );
+        assert_eq!(
+            std::fs::metadata(file.path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn recovery_retains_original_request_without_persisting_a_synthetic_user_message() {
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "monocode-resume-record-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    std::fs::create_dir_all(&fixture.0).unwrap();
+    for intent in [
+        monocode_core::agent::TurnIntent::Continue,
+        monocode_core::agent::TurnIntent::Resume,
+    ] {
+        let mut database =
+            monocode_core::store::Store::open(&fixture.0.join(format!("{intent:?}.sqlite")))
+                .unwrap();
+        let summary = database.create("codex", "/tmp").unwrap();
+        let session = summary.id;
+        let rows = vec![
+            Row {
+                role: "user".into(),
+                first: true,
+                sent_at: None,
+                text: "Original task".into(),
+            },
+            Row {
+                role: "assistant".into(),
+                first: true,
+                sent_at: None,
+                text: "Partial output".into(),
+            },
+        ];
+        database.write_rows(session, 0, &rows).unwrap();
+        let store = Arc::new(Mutex::new(database));
+        let (updates, receive) = async_channel::unbounded();
+        let (_controls, control_rx) = std::sync::mpsc::channel();
+        run_turn_using(
+            TurnInput {
+                summary,
+                prompt: String::new(),
+                settings: Settings {
+                    turn_intent: intent,
+                    text_only: true,
+                    ..Default::default()
+                },
+            },
+            control_rx,
+            store.clone(),
+            Arc::new(AtomicBool::new(false)),
+            updates,
+            |_| None,
+        );
+        let saved = locked(&store).unwrap().load(session).unwrap();
+        assert_eq!(saved.rows.iter().filter(|r| r.role == "user").count(), 1);
+        assert!(saved.rows.iter().any(|r| r.text == "Original task"));
+        assert!(
+            !saved
+                .rows
+                .iter()
+                .any(|r| r.text.contains("System-generated recovery request"))
+        );
+        let mut finished = false;
+        while let Ok(update) = receive.try_recv() {
+            finished |= update.finished;
+        }
+        assert!(finished);
+    }
+}

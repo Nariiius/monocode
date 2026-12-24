@@ -82,6 +82,7 @@ fn command(binding: &KeyBinding) -> Option<&'static str> {
         "workspace::MoveProjectForward" => "Project: Move Forward",
         "workspace::SplitRight" => "Pane: Split Right",
         "workspace::SplitDown" => "Pane: Split Down",
+        "workspace::ToggleMaximizePane" => "Pane: Maximize",
         "workspace::FocusPaneLeft" => "Pane: Focus Left",
         "workspace::FocusPaneRight" => "Pane: Focus Right",
         "workspace::FocusPaneUp" => "Pane: Focus Up",

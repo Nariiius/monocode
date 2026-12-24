@@ -239,6 +239,28 @@ impl AnchorSlot {
         .left_0()
         .size_full()
     }
+    /// Panel layouts use the measured size even when a pane resizes in a
+    /// stationary window. Invalidate the view as well as its painted frame.
+    pub(crate) fn layout_probe_for<V: 'static>(
+        &self,
+        view: gpui::WeakEntity<V>,
+    ) -> impl IntoElement {
+        let slot = self.clone();
+        canvas(
+            move |bounds, _, cx| {
+                let resized = slot.get().is_none_or(|old| old.size != bounds.size);
+                slot.set(Some(bounds));
+                if resized {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
 }
 
 /// A trigger, or a bare point for context menus.
@@ -941,6 +963,7 @@ pub(crate) struct Menu {
     width: f32,
     row_metrics: Option<(f32, f32)>,
     search_navigation: bool,
+    inline_submenus: bool,
     submenu_width: Option<f32>,
     active: Option<usize>,
     submenu: Option<usize>,
@@ -995,6 +1018,7 @@ impl Menu {
             width: MENU_WIDTH,
             row_metrics: None,
             search_navigation: false,
+            inline_submenus: false,
             submenu_width: None,
             active,
             submenu: None,
@@ -1020,6 +1044,10 @@ impl Menu {
     }
     pub(crate) fn submenu_width(mut self, width: f32) -> Self {
         self.submenu_width = Some(width);
+        self
+    }
+    pub(crate) fn inline_submenus(mut self, enabled: bool) -> Self {
+        self.inline_submenus = enabled;
         self
     }
     pub(crate) fn content_focus(&self) -> FocusHandle {
@@ -1446,7 +1474,7 @@ impl Menu {
                 } else {
                     this.active = Some(ix);
                     let opens = this.action(ix).is_some_and(MenuAction::opens);
-                    if opens {
+                    if opens && !this.inline_submenus {
                         if this.submenu != Some(ix) {
                             this.open_submenu(ix, None, window, cx);
                         }
@@ -1571,6 +1599,59 @@ impl Render for Menu {
             .collect();
         let submenu = self.submenu.and_then(|ix| {
             let action = self.action(ix)?;
+            let body = if let Some(flyout) = &action.flyout {
+                flyout.view.clone().into_any_element()
+            } else {
+                div()
+                    .id("popover-submenu")
+                    .role(Role::Menu)
+                    .aria_label(action.label.clone())
+                    .flex()
+                    .flex_col()
+                    .children(action.submenu.iter().enumerate().map(|(sub, item)| {
+                        self.row(
+                            sub,
+                            item,
+                            MenuStyle::Explorer,
+                            self.sub_active == Some(sub),
+                            true,
+                            cx,
+                        )
+                    }))
+                    .into_any_element()
+            };
+            if self.inline_submenus {
+                return Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("inline-menu-back")
+                                .role(Role::Button)
+                                .aria_label(format!("Back to {}", self.label))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_color(content(0.65))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(content(0.08)))
+                                .child(icon("chevron-left", 14.))
+                                .child(action.label.clone())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_submenu(window, cx);
+                                })),
+                        )
+                        .child(body)
+                        .into_any_element(),
+                );
+            }
             let submenu = submenu_popover(
                 ("submenu", ix),
                 self.rows[ix].clone(),
@@ -1587,23 +1668,8 @@ impl Render for Menu {
                     (None, Some(h)) => p.max_height(h),
                     _ => p,
                 };
-                return Some(p.child(flyout.view.clone()));
+                return Some(p.child(body).into_any_element());
             }
-            let rows: Vec<_> = action
-                .submenu
-                .iter()
-                .enumerate()
-                .map(|(sub, item)| {
-                    self.row(
-                        sub,
-                        item,
-                        MenuStyle::Explorer,
-                        self.sub_active == Some(sub),
-                        true,
-                        cx,
-                    )
-                })
-                .collect();
             Some(
                 submenu
                     .map(|p| match self.submenu_width {
@@ -1611,15 +1677,8 @@ impl Render for Menu {
                         None => p.max_width(MENU_WIDTH).min_width(MENU_MIN_WIDTH),
                     })
                     .padding(4.)
-                    .child(
-                        div()
-                            .id("popover-submenu")
-                            .role(Role::Menu)
-                            .aria_label(action.label.clone())
-                            .flex()
-                            .flex_col()
-                            .children(rows),
-                    ),
+                    .child(body)
+                    .into_any_element(),
             )
         });
         div()
@@ -1707,9 +1766,13 @@ impl Render for Menu {
                     this.open_submenu(ix, first, window, cx);
                 }
             }))
-            .on_action(
-                cx.listener(|this, _: &CloseSubmenu, window, cx| this.close_submenu(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &CloseSubmenu, window, cx| {
+                if this.inline_submenus && this.submenu.is_none() {
+                    cx.propagate();
+                } else {
+                    this.close_submenu(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 // A flyout's Escape closes everything, as the pickers' does.
                 if this.submenu.is_some() && !this.flyout_open() {
@@ -1722,7 +1785,9 @@ impl Render for Menu {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .children(rows)
+            .when(!self.inline_submenus || submenu.is_none(), |d| {
+                d.children(rows)
+            })
             .children(submenu)
     }
 }

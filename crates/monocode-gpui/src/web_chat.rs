@@ -20,7 +20,6 @@ pub(crate) fn save_model(directory: &Path, label: &str) {
 pub(crate) fn last_model(kind: Kind, id: &str, cx: &App) -> Option<String> {
     match kind {
         Kind::ClaudeWeb => crate::claude_web::last_model(id, cx),
-        Kind::QwenWeb => crate::qwen_web::last_model(id, cx),
         _ => None,
     }
 }
@@ -28,7 +27,6 @@ pub(crate) fn last_model(kind: Kind, id: &str, cx: &App) -> Option<String> {
 pub(crate) fn thread_for(kind: Kind, binding: &str, account: &str) -> Result<String, String> {
     match kind {
         Kind::ClaudeWeb => monocode_core::provider::claude_web::thread_for(binding, account),
-        Kind::QwenWeb => monocode_core::provider::qwen_web::thread_for(binding, account),
         _ => Err("This provider does not use website conversations".into()),
     }
 }
@@ -41,14 +39,12 @@ pub(crate) fn composer_control(
 ) -> Result<async_channel::Receiver<Result<Value, String>>, String> {
     match kind {
         Kind::ClaudeWeb => crate::claude_web::composer_control(id, action, input, cx),
-        Kind::QwenWeb => crate::qwen_web::composer_control(id, action, input, cx),
         _ => Err("This provider does not use website controls".into()),
     }
 }
 pub(crate) fn open_account(kind: Kind, id: &str, cx: &mut App) -> Result<(), String> {
     match kind {
         Kind::ClaudeWeb => crate::claude_web::open_account(id, cx),
-        Kind::QwenWeb => crate::qwen_web::open_account(id, cx),
         _ => Err("This provider does not use browser sign-in".into()),
     }
 }
@@ -60,14 +56,12 @@ pub(crate) fn forget_account(
 ) {
     match kind {
         Kind::ClaudeWeb => crate::claude_web::forget_account(id, cx, reply),
-        Kind::QwenWeb => crate::qwen_web::forget_account(id, cx, reply),
         _ => reply(Err("This provider does not use browser sign-in".into())),
     }
 }
 pub(crate) fn navigate(kind: Kind, id: &str, url: &str, cx: &mut App) -> Result<(), String> {
     match kind {
         Kind::ClaudeWeb => crate::claude_web::navigate(id, url, cx),
-        Kind::QwenWeb => crate::qwen_web::navigate(id, url, cx),
         _ => Err("This provider does not use website conversations".into()),
     }
 }
@@ -99,15 +93,7 @@ mod tests {
             &format!("https://claude.ai/chat/{uuid}"),
         )
         .unwrap();
-        let qwen = monocode_core::provider::qwen_web::binding(
-            account,
-            &format!("https://chat.qwen.ai/c/{uuid}"),
-        )
-        .unwrap();
+        assert!(thread_for(Kind::Codex, &claude, account).is_err());
         assert!(thread_for(Kind::ClaudeWeb, &claude, account).is_ok());
-        assert!(thread_for(Kind::QwenWeb, &qwen, account).is_ok());
-        assert!(thread_for(Kind::QwenWeb, &claude, account).is_err());
-        assert!(thread_for(Kind::ClaudeWeb, &qwen, account).is_err());
-        assert!(thread_for(Kind::Codex, &qwen, account).is_err());
     }
 }

@@ -7,6 +7,116 @@ use monocode_core::{
     },
 };
 
+/// Tokens in a piece of text, at the usual four characters to the token.
+pub(super) fn text_tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+/// New context a row adds, and what the model generated in it.
+fn row_tokens(row: &Row) -> (u64, u64) {
+    match row.role.as_str() {
+        "assistant" | "reasoning" => (0, text_tokens(&row.text)),
+        "tool" => match serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text) {
+            // The call's arguments are generated; its output is new context.
+            Ok(call) => (text_tokens(&call.output), text_tokens(&call.input)),
+            Err(_) => (text_tokens(&row.text), 0),
+        },
+        _ => (text_tokens(&row.text), 0),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct KiroPrompt {
+    pub tokens: u64,
+    pub resumed: bool,
+}
+
+fn kiro_row_tokens(row: &Row) -> (u64, u64) {
+    match row.role.as_str() {
+        "assistant" | "reasoning" | "user" => row_tokens(row),
+        "tool" => {
+            let Ok(call) = serde_json::from_str::<monocode_core::tool::ToolCall>(&row.text) else {
+                return (0, 0);
+            };
+            if call.is_milestone() || call.id.starts_with("monocode-tasks:") {
+                return (0, 0);
+            }
+            (
+                text_tokens(&call.output),
+                text_tokens(&call.input_detail()) + text_tokens(&call.name),
+            )
+        }
+        _ => (0, 0),
+    }
+}
+
+/// For providers that report no token counts: a copy of `info` carrying
+/// estimates drawn from the conversation text, for the usage ledger only.
+/// Earlier history counts as cache reads, since it is resent each turn. A turn
+/// that produced nothing stays unmeasured.
+pub(super) fn with_estimated_metrics(
+    info: &monocode_core::agent::TurnInfo,
+    rows: &[Row],
+    turn_start: usize,
+    kiro_prompt: Option<KiroPrompt>,
+) -> monocode_core::agent::TurnInfo {
+    let mut estimated = info.clone();
+    if estimated.metrics.is_some_and(|metrics| {
+        monocode_core::agent::TurnMetrics {
+            kiro_credits: None,
+            ..metrics
+        }
+        .reported()
+    }) || Kind::from_id(&estimated.provider).reports_token_usage()
+        || turn_start > rows.len()
+    {
+        return estimated;
+    }
+    let count = if info.provider == "kiro" {
+        kiro_row_tokens
+    } else {
+        row_tokens
+    };
+    let (prior, current) = rows.split_at(turn_start);
+    // A new Kiro session receives any replayed history inside the prepared
+    // prompt. Only a resumed session can have reusable prior context.
+    let history: u64 = if kiro_prompt.is_some_and(|prompt| !prompt.resumed) {
+        0
+    } else {
+        prior
+            .iter()
+            .map(|row| {
+                let (input, output) = count(row);
+                input + output
+            })
+            .sum()
+    };
+    let mut prompt_tokens = kiro_prompt.map(|prompt| prompt.tokens);
+    let (mut input, mut output) = (0, 0);
+    for row in current {
+        let (new_context, generated) = count(row);
+        // Subsequent user rows can be accepted steers and still add input.
+        input += if row.role == "user" {
+            prompt_tokens.take().unwrap_or(new_context)
+        } else {
+            new_context
+        };
+        output += generated;
+    }
+    input += prompt_tokens.unwrap_or(0);
+    if output == 0 {
+        return estimated;
+    }
+    estimated.metrics = Some(monocode_core::agent::TurnMetrics {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: history,
+        kiro_credits: estimated.metrics.and_then(|metrics| metrics.kiro_credits),
+        ..Default::default()
+    });
+    estimated
+}
+
 pub(super) fn record_turn(
     store: &Database,
     summary: &Session,
@@ -42,7 +152,7 @@ fn record_turn_locked(
             .as_ref()
             .map(|binding| binding.source.clone())
             .or_else(|| {
-                let sources = monocode_core::session_discovery::default_sources(&store).ok()?;
+                let sources = monocode_core::usage_import::default_sources(&store).ok()?;
                 let explicit = match summary.provider.as_str() {
                     "omp" | "pi" => settings.environment.get("PI_CODING_AGENT_DIR"),
                     "codex" => settings.environment.get("CODEX_HOME"),
@@ -246,5 +356,98 @@ mod tests {
         assert_eq!(totals.total_tokens, 200);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kiro_estimates_prepared_prompt_tools_and_resumed_context() {
+        let row = |role: &str, text: &str| Row {
+            role: role.into(),
+            text: text.into(),
+            first: false,
+            sent_at: None,
+        };
+        let mut tool = monocode_core::tool::ToolCall::new("search-1", "read");
+        tool.input = "path".into();
+        tool.output = "file contents!!!".into();
+        let mut app_tool = tool.clone();
+        app_tool.id = "monocode-tasks:1".into();
+        let rows = [
+            row("assistant", "previous"),
+            row("system", "Monocode status text"),
+            row("user", "typed"),
+            row("tool", &serde_json::to_string(&tool).unwrap()),
+            row("tool", &serde_json::to_string(&app_tool).unwrap()),
+            row("user", "steer"),
+            row("assistant", "done"),
+        ];
+        let turn = monocode_core::agent::TurnInfo {
+            provider: "kiro".into(),
+            metrics: Some(monocode_core::agent::TurnMetrics {
+                kiro_credits: Some(0.125),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (resumed, cache) in [(false, 0), (true, 2)] {
+            let estimated = with_estimated_metrics(
+                &turn,
+                &rows,
+                2,
+                Some(KiroPrompt {
+                    tokens: 100,
+                    resumed,
+                }),
+            )
+            .metrics
+            .unwrap();
+            assert_eq!(estimated.input_tokens, 106);
+            assert_eq!(estimated.output_tokens, 3);
+            assert_eq!(estimated.cache_read_tokens, cache);
+            assert_eq!(estimated.kiro_credits, Some(0.125));
+        }
+    }
+
+    #[test]
+    fn providers_without_token_reports_get_ledger_estimates_only() {
+        let row = |role: &str, text: &str| Row {
+            role: role.into(),
+            text: text.into(),
+            first: false,
+            sent_at: None,
+        };
+        let rows = vec![
+            row("user", &"a".repeat(400)),
+            row("assistant", &"b".repeat(800)),
+            row("user", &"c".repeat(40)),
+            row("assistant", &"d".repeat(120)),
+        ];
+        let kiro = monocode_core::agent::TurnInfo {
+            provider: "kiro".into(),
+            ..Default::default()
+        };
+        let estimated = with_estimated_metrics(&kiro, &rows, 2, None);
+        let metrics = estimated.metrics.expect("Kiro reports no tokens");
+        assert_eq!(metrics.cache_read_tokens, 300, "earlier history is re-read");
+        assert_eq!(metrics.input_tokens, 10);
+        assert_eq!(metrics.output_tokens, 30);
+        assert!(kiro.metrics.is_none(), "the saved turn stays unmeasured");
+
+        // A provider that reports tokens is never overwritten with a guess.
+        let codex = monocode_core::agent::TurnInfo {
+            provider: "codex".into(),
+            ..Default::default()
+        };
+        assert!(
+            with_estimated_metrics(&codex, &rows, 2, None)
+                .metrics
+                .is_none()
+        );
+
+        // A turn that produced nothing stays unmeasured.
+        assert!(
+            with_estimated_metrics(&kiro, &rows[..3], 2, None)
+                .metrics
+                .is_none()
+        );
     }
 }

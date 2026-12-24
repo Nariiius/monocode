@@ -104,18 +104,33 @@ impl Conversation {
         true
     }
 
+    pub(super) fn has_interrupted_turn(&self, cx: &gpui::App) -> bool {
+        let rows = self.transcript.read(cx).source_rows();
+        if !rows.iter().any(|row| row.role == "user" && row.first) {
+            return false;
+        }
+        let start = rows
+            .iter()
+            .rposition(|row| row.first && row.is_prompt())
+            .unwrap_or(0);
+        rows[start..].iter().any(|row| row.role == "error")
+            || self
+                .settings
+                .turns
+                .iter()
+                .filter(|(at, _)| **at > start)
+                .max_by_key(|(at, _)| *at)
+                .is_some_and(|(_, info)| info.stopped)
+    }
+
     pub(super) fn retry_last_turn(&mut self, cx: &mut Context<Self>) {
-        if !self.can_prepare_edit(cx) || self.in_room() || !self.attachments.is_empty() {
+        if !self.can_prepare_edit(cx) || self.in_room() {
             self.status =
-                "Retry requires an idle conversation with no pending work or attachments.".into();
+                "Retry requires an idle conversation with no pending work.".into();
             cx.notify();
             return;
         }
-        let rows = self.transcript.read(cx).source_rows();
-        let failed = rows
-            .iter()
-            .rposition(|row| row.role == "user" && row.first)
-            .is_some_and(|start| rows[start..].iter().any(|row| row.role == "error"));
+        let failed = self.has_interrupted_turn(cx);
         if !failed {
             self.status = "There is no failed turn to retry.".into();
             cx.notify();

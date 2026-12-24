@@ -977,7 +977,7 @@ impl Shell {
         &self,
         params: &Value,
         cx: &App,
-    ) -> Result<(String, Kind), String> {
+    ) -> Result<(String, String, Kind), String> {
         if let Some(id) = string(params, "conversationId") {
             let Target::Session(session) = self.mobile_target(&id, cx)? else {
                 return Err("unavailable: Not available in a Mono's chat".into());
@@ -993,12 +993,16 @@ impl Shell {
                     .and_then(|settings| settings.worktree_cwd)
                     .unwrap_or_else(|| summary.cwd.clone()),
             };
-            return Ok((cwd, Kind::parse(&summary.provider).unwrap_or(Kind::Codex)));
+            return Ok((
+                cwd,
+                summary.cwd.clone(),
+                Kind::parse(&summary.provider).unwrap_or(Kind::Codex),
+            ));
         }
         let cwd = self.mobile_project_path(&string(params, "projectId").unwrap_or_default(), cx)?;
         let (kind, _, _) = self.mobile_defaults(&cwd, cx);
         let root = project::resolve_root(&PathBuf::from(&cwd), params["worktreePath"].as_str())?;
-        Ok((root.to_string_lossy().into_owned(), kind))
+        Ok((root.to_string_lossy().into_owned(), cwd, kind))
     }
 
     /// Slash commands and @mentions for the phone's composer, ranked by the same
@@ -1010,7 +1014,7 @@ impl Shell {
         let text = params["text"].as_str().unwrap_or_default().to_owned();
         let cursor = params["cursor"].as_u64().unwrap_or(0) as usize;
         let limit = params["limit"].as_u64().unwrap_or(40).clamp(1, 60) as usize;
-        let (cwd, provider) = match self.mobile_completion_context(&params, cx) {
+        let (cwd, project, provider) = match self.mobile_completion_context(&params, cx) {
             Ok(context) => context,
             Err(error) => return request.reply(Err(error)),
         };
@@ -1075,10 +1079,7 @@ impl Shell {
             .detach();
         }
         let native_commands = cached.unwrap_or_default();
-        let disabled = cx
-            .try_global::<crate::settings::Preferences>()
-            .map(|prefs| prefs.disabled_skill_paths.clone())
-            .unwrap_or_default();
+        let skill_catalog = crate::settings::skill_catalog(cx, &project);
         let work = cx.background_executor().spawn(async move {
             let sessions = crate::runtime::locked(&store)
                 .ok()
@@ -1088,8 +1089,7 @@ impl Shell {
                 .ok()
                 .and_then(|store| store.list_notes().ok())
                 .unwrap_or_default();
-            let skills =
-                monocode_core::skills::list_skills(cwd.clone(), Some(disabled)).unwrap_or_default();
+            let skills = skill_catalog.list_for(&cwd, Some(provider));
             let files = monocode_core::files::list_project_files(&cwd).unwrap_or_default();
             let short_mentions = catalog::short_mentions(&files);
             let sources = catalog::CompletionSources {
@@ -2732,7 +2732,7 @@ impl Shell {
             let now = monocode_core::usage::now_ms();
             let result = cx.update(|cx| {
                 let center = center.read(cx);
-                let rows = crate::limits_dashboard::limit_rows(Some(center), &local);
+                let rows = crate::limits_dashboard::limit_rows(Some(center), &local, &[]);
                 super::mobile_usage::limits(&rows, show_remaining, now)
             });
             request.reply(Ok(result));

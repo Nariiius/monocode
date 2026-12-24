@@ -17,6 +17,18 @@ test('Markdown opening preserves source until an edit, then retains front matter
  assert.equal(await p.locator('.ProseMirror h1').textContent(),'Heading');assert.equal(await p.locator('.ProseMirror table').count(),1);assert.equal(await p.locator('[data-wiki]').count(),1);assert.equal(await p.evaluate(()=>events.filter(e=>e.type==='changed').length),0);
  await p.locator('.ProseMirror p').first().click();await p.keyboard.press('End');await p.keyboard.type(' added');await p.getByRole('button',{name:'Save',exact:true}).click();const s=await p.evaluate(()=>events.findLast(e=>e.type==='save').text);assert.ok(s.startsWith('---\ntitle: Keep me\n---\n'));assert.ok(s.includes('**bold**'));assert.ok(s.includes('|'));assert.ok(s.includes('added'),JSON.stringify(s));await p.close();
 });
+test('Markdown link clicks report whether to use the system browser',async()=>{
+ const url='https://example.com/';
+ const p=await open({kind:'markdown',text:`[A site](${url})`,state:{}});
+ const link=p.getByRole('link',{name:'A site'});
+ await link.click();
+ await link.click({modifiers:['Meta']});
+ assert.deepEqual(await p.evaluate(()=>events.filter(e=>e.type==='open')),[
+  {type:'open',path:url,external:false},
+  {type:'open',path:url,external:true},
+ ]);
+ await p.close();
+});
 test('notebooks require trust and preserve unknown nbformat fields and rich outputs',async()=>{
  const source=JSON.stringify({nbformat:4,nbformat_minor:5,vendor:{keep:true},metadata:{kernelspec:{name:'python3'}},cells:[{id:'existing',cell_type:'code',metadata:{tag:1},source:['x=1\n','x'],execution_count:null,outputs:[]}]});
  const p=await open({kind:'ipynb',text:source,state:{}});await p.getByRole('button',{name:'Run',exact:true}).click();assert.equal(await p.evaluate(()=>events.some(e=>e.type==='kernel')),false);await p.getByLabel('Trust execution').check();await p.getByRole('button',{name:'Run',exact:true}).click();const request=await p.evaluate(()=>events.findLast(e=>e.type==='kernel'));assert.equal(request.code,'x=1\nx');await p.evaluate(id=>{monocode.receive({type:'kernel',value:{type:'running',id}});monocode.receive({type:'kernel',value:{type:'output',id,kind:'execute_result',content:{execution_count:1,data:{'text/plain':'1','custom/type':'retained'},metadata:{}}}});monocode.receive({type:'kernel',value:{type:'finished',id}});},request.id);await p.getByRole('button',{name:'Save',exact:true}).click();const d=JSON.parse(await p.evaluate(()=>events.findLast(e=>e.type==='save').text));assert.equal(d.vendor.keep,true);assert.equal(d.cells[0].id,'existing');assert.equal(d.cells[0].metadata.tag,1);assert.equal(d.cells[0].outputs[0].data['custom/type'],'retained');await p.close();
@@ -99,4 +111,57 @@ test('notebook rich output mounts only on request and limits active HTML frames'
  assert.equal(await p.locator('.output iframe').count(),0);assert.equal(await p.getByRole('button',{name:'Show HTML output',exact:true}).count(),20);
  for(let i=0;i<16;i++)await p.getByRole('button',{name:'Show HTML output',exact:true}).first().click();assert.equal(await p.locator('.output iframe').count(),16);
  await p.getByRole('button',{name:'Show HTML output',exact:true}).first().click();assert.equal(await p.locator('.output iframe').count(),16);await p.getByRole('button',{name:'Close HTML output',exact:true}).first().click();assert.ok(await p.locator('.output iframe').count()<16,await p.evaluate(()=>JSON.stringify({frames:document.querySelectorAll('.output iframe').length,buttons:[...document.querySelectorAll('.output')].map(n=>n.querySelectorAll('button').length),errors:document.body.innerText.slice(-500)})));await p.close();
+});
+test('markdown preview does not emit edits on non-editing interactions',async()=>{
+ const cases=[
+  ['bullet list','# Plan\n\n- first\n- second\n'],
+  ['task list','# Tasks\n\n- [ ] first\n- [x] second\n'],
+  ['heading','# Top\n\n## Sub\n'],
+  ['fenced code','# Code\n\n```js\nconsole.log(1);\n```\n'],
+  ['blockquote','# Quote\n\n> quoted line\n'],
+  ['horizontal rule','# Rule\n\nBody\n\n---\n'],
+  ['front matter + list','---\ntitle: Plan\n---\n\n# Plan\n\n- first\n'],
+ ];
+ for(const[label,text]of cases){
+  const p=await open({kind:'markdown',text,state:{}});
+  const attrs=await p.locator('.ProseMirror').evaluate(el=>({spellcheck:el.getAttribute('spellcheck'),autocorrect:el.getAttribute('autocorrect'),autocapitalize:el.getAttribute('autocapitalize'),autocomplete:el.getAttribute('autocomplete')}));
+  assert.deepEqual(attrs,{spellcheck:'false',autocorrect:'off',autocapitalize:'off',autocomplete:'off'},label);
+  await p.locator('.ProseMirror').click();
+  await p.locator('.ProseMirror').evaluate(el=>{const range=document.createRange();range.selectNodeContents(el);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range);el.blur();});
+  await p.waitForTimeout(40);
+  assert.deepEqual(await p.evaluate(()=>events.filter(e=>e.type==='changed')),[],label);
+  await p.close();
+ }
+ const details=await open({kind:'markdown',text:'<details>\n<summary>More</summary>\n\nHidden body\n\n</details>\n',state:{}});
+ await details.locator('.ProseMirror [data-type="details"] button').first().click();
+ assert.equal(await details.getByText('Hidden body').isVisible(),true);
+ assert.deepEqual(await details.evaluate(()=>events.filter(e=>e.type==='changed')),[],'details toggle');
+ await details.locator('.ProseMirror p').filter({hasText:'Hidden body'}).click();
+ await details.keyboard.press('End');
+ await details.keyboard.type(' edited');
+ assert.equal(await details.getByText('Hidden body edited').isVisible(),true);
+ assert.ok(await details.evaluate(()=>events.some(e=>e.type==='changed')),'editing inside expanded details');
+ await details.close();
+ const table=await open({kind:'markdown',text:'# T\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n',state:{}});
+ const box=await table.locator('.ProseMirror th').first().boundingBox();
+ await table.mouse.move(box.x+box.width-1,box.y+box.height/2);
+ await table.mouse.down();
+ await table.mouse.move(box.x+box.width+30,box.y+box.height/2,{steps:4});
+ await table.mouse.up();
+ await table.locator('.ProseMirror').evaluate(el=>el.blur());
+ await table.waitForTimeout(40);
+ assert.deepEqual(await table.evaluate(()=>events.filter(e=>e.type==='changed')),[],'table drag');
+ await table.close();
+});
+test('markdown preview still emits edits on real user input',async()=>{
+ const p=await open({kind:'markdown',text:'# Plan\n\n- first\n- second\n',state:{}});
+ await p.locator('.ProseMirror p').filter({hasText:'second'}).click();
+ await p.keyboard.press('End');
+ await p.keyboard.type(' item');
+ await p.getByRole('button',{name:'Save',exact:true}).click();
+ assert.ok(await p.evaluate(()=>events.some(e=>e.type==='changed')));
+ const saved=await p.evaluate(()=>events.findLast(e=>e.type==='save').text);
+ assert.ok(saved.includes('- first'));
+ assert.ok(saved.includes('second item'));
+ await p.close();
 });

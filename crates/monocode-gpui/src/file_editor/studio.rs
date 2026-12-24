@@ -265,6 +265,13 @@ impl FileEditor {
             None
         }
     }
+    pub(super) fn has_native_studio_view(&self) -> bool {
+        self.studio_view().is_some()
+    }
+    pub(super) fn is_native_studio_focused(&self, window: &Window, cx: &App) -> bool {
+        self.studio_view()
+            .is_some_and(|surface| surface.read(cx).is_native_focused(window))
+    }
     pub(super) fn load_studio(&mut self, force: bool, cx: &mut Context<Self>) -> bool {
         let Some(kind) = kind(&self.path) else {
             return false;
@@ -306,6 +313,14 @@ impl FileEditor {
                 match result {
                     Ok(Some((payload, doc, stamp))) => {
                         this.document = doc;
+                        this.autosave = None;
+                        this.studio.loaded_text = this
+                            .document
+                            .as_ref()
+                            .map(|doc| doc.text.clone())
+                            .unwrap_or_else(|| {
+                                payload["text"].as_str().unwrap_or_default().into()
+                            });
                         if let Some(doc) = &this.document {
                             this.input.update(cx, |input, cx| {
                                 input.reload_file(doc.text.clone(), false, cx)
@@ -330,10 +345,19 @@ impl FileEditor {
         .detach();
         true
     }
+    pub(super) fn begin_text_reload(&mut self, text: &str, force: bool, cx: &mut Context<Self>) {
+        if self.studio.surface.is_some() && (force || self.studio.loaded_text != text) {
+            self.hide_studio(cx);
+            self.studio.subscription = None;
+            self.studio.surface = None;
+        }
+    }
     pub(super) fn prepare_text_studio(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).content.to_string();
         if let Some(kind) = kind(&self.path) {
-            if self.document.is_none() || self.studio.loaded_text == text {
+            if self.document.is_none()
+                || (self.studio.surface.is_some() && self.studio.loaded_text == text)
+            {
                 return;
             }
             self.hide_studio(cx);
@@ -375,6 +399,15 @@ impl FileEditor {
             })
             .collect();
         if !self.is_markdown() && conflicts.is_empty() {
+            if self.studio.kind.as_deref() == Some("text") {
+                self.hide_studio(cx);
+                self.studio.subscription = None;
+                self.studio.surface = None;
+                self.studio.kind = None;
+                if !self.is_svg() {
+                    self.preview = false;
+                }
+            }
             return;
         }
         if self.studio.surface.is_some() && self.studio.loaded_text == text {
@@ -519,8 +552,10 @@ impl FileEditor {
             }
             "open" => {
                 if let Some(path) = value["path"].as_str() {
-                    if path.starts_with("https://") || path.starts_with("http://") {
-                        cx.open_url(path);
+                    let lower = path.to_ascii_lowercase();
+                    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") {
+                        let external = value["external"].as_bool().unwrap_or(false);
+                        crate::web_links::request_active(path, external, cx);
                     } else if !path.contains("://")
                         && !path.starts_with("javascript:")
                         && !path.starts_with("data:")
@@ -798,6 +833,75 @@ mod tests {
                 assert!(editor.dirty);
             })
             .unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[gpui::test]
+    fn disk_reloads_in_preview_keep_documents_clean_without_autosave(cx: &mut TestAppContext) {
+        let directory =
+            std::env::temp_dir().join(format!("monocode-studio-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let md_path = directory.join("notes.md");
+        std::fs::write(&md_path, "# Plan\n\n- first\n").unwrap();
+        let csv_path = directory.join("data.csv");
+        std::fs::write(&csv_path, "name,value\none,first\n").unwrap();
+        cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+
+        let md_window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let git =
+                    cx.new(|cx| ProjectGit::new(directory.to_string_lossy().into_owned(), cx));
+                cx.new(|cx| FileEditor::new(md_path.to_string_lossy().into_owned(), git, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        md_window
+            .update(cx, |editor, _, cx| {
+                assert!(editor.preview && editor.studio.available());
+                assert!(!editor.dirty);
+                assert!(editor.autosave.is_none());
+                assert_eq!(editor.current_source(cx), "# Plan\n\n- first\n");
+            })
+            .unwrap();
+
+        std::fs::write(&md_path, "# Plan\n\n- first\n- second\n").unwrap();
+        md_window
+            .update(cx, |editor, _, cx| editor.load(false, cx))
+            .unwrap();
+        cx.run_until_parked();
+        md_window
+            .update(cx, |editor, _, cx| {
+                assert!(editor.preview && editor.studio.available());
+                assert!(!editor.dirty);
+                assert!(editor.autosave.is_none());
+                assert_eq!(editor.current_source(cx), "# Plan\n\n- first\n- second\n");
+            })
+            .unwrap();
+
+        let csv_window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let git =
+                    cx.new(|cx| ProjectGit::new(directory.to_string_lossy().into_owned(), cx));
+                cx.new(|cx| FileEditor::new(csv_path.to_string_lossy().into_owned(), git, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        std::fs::write(&csv_path, "name,value\none,reloaded\n").unwrap();
+        csv_window
+            .update(cx, |editor, _, cx| editor.load_studio(false, cx))
+            .unwrap();
+        cx.run_until_parked();
+        csv_window
+            .update(cx, |editor, _, cx| {
+                assert!(editor.preview && editor.studio.available());
+                assert!(!editor.dirty);
+                assert!(editor.autosave.is_none());
+                assert_eq!(editor.current_source(cx), "name,value\none,reloaded\n");
+            })
+            .unwrap();
+
         let _ = std::fs::remove_dir_all(directory);
     }
 }

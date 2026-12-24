@@ -3,10 +3,12 @@
 use super::*;
 use gpui::point;
 
-const SPACE_MIN_WIDTH: f32 = 32.;
 pub(super) const SPACE_HEIGHT: f32 = 20.;
 pub(super) const SPACE_GAP: f32 = 4.;
 pub(super) const STRIP_PADDING: f32 = 8.;
+
+/// Projects per row in the project strip; a longer list wraps onto more rows.
+pub(super) const SPACE_ROW_SIZE: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SpaceLayout {
@@ -18,19 +20,9 @@ pub(super) struct SpaceLayout {
 
 impl SpaceLayout {
     pub(super) fn new(width: f32, count: usize) -> Self {
-        let capacity = ((width + SPACE_GAP) / (SPACE_MIN_WIDTH + SPACE_GAP)).floor() as usize;
-        let capacity = capacity.max(1);
-        let columns = if count == 0 {
-            0
-        } else if count <= capacity {
-            count
-        } else if count <= 2 * capacity {
-            count.div_ceil(2)
-        } else {
-            capacity
-        };
+        let capacity = SPACE_ROW_SIZE;
         Self {
-            columns,
+            columns: count.min(capacity),
             count,
             width: width.max(0.),
             capacity,
@@ -38,25 +30,12 @@ impl SpaceLayout {
     }
 
     pub(super) fn rows(self) -> usize {
-        if self.count == 0 {
-            0
-        } else if self.count <= self.capacity {
-            1
-        } else if self.count <= 2 * self.capacity {
-            2
-        } else {
-            self.count.div_ceil(self.capacity)
-        }
+        self.count.div_ceil(self.capacity)
     }
 
     pub(super) fn row_count(self, row: usize) -> usize {
         if row >= self.rows() {
             0
-        } else if self.count <= self.capacity {
-            self.count
-        } else if self.count <= 2 * self.capacity {
-            let r0 = self.count.div_ceil(2);
-            if row == 0 { r0 } else { self.count - r0 }
         } else if row + 1 < self.rows() {
             self.capacity
         } else {
@@ -64,8 +43,9 @@ impl SpaceLayout {
         }
     }
 
+    /// Every row is shown, so the strip grows with the list.
     pub(super) fn viewport_height(self) -> f32 {
-        let r = self.rows().min(2);
+        let r = self.rows();
         if r == 0 {
             0.
         } else {
@@ -73,8 +53,9 @@ impl SpaceLayout {
         }
     }
 
+    /// All rows are visible, so the strip never scrolls.
     pub(super) fn max_scroll(self) -> f32 {
-        (self.rows().saturating_sub(2)) as f32 * (SPACE_HEIGHT + SPACE_GAP)
+        0.
     }
 
     pub(super) fn column_step_for_row(self, row: usize) -> f32 {
@@ -91,14 +72,7 @@ impl SpaceLayout {
             return (0, 0);
         }
         let ix = ix.min(self.count.saturating_sub(1));
-        if self.count <= self.capacity {
-            (0, ix)
-        } else if self.count <= 2 * self.capacity {
-            let r0 = self.count.div_ceil(2);
-            if ix < r0 { (0, ix) } else { (1, ix - r0) }
-        } else {
-            (ix / self.capacity, ix % self.capacity)
-        }
+        (ix / self.capacity, ix % self.capacity)
     }
 
     pub(super) fn index_of(self, row: usize, col: usize) -> usize {
@@ -111,14 +85,7 @@ impl SpaceLayout {
             return self.count.saturating_sub(1);
         }
         let col = col.min(count_in_row.saturating_sub(1));
-        if self.count <= self.capacity {
-            col
-        } else if self.count <= 2 * self.capacity {
-            let r0 = self.count.div_ceil(2);
-            if row == 0 { col } else { r0 + col }
-        } else {
-            (row * self.capacity + col).min(self.count.saturating_sub(1))
-        }
+        (row * self.capacity + col).min(self.count.saturating_sub(1))
     }
 
     /// A slot's top left in the scrollable content, before drag translation.
@@ -497,194 +464,58 @@ mod tests {
     }
 
     #[test]
-    fn one_row_when_fitting() {
-        // 200px width with 32px spaces and 4px gaps gives capacity ((200+4)/(32+4)) = 5 columns.
+    fn one_row_for_up_to_five_projects() {
         let layout = SpaceLayout::new(200., 3);
         assert_eq!(layout.columns, 3);
         assert_eq!(layout.rows(), 1);
+        assert_eq!(layout.row_count(0), 3);
         assert_eq!(layout.viewport_height(), SPACE_HEIGHT);
         assert_eq!(layout.max_scroll(), 0.);
     }
 
     #[test]
-    fn wrap_to_two_rows() {
-        let layout = SpaceLayout::new(200., 7);
-        assert_eq!(layout.columns, 4);
+    fn six_projects_wrap_to_five_then_one() {
+        let layout = SpaceLayout::new(200., 6);
         assert_eq!(layout.rows(), 2);
-        assert_eq!(layout.row_count(0), 4);
-        assert_eq!(layout.row_count(1), 3);
+        assert_eq!(layout.row_count(0), 5);
+        assert_eq!(layout.row_count(1), 1);
+    }
+
+    #[test]
+    fn thirteen_projects_lay_out_as_five_five_three() {
+        let layout = SpaceLayout::new(200., 13);
+        assert_eq!(layout.rows(), 3);
+        assert_eq!(layout.row_count(0), 5);
+        assert_eq!(layout.row_count(1), 5);
+        assert_eq!(layout.row_count(2), 3);
         assert_eq!(
             layout.viewport_height(),
-            2. * (SPACE_HEIGHT + SPACE_GAP) - SPACE_GAP
+            3. * (SPACE_HEIGHT + SPACE_GAP) - SPACE_GAP
         );
         assert_eq!(layout.max_scroll(), 0.);
     }
 
     #[test]
-    fn at_most_two_rows_visible_with_vertical_scroll() {
-        let layout = SpaceLayout::new(200., 12);
-        assert_eq!(layout.columns, 5);
-        assert_eq!(layout.rows(), 3);
-        assert_eq!(layout.row_count(0), 5);
-        assert_eq!(layout.row_count(1), 5);
-        assert_eq!(layout.row_count(2), 2);
-        assert_eq!(
-            layout.viewport_height(),
-            2. * (SPACE_HEIGHT + SPACE_GAP) - SPACE_GAP
-        );
-        assert_eq!(layout.max_scroll(), 1. * (SPACE_HEIGHT + SPACE_GAP));
+    fn every_project_has_a_row_and_column() {
+        let layout = SpaceLayout::new(200., 13);
+        assert_eq!(layout.position_of(0), (0, 0));
+        assert_eq!(layout.position_of(4), (0, 4));
+        assert_eq!(layout.position_of(5), (1, 0));
+        assert_eq!(layout.position_of(9), (1, 4));
+        assert_eq!(layout.position_of(10), (2, 0));
+        assert_eq!(layout.position_of(12), (2, 2));
+        for ix in 0..13 {
+            let (row, col) = layout.position_of(ix);
+            assert_eq!(layout.index_of(row, col), ix);
+        }
     }
 
     #[test]
-    fn zero_projects_and_narrow_width_edge_cases() {
+    fn zero_projects_edge_case() {
         let empty = SpaceLayout::new(200., 0);
         assert_eq!(empty.rows(), 0);
         assert_eq!(empty.viewport_height(), 0.);
         assert_eq!(empty.max_scroll(), 0.);
         assert_eq!(empty.target(point(px(10.), px(10.))), 0);
-
-        let narrow = SpaceLayout::new(10., 3);
-        assert_eq!(narrow.columns, 1);
-        assert_eq!(narrow.rows(), 3);
-        assert_eq!(
-            narrow.viewport_height(),
-            2. * (SPACE_HEIGHT + SPACE_GAP) - SPACE_GAP
-        );
-    }
-
-    #[test]
-    fn target_maps_coordinates_and_clamps_partial_last_row() {
-        // 7 projects across 2 balanced rows:
-        // Row 0: 0, 1, 2, 3 (step = (200 + 4) / 4 = 51)
-        // Row 1: 4, 5, 6    (step = (200 + 4) / 3 = 68)
-        let layout = SpaceLayout::new(200., 7);
-        let step0 = layout.column_step_for_row(0);
-        let step1 = layout.column_step_for_row(1);
-        let row_height = SPACE_HEIGHT + SPACE_GAP;
-
-        // Origin targets slot 0
-        assert_eq!(layout.target(point(px(0.), px(0.))), 0);
-        // Column 2 in row 0 targets slot 2
-        assert_eq!(layout.target(point(px(2. * step0), px(0.))), 2);
-        // Column 3 in row 0 targets slot 3
-        assert_eq!(layout.target(point(px(3. * step0), px(0.))), 3);
-        // Column 0 in row 1 targets slot 4
-        assert_eq!(layout.target(point(px(0.), px(row_height))), 4);
-        // Column 1 in row 1 targets slot 5
-        assert_eq!(layout.target(point(px(step1), px(row_height))), 5);
-        // Column 2 in row 1 targets slot 6
-        assert_eq!(layout.target(point(px(2. * step1), px(row_height))), 6);
-        // Beyond the right edge in row 1 clamps to slot 6
-        assert_eq!(layout.target(point(px(10. * step1), px(row_height))), 6);
-        // Below the last row clamps to slot 6
-        assert_eq!(layout.target(point(px(0.), px(10. * row_height))), 6);
-        // Negative coordinates clamp to 0
-        assert_eq!(layout.target(point(px(-50.), px(-50.))), 0);
-    }
-
-    #[test]
-    fn slot_positions_match_grid_stepping() {
-        let layout = SpaceLayout::new(200., 7);
-        let step0 = layout.column_step_for_row(0);
-        let step1 = layout.column_step_for_row(1);
-        let row_height = SPACE_HEIGHT + SPACE_GAP;
-
-        let s0 = layout.slot(0);
-        assert_eq!(s0, point(px(0.), px(0.)));
-
-        let s2 = layout.slot(2);
-        assert_eq!(s2.y, px(0.));
-        assert_eq!(s2.x, px(2. * step0));
-
-        let s4 = layout.slot(4);
-        assert_eq!(s4.x, px(0.));
-        assert_eq!(s4.y, px(row_height));
-
-        let s5 = layout.slot(5);
-        assert_eq!(s5.x, px(step1));
-        assert_eq!(s5.y, px(row_height));
-
-        let s6 = layout.slot(6);
-        assert_eq!(s6.x, px(2. * step1));
-        assert_eq!(s6.y, px(row_height));
-    }
-
-    #[test]
-    fn seven_icons_balanced_spacing_across_two_rows() {
-        // Screenshot case: width allows 6 capacity, 7 projects wrap to 4 + 3.
-        let width = 244.;
-        let layout = SpaceLayout::new(width, 7);
-        assert_eq!(layout.capacity, 6);
-        assert_eq!(layout.rows(), 2);
-        assert_eq!(layout.row_count(0), 4);
-        assert_eq!(layout.row_count(1), 3);
-
-        let step0 = layout.column_step_for_row(0);
-        let step1 = layout.column_step_for_row(1);
-        assert_eq!(step0, (244. + SPACE_GAP) / 4.);
-        assert_eq!(step1, (244. + SPACE_GAP) / 3.);
-
-        // The last item in row 0 spans up to the right edge:
-        let item_width0 = step0 - SPACE_GAP;
-        let right_edge0 = layout.slot(3).x.as_f32() + item_width0;
-        assert!((right_edge0 - width).abs() < 0.001);
-
-        // The last item in row 1 also spans up to the right edge (not stranded left):
-        let item_width1 = step1 - SPACE_GAP;
-        let right_edge1 = layout.slot(6).x.as_f32() + item_width1;
-        assert!((right_edge1 - width).abs() < 0.001);
-
-        // Each row's items have distinct hit target boundaries
-        assert_eq!(layout.target(point(px(0.), px(0.))), 0);
-        assert_eq!(layout.target(point(px(step0), px(0.))), 1);
-        assert_eq!(layout.target(point(px(2. * step0), px(0.))), 2);
-        assert_eq!(layout.target(point(px(3. * step0), px(0.))), 3);
-
-        let row_height = SPACE_HEIGHT + SPACE_GAP;
-        assert_eq!(layout.target(point(px(0.), px(row_height))), 4);
-        assert_eq!(layout.target(point(px(step1), px(row_height))), 5);
-        assert_eq!(layout.target(point(px(2. * step1), px(row_height))), 6);
-    }
-
-    #[test]
-    fn resizing_adjusts_capacity_and_row_distribution() {
-        // Wide sidebar: 7 fits on 1 row
-        let wide = SpaceLayout::new(300., 7);
-        assert_eq!(wide.rows(), 1);
-        assert_eq!(wide.row_count(0), 7);
-
-        // Standard sidebar: 7 splits to 4 + 3
-        let standard = SpaceLayout::new(200., 7);
-        assert_eq!(standard.rows(), 2);
-        assert_eq!(standard.row_count(0), 4);
-        assert_eq!(standard.row_count(1), 3);
-
-        // Narrow sidebar: 7 splits to 3 rows (3 + 3 + 1)
-        let narrow = SpaceLayout::new(120., 7);
-        assert_eq!(narrow.capacity, 3);
-        assert_eq!(narrow.rows(), 3);
-        assert_eq!(narrow.row_count(0), 3);
-        assert_eq!(narrow.row_count(1), 3);
-        assert_eq!(narrow.row_count(2), 1);
-    }
-
-    #[test]
-    fn overflow_and_reveal_position() {
-        let layout = SpaceLayout::new(200., 15);
-        assert_eq!(layout.capacity, 5);
-        assert_eq!(layout.rows(), 3);
-        assert_eq!(
-            layout.viewport_height(),
-            2. * (SPACE_HEIGHT + SPACE_GAP) - SPACE_GAP
-        );
-        assert_eq!(layout.max_scroll(), 1. * (SPACE_HEIGHT + SPACE_GAP));
-
-        // Reveal maps to the correct row index
-        assert_eq!(layout.position_of(0).0, 0);
-        assert_eq!(layout.position_of(4).0, 0);
-        assert_eq!(layout.position_of(5).0, 1);
-        assert_eq!(layout.position_of(9).0, 1);
-        assert_eq!(layout.position_of(10).0, 2);
-        assert_eq!(layout.position_of(14).0, 2);
     }
 }

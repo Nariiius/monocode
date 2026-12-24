@@ -30,6 +30,7 @@ fn cached_coverage_is_reused_until_stale_or_a_new_source_is_added() {
             receipts_ambiguous: 0,
             errors: vec![],
             last_scan_ms: 10_000,
+            notes: vec![],
         }],
         total_scanned: 2,
         total_imported: 1,
@@ -43,12 +44,12 @@ fn cached_coverage_is_reused_until_stale_or_a_new_source_is_added() {
     assert!(!source_refresh_due(
         Some(&report),
         std::slice::from_ref(&source),
-        39_999
+        129_999
     ));
     assert!(source_refresh_due(
         Some(&report),
         std::slice::from_ref(&source),
-        40_000
+        130_000
     ));
     report.sources.clear();
     assert!(source_refresh_due(Some(&report), &[source], 10_001));
@@ -142,6 +143,7 @@ pub(super) fn sample_receipt(
         .as_millis() as u64;
 
     UsageReceipt {
+        kiro_credits: None,
         other_tokens: 0,
         id: id.into(),
         session_id: Some("session-1".into()),
@@ -357,4 +359,206 @@ fn test_price_overrides_application() {
 
     let overrides_after = ledger.list_price_overrides().unwrap();
     assert!(overrides_after.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "opt-in offscreen Metal snapshots"]
+fn capture_usage_layout() {
+    use gpui::AppContext;
+    let dir = test_dir();
+    let path = dir.join("usage-history.sqlite");
+    let ledger = Ledger::open(&path).unwrap();
+    let models = [
+        ("codex", "openai-codex/gpt-6-astra"),
+        ("codex", "openai-codex/gpt-6.1-terra"),
+        ("claude", "claude-sonnet-5.5"),
+        ("kiro", "kiro/claude-haiku-5-5"),
+        ("antigravity", "gemini-4-hydrogen-high"),
+        ("omp", "openrouter/free"),
+        ("omp", "openrouter/openrouter/free"),
+    ];
+    for (i, (provider, model)) in models.iter().cycle().take(70).enumerate() {
+        let mut receipt = sample_receipt(
+            &format!("r{i}"),
+            provider,
+            model,
+            4_000 + i as u64 * 311,
+            900 + i as u64 * 17,
+        );
+        if *provider == "kiro" {
+            receipt.kiro_credits = Some(1.4 + (i % 4) as f64 * 0.2);
+        }
+        let day = (i as u64 % 20) * 86_400_000;
+        receipt.started_at = receipt.started_at.map(|t| t - day);
+        receipt.completed_at = receipt.completed_at.map(|t| t - day);
+        ledger.record(&receipt).unwrap();
+    }
+    // A long history, to see how the calendar grows.
+    let long_path = dir.join("long-history.sqlite");
+    let long = Ledger::open(&long_path).unwrap();
+    for i in 0..400u64 {
+        let mut receipt = sample_receipt(
+            &format!("l{i}"),
+            "codex",
+            "openai-codex/gpt-6-astra",
+            2_000 + (i % 13) * 700,
+            300 + (i % 7) * 90,
+        );
+        let day = (i % 330) * 86_400_000;
+        receipt.started_at = receipt.started_at.map(|t| t - day);
+        receipt.completed_at = receipt.completed_at.map(|t| t - day);
+        long.record(&receipt).unwrap();
+    }
+    for (width, light, name, ledger_path, all_time, calendar, page) in [
+        (
+            1100.,
+            false,
+            "usage-wide",
+            path.clone(),
+            false,
+            false,
+            UsagePage::History,
+        ),
+        (
+            320.,
+            true,
+            "usage-narrow-light",
+            path.clone(),
+            false,
+            false,
+            UsagePage::History,
+        ),
+        (
+            480.,
+            false,
+            "usage-long",
+            long_path.clone(),
+            true,
+            false,
+            UsagePage::History,
+        ),
+        (
+            480.,
+            true,
+            "usage-calendar-light",
+            long_path,
+            true,
+            true,
+            UsagePage::History,
+        ),
+        (
+            320.,
+            false,
+            "usage-pricing",
+            path.clone(),
+            false,
+            false,
+            UsagePage::Pricing,
+        ),
+        (
+            390.,
+            false,
+            "usage-sources",
+            path,
+            false,
+            false,
+            UsagePage::Sources,
+        ),
+    ] {
+        let mut cx = crate::ui_test::context_with_appearance(light);
+        let window = cx
+            .open_window(gpui::size(px(width), px(900.)), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = UsageDashboardView::new(
+                        Some(ledger_path.clone()),
+                        "/work/project-a".into(),
+                        cx,
+                    );
+                    view.page = page;
+                    view.show_calendar = calendar;
+                    if all_time {
+                        view.set_period(UsagePeriod::AllTime, cx);
+                    }
+                    if page == UsagePage::Pricing {
+                        view.price_overrides_open = true;
+                    }
+                    if page == UsagePage::Sources {
+                        view.sources = [
+                            ("codex", "Codex · Personal"),
+                            (
+                                "claude",
+                                "Claude Code · A very long organization and account name",
+                            ),
+                            ("kiro", "Kiro"),
+                        ]
+                        .into_iter()
+                        .map(|(harness, label)| Source {
+                            harness: harness.into(),
+                            root: format!("/fixture/{harness}").into(),
+                            account: "fixture".into(),
+                            label: label.into(),
+                        })
+                        .collect();
+                    }
+                    view
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        crate::ui_test::capture(&mut cx, window.into(), name);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn history_tabs_and_rate_editor_preserve_filters_at_compact_width(cx: &mut gpui::TestAppContext) {
+    let dir = test_dir();
+    let path = dir.join("usage-history.sqlite");
+    Ledger::open(&path)
+        .unwrap()
+        .record(&sample_receipt("fixture", "kiro", "sample-model", 1100, 20))
+        .unwrap();
+    let window = cx.add_window(|_, cx| UsageDashboardView::new(Some(path), String::new(), cx));
+    cx.simulate_window_resize(window.into(), gpui::size(px(320.), px(900.)));
+    cx.run_until_parked();
+    let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    for _ in 0..3 {
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+    }
+    for selector in [
+        "usage-history-filters",
+        "usage-metrics-grid",
+        "usage-trend-plot",
+        "usage-breakdown-scroll",
+    ] {
+        let bounds = visual.debug_bounds(selector).unwrap();
+        assert!(
+            bounds.size.width > px(0.) && bounds.right() <= px(320.),
+            "{selector} {bounds:?}"
+        );
+    }
+    window
+        .update(visual, |view, _, cx| {
+            view.selected_provider = Some("kiro".into());
+            view.start_rate_override("kiro", "sample-model", cx);
+            assert!(view.page == UsagePage::Pricing && view.price_overrides_open);
+            assert_eq!(
+                view.override_model.read(cx).content.as_ref(),
+                "sample-model"
+            );
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    let history = visual.debug_bounds("usage-history").unwrap();
+    visual.simulate_click(history.center(), gpui::Modifiers::default());
+    visual.refresh().unwrap();
+    window
+        .read_with(visual, |view, _| {
+            assert!(view.page == UsagePage::History);
+            assert_eq!(view.selected_provider.as_deref(), Some("kiro"));
+        })
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

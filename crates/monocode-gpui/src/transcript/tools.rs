@@ -732,165 +732,69 @@ mod tests {
     }
 
     #[gpui::test]
-    fn freebuff_thinking_is_readable_separate_from_tools(cx: &mut TestAppContext) {
-        full_prose_thinking_is_readable("freebuff", cx);
-    }
-
-    #[gpui::test]
-    fn freebuff_batched_final_answer_is_visible_after_completion(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|_| TranscriptView::new())
-            })
-            .unwrap()
-        });
-        window
-            .update(cx, |view, _, cx| {
-                view.identity("freebuff", "test");
-                view.visible(true, cx);
-                view.streaming(true, cx);
-                let row = |role: &str, text: &str| Row {
-                    role: role.into(),
-                    text: text.into(),
-                    first: true,
-                    sent_at: None,
-                };
-                view.patch(
-                    0,
-                    vec![row("user", "Read smoke.txt"), row("assistant", "")],
-                    cx,
-                );
-                let mut call = ToolCall::new("read-1", "read_files");
-                call.output = "FREEBUFF_UI_VERIFIED".into();
-                call.state = ToolState::Completed;
-                view.patch(
-                    1,
-                    vec![
-                        row("assistant", "I will read the file."),
-                        row("tool", &serde_json::to_string(&call).unwrap()),
-                        row("assistant", "The marker is FREEBUFF_UI_VERIFIED."),
-                    ],
-                    cx,
-                );
-                view.streaming(false, cx);
-            })
-            .unwrap();
-        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.run_until_parked();
-        window
-            .update(visual, |view, _, cx| {
-                let now = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                for reveal in view.reveals.values_mut() {
-                    reveal.step(now, false);
-                }
-                view.rebuild(1, cx);
-                assert!(
-                    view.rows
-                        .iter()
-                        .any(|row| view.messages[row.message].start == 3
-                            && matches!(row.body, Body::Markdown(_))),
-                    "the final response must appear after its reveal advances"
-                );
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn omp_thinking_is_readable_separate_from_search_and_command_groups(cx: &mut TestAppContext) {
-        full_prose_thinking_is_readable("omp", cx);
-    }
-
-    fn full_prose_thinking_is_readable(provider: &str, cx: &mut TestAppContext) {
+    fn all_provider_transcripts_use_the_codex_thinking_disclosure(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|_| TranscriptView::new())
-            })
-            .unwrap()
-        });
-        window
-            .update(cx, |view, _, cx| {
-                view.identity(provider, "test");
-                let row = |role: &str, text: &str| Row {
-                    role: role.into(),
-                    text: text.into(),
-                    first: true,
-                    sent_at: None,
-                };
-                let tool = |id: &str, name: &str| {
-                    let mut call = ToolCall::new(id, name);
-                    call.state = ToolState::Completed;
-                    row("tool", &serde_json::to_string(&call).unwrap())
-                };
-                view.patch(
-                    0,
-                    vec![
-                        row("user", "Check"),
-                        row("reasoning", "I will compare the saved files."),
-                        row("assistant", "Inspecting the project."),
-                        tool("r", "Read"),
-                        tool("s", "Grep"),
-                        row("reasoning", "The results identify the mismatch."),
-                        tool("b", "Bash"),
-                        row("assistant", "Done."),
-                    ],
-                    cx,
-                );
-                view.work_folds.insert(0, true);
+        let row = |role: &str, text: &str| Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+        };
+        let mut call = ToolCall::new("read", "Read");
+        call.state = ToolState::Completed;
+        let source = [
+            row("user", "Check"),
+            row("reasoning", "Initial thought"),
+            row("assistant", "Inspecting the project."),
+            row("tool", &serde_json::to_string(&call).unwrap()),
+            row("reasoning", "**Found the mismatch**"),
+            Row {
+                first: false,
+                ..row("reasoning", "\n\nThe files use different paths.")
+            },
+            row("assistant", "Done."),
+        ];
+        for kind in monocode_core::provider::Kind::ALL {
+            let view = cx.new(|_| TranscriptView::new());
+            view.update(cx, |view, cx| {
+                view.identity(kind.id(), "test");
+                view.patch(0, source.to_vec(), cx);
                 view.work_folds.insert(1, true);
+                view.phases.insert(3, true);
                 view.rebuild(0, cx);
-                for at in [1, 5] {
-                    let rows: Vec<_> = view
-                        .rows
+                let thought_rows = |view: &TranscriptView| {
+                    view.rows
                         .iter()
-                        .filter(|r| view.messages[r.message].start == at)
-                        .collect();
-                    assert!(rows.iter().any(|r| matches!(r.body, Body::Reasoning)));
-                    assert!(
-                        rows.iter().any(|r| matches!(r.body, Body::Markdown(_))),
-                        "reported thinking is readable without expanding tools"
-                    );
-                    assert!(rows.iter().all(|r| r.phase_group().is_none()));
-                }
-                let groups: Vec<_> = view
-                    .rows
-                    .iter()
-                    .filter_map(|r| {
-                        if let Body::Phase { group, .. } = r.body {
-                            Some(group)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                assert_eq!(groups, vec![3, 6]);
-                view.toggle(5, cx);
+                        .filter(|row| row.key.0 == 4)
+                        .map(|row| (matches!(row.body, Body::Markdown(_)), row.phase_group()))
+                        .collect::<Vec<_>>()
+                };
                 assert!(
                     view.rows
                         .iter()
-                        .filter(|r| view.messages[r.message].start == 5)
-                        .any(|r| matches!(r.body, Body::Reasoning))
+                        .all(|row| { row.key.0 != 1 || matches!(row.body, Body::WorkLine { .. }) }),
+                    "{kind:?}"
                 );
-                assert!(
-                    !view
-                        .rows
-                        .iter()
-                        .filter(|r| view.messages[r.message].start == 5)
-                        .any(|r| matches!(r.body, Body::Markdown(_)))
-                );
-                view.toggle(5, cx);
                 assert!(
                     view.rows
                         .iter()
-                        .filter(|r| view.messages[r.message].start == 5)
-                        .any(|r| matches!(r.body, Body::Markdown(_)))
+                        .any(|row| { row.key.0 == 4 && matches!(row.body, Body::Reasoning) }),
+                    "{kind:?}"
                 );
-            })
-            .unwrap();
-        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("thinking-1").is_some());
-        assert!(visual.debug_bounds("thinking-5").is_some());
+                assert_eq!(thought_rows(view), vec![(false, Some(3))], "{kind:?}");
+
+                view.toggle(4, cx);
+                let expanded = thought_rows(view);
+                assert!(expanded.iter().any(|(markdown, _)| *markdown), "{kind:?}");
+                assert!(
+                    expanded.iter().all(|(_, phase)| *phase == Some(3)),
+                    "{kind:?}"
+                );
+
+                view.toggle(4, cx);
+                assert_eq!(thought_rows(view), vec![(false, Some(3))], "{kind:?}");
+            });
+        }
     }
 
     #[gpui::test]

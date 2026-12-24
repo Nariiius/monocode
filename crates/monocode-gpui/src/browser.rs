@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Role,
-    Subscription, Task, Window, div, prelude::*, px,
+    ScrollHandle, Subscription, Task, Window, div, prelude::*, px,
 };
 use monocode_core::browser::{self, Annotation, Profile, Tab};
 use serde_json::{Value, json};
@@ -56,16 +56,17 @@ pub(crate) struct Browser {
     settings: bool,
     more_open: bool,
     more_anchor: AnchorSlot,
+    tab_scroll: ScrollHandle,
+    last_visible_tab: Option<(String, gpui::Pixels)>,
     bounds: AnchorSlot,
     more_motion: motion::Disclosure,
     find_motion: motion::Disclosure,
     settings_motion: motion::Disclosure,
     tray_motion: motion::Disclosure,
     tools_motion: motion::Disclosure,
-    embedded_links: bool,
     loading: bool,
     load_failed: bool,
-    pending_open: Option<(String, bool)>,
+    pending_open: Vec<(String, bool)>,
     address_edited: bool,
     tool_drag: Option<(gpui::Pixels, f32)>,
     find_open: bool,
@@ -87,7 +88,6 @@ pub(crate) struct Browser {
     revision: u64,
     automation_generation: u64,
     sounding: Vec<String>,
-    preference_queue: std::sync::mpsc::Sender<(PathBuf, String, bool)>,
     save_queue: std::sync::mpsc::Sender<(PathBuf, Vec<Profile>, Vec<Annotation>)>,
     save_snapshot: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>>,
     focus: FocusHandle,
@@ -182,6 +182,7 @@ impl Browser {
         self.chromium_selected = None;
         self.picking = false;
         self.status = Some("Browser agent access stopped; pending results will be ignored".into());
+        self.update_owner(cx);
         for p in self.pages.values() {
             p.read(cx)
                 .eval(json!({"action":"pick","enabled":false}), |_| {});
@@ -189,14 +190,8 @@ impl Browser {
         cx.notify();
     }
     pub(crate) fn new(cwd: String, root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let address = cx.new(|cx| {
-            Input::field(
-                "Browser address",
-                "Search or enter address",
-                content(0.4),
-                cx,
-            )
-        });
+        let address =
+            cx.new(|cx| Input::field("Browser address", "Search or enter URL", content(0.4), cx));
         let remote_endpoint = cx.new(|cx| {
             Input::field(
                 "Remote DevTools endpoint",
@@ -283,14 +278,6 @@ impl Browser {
                 }
             }
         });
-        let (preference_queue, preferences) = std::sync::mpsc::channel::<(PathBuf, String, bool)>();
-        std::thread::spawn(move || {
-            for (root, cwd, embedded) in preferences {
-                if let Err(error) = browser::save_link_destination(&root, &cwd, embedded) {
-                    eprintln!("Could not save browser link destination: {error}");
-                }
-            }
-        });
         let directory = browser::project_directory(&root, &cwd);
         let mut this = Self {
             cwd: cwd.clone(),
@@ -322,16 +309,17 @@ impl Browser {
             settings: false,
             more_open: false,
             more_anchor: Default::default(),
+            tab_scroll: ScrollHandle::new(),
+            last_visible_tab: None,
             bounds: Default::default(),
             more_motion: Default::default(),
             find_motion: Default::default(),
             settings_motion: Default::default(),
             tray_motion: Default::default(),
             tools_motion: Default::default(),
-            embedded_links: false,
             loading: true,
             load_failed: false,
-            pending_open: None,
+            pending_open: Vec::new(),
             address_edited: false,
             tool_drag: None,
             find_open: false,
@@ -353,7 +341,6 @@ impl Browser {
             revision: 0,
             automation_generation: 0,
             sounding: vec![],
-            preference_queue,
             save_queue,
             save_snapshot: Default::default(),
             focus: cx.focus_handle(),
@@ -447,9 +434,7 @@ impl Browser {
     fn load_project(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         self.load_failed = false;
-        self.pending_open = None;
-        let revision_root = self.root.clone();
-        let revision_cwd = self.cwd.clone();
+        self.pending_open.clear();
         self.revision += 1;
         let revision = self.revision;
         let directory = self.directory.clone();
@@ -458,7 +443,6 @@ impl Browser {
                 (
                     profiles,
                     browser::load_annotations(&directory).unwrap_or_default(),
-                    browser::link_destination(&revision_root, &revision_cwd).unwrap_or(false),
                 )
             })
         });
@@ -470,8 +454,7 @@ impl Browser {
                 }
                 this.loading = false;
                 match result {
-                    Ok((profiles, notes, embedded_links)) => {
-                        this.embedded_links = embedded_links;
+                    Ok((profiles, notes)) => {
                         this.notes = notes;
                         this.selected_note = None;
                         this.profiles = profiles;
@@ -481,17 +464,21 @@ impl Browser {
                     }
                     Err(e) => {
                         this.load_failed = true;
-                        this.pending_open = None;
+                        this.pending_open.clear();
                         this.status = Some(format!("Browser profile could not be loaded; saved state has been retained: {e}"));
                     }
                 }
-                if let Some((url, new_tab)) = this.pending_open.take() {
+                for (url, new_tab) in std::mem::take(&mut this.pending_open) {
                     this.open_url(&url, new_tab, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+    pub(crate) fn selected_url(&self) -> &str {
+        let profile = &self.profiles[self.profile];
+        &profile.tabs[profile.selected].url
     }
     fn selected_id(&self) -> Option<String> {
         self.profiles
@@ -535,12 +522,19 @@ impl Browser {
             }
             let id = tab.id.clone();
             let p = cx.new(|cx| {
-                page::Page::new(
+                let page = page::Page::new(
                     tab.clone(),
                     profile.clone(),
                     self.directory.join("downloads"),
                     cx,
-                )
+                );
+                #[cfg(target_os = "macos")]
+                let page = {
+                    let mut page = page;
+                    page.set_system_links(true);
+                    page
+                };
+                page
             });
             let events = cx.subscribe(&p, move |this, _, event: &page::Event, cx| {
                 this.page_event(&id, event, cx)
@@ -658,7 +652,9 @@ impl Browser {
             return;
         }
         if self.loading {
-            self.pending_open = Some((url.to_owned(), new_tab));
+            if self.pending_open.len() < 30 {
+                self.pending_open.push((url.to_owned(), new_tab));
+            }
             return;
         }
         if self.active_lease().is_some() {
@@ -881,10 +877,26 @@ impl Browser {
             });
         });
     }
+    /// Starts agent access if it is off. Unlike the button, it never turns it off.
+    pub(crate) fn allow_agent_access(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.bridge.is_none() {
+            self.enable_bridge(cx);
+        }
+        if self.bridge.is_some() {
+            Ok(())
+        } else {
+            Err(self
+                .status
+                .clone()
+                .unwrap_or_else(|| "Could not start browser access".into()))
+        }
+    }
     fn enable_bridge(&mut self, cx: &mut Context<Self>) {
         if self.bridge.take().is_some() {
             self.bridge_task = None;
             self.lease = None;
+            self.automation_generation += 1;
+            self.update_owner(cx);
             self.status = Some("Agent access disabled".into());
             cx.notify();
             return;
@@ -903,7 +915,7 @@ impl Browser {
                         }
                     }
                 }));
-                self.status=Some("Local agent access enabled. Copy the browser command to use this project profile.".into());
+                self.status = Some("Agent access is on for this browser".into());
             }
             Err(e) => self.status = Some(e),
         }
@@ -916,6 +928,15 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let action = input["action"].as_str().unwrap_or_default();
+        if self.loading || self.load_failed {
+            let message = if self.loading {
+                "The browser is still opening. Retry this command shortly."
+            } else {
+                "The browser could not load its saved profile."
+            };
+            let _ = reply.send(Err(message.into()));
+            return;
+        }
         if action == "tabs" {
             if self.chromium_engine.is_some() {
                 if let Some(p) = self.current_page() {
@@ -1458,6 +1479,8 @@ fn browser_icon(
 ) -> gpui::Stateful<gpui::Div> {
     icon_button(id, label, path)
         .size(px(28.))
+        .tab_index(0)
+        .focus_visible(|d| d.bg(accent_color().opacity(0.16)))
         .active(|d| d.bg(content(0.14)))
         .tooltip(move |_, cx| cx.new(|_| BrowserTooltip(label)).into())
 }
@@ -1507,7 +1530,12 @@ fn control(
         .role(Role::Button)
         .aria_label(label.clone())
         .cursor_pointer()
-        .h(px(24.))
+        .tab_index(0)
+        .focus_visible(|d| {
+            d.border_color(accent_color())
+                .bg(accent_color().opacity(0.1))
+        })
+        .h(px(26.))
         .px_2()
         .rounded_md()
         .flex()
@@ -1522,8 +1550,47 @@ fn control(
                 .text_color(content(1.))
         })
         .active(|d| d.bg(content(0.13)).text_color(content(1.)))
+        .child(div().min_w_0().truncate().child(label))
+}
+fn browser_menu_label(label: &'static str) -> gpui::Div {
+    div()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .text_size(px(11.))
+        .text_color(content(0.65))
         .child(label)
 }
+
+fn browser_menu_item(
+    id: impl Into<gpui::ElementId>,
+    glyph: &'static str,
+    label: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .h(px(30.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .min_w_0()
+        .rounded_md()
+        .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|d| d.bg(accent_color().opacity(0.16)))
+        .text_size(px(12.))
+        .text_color(content(0.88))
+        .hover(|d| d.bg(content(0.08)))
+        .active(|d| d.bg(content(0.12)))
+        .child(icon(glyph, 14.).text_color(content(0.68)))
+        .child(div().min_w_0().truncate().child(label))
+}
+
 impl gpui::Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
@@ -1558,17 +1625,37 @@ impl gpui::Render for Browser {
         } else {
             profile.tabs[profile.selected].muted
         };
-        let lease = self.active_lease().map(str::to_owned);
+        let lease = self.active_lease().is_some();
+        let full_toolbar = available.0 >= 520.;
+        let tab_width = px(if available.0 < 420. { 126. } else { 168. });
+        let selected_tab = self
+            .chromium_selected
+            .clone()
+            .unwrap_or_else(|| profile.tabs[profile.selected].id.clone());
+        let visible_tab = (selected_tab, px(available.0));
+        if self.last_visible_tab.as_ref() != Some(&visible_tab) {
+            let index = if self.chromium_engine.is_some() {
+                self.chromium_targets
+                    .iter()
+                    .filter(|target| target["type"] == "page")
+                    .position(|target| target["targetId"].as_str() == Some(&visible_tab.0))
+            } else {
+                Some(profile.selected)
+            };
+            if let Some(index) = index {
+                self.tab_scroll.scroll_to_item(index);
+            }
+            self.last_visible_tab = Some(visible_tab);
+        }
         let mut tabs = div()
             .id("browser-tabs")
             .flex()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(content(0.08))
-            .overflow_hidden();
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll);
         if self.chromium_engine.is_some() {
             for (i, tab) in self
                 .chromium_targets
@@ -1590,13 +1677,20 @@ impl gpui::Render for Browser {
                             .group("browser-tab")
                             .flex()
                             .items_center()
-                            .h(px(28.))
+                            .h(px(30.))
                             .min_w_0()
-                            .max_w(px(200.))
+                            .flex_shrink_0()
+                            .w(tab_width)
+                            .pr_1()
                             .rounded_md()
-                            .when(selected, |d| d.bg(content(0.08)))
+                            .bg(content(if selected { 0.10 } else { 0.025 }))
                             .child(
                                 control(("chromium-tab", i), title)
+                                    .role(Role::Tab)
+                                    .aria_selected(selected)
+                                    .h_full()
+                                    .text_size(px(12.))
+                                    .text_color(content(if selected { 0.95 } else { 0.68 }))
                                     .min_w_0()
                                     .flex_1()
                                     .truncate()
@@ -1637,15 +1731,22 @@ impl gpui::Render for Browser {
                 div()
                     .id(("browser-tab", i))
                     .group("browser-tab")
-                    .h(px(28.))
+                    .h(px(30.))
                     .flex()
                     .items_center()
                     .min_w_0()
-                    .max_w(px(200.))
+                    .flex_shrink_0()
+                    .w(tab_width)
+                    .pr_1()
                     .rounded_md()
-                    .when(i == profile.selected, |d| d.bg(content(0.08)))
+                    .bg(content(if i == profile.selected { 0.10 } else { 0.025 }))
                     .child(
                         control(("browser-select", i), title.to_owned())
+                            .role(Role::Tab)
+                            .aria_selected(i == profile.selected)
+                            .h_full()
+                            .text_size(px(12.))
+                            .text_color(content(if i == profile.selected { 0.95 } else { 0.68 }))
                             .min_w_0()
                             .flex_1()
                             .truncate()
@@ -1677,10 +1778,19 @@ impl gpui::Render for Browser {
                     ),
             );
         }
-        tabs = tabs
+        let tab_bar = div()
+            .id("browser-tab-bar")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .bg(content(0.035))
+            .child(tabs)
             .child(
-                browser_icon("browser-new", "New browser tab", "plus").on_click(cx.listener(
-                    |this, _, window, cx| {
+                browser_icon("browser-new", "New browser tab", "plus")
+                    .on_click(cx.listener(|this, _, window, cx| {
                         if this.active_lease().is_some() {
                             return;
                         }
@@ -1701,48 +1811,30 @@ impl gpui::Render for Browser {
                         }
                         this.new_tab("about:blank", cx);
                         window.focus(&this.address.focus_handle(cx), cx);
-                    },
-                )),
-            )
-            .child(
-                browser_icon("browser-reopen", "Reopen closed tab", "rotate-ccw").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if this.active_lease().is_some() {
-                            return;
-                        }
-                        if this.chromium_engine.is_some() {
-                            this.status = Some(
-                                "Reopen applies to WebKit tabs. Chromium tabs are listed above."
-                                    .into(),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(tab) = this.profiles[this.profile].closed.pop() {
-                            let p = &mut this.profiles[this.profile];
-                            p.tabs.push(tab);
-                            p.selected = p.tabs.len() - 1;
-                            this.ensure_page(cx);
-                            this.sync_address(cx);
-                            this.save(cx);
-                            cx.notify();
-                        }
-                    }),
-                ),
+                    }))
+                    .debug_selector(|| "browser-new-tab-control".into()),
             );
         let mut toolbar = div()
+            .id("browser-navigation")
+            .role(Role::Toolbar)
+            .aria_label("Browser navigation")
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap_1()
-            .px_2()
-            .py_1()
+            .px_3()
+            .py_2()
             .border_b_1()
             .border_color(content(0.08));
+        let compact_navigation = available.0 < 360.;
         for (id, label, glyph, action) in [
             ("browser-back", "Back", "chevron-left", "back"),
             ("browser-forward", "Forward", "chevron-right", "forward"),
             ("browser-reload", "Reload page", "refresh-cw", "reload"),
         ] {
+            if compact_navigation && action == "forward" {
+                continue;
+            }
             toolbar = toolbar.child(browser_icon(id, label, glyph).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if this.active_lease().is_some() {
@@ -1756,68 +1848,56 @@ impl gpui::Render for Browser {
                 },
             )));
         }
-        toolbar = toolbar
-            .child(
-                div()
-                    .id("browser-address-bar")
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .h(px(34.))
-                    .px_2()
-                    .rounded_lg()
-                    .bg(content(0.04))
-                    .border_1()
-                    .border_color(if self.address.focus_handle(cx).is_focused(window) {
-                        accent_color().opacity(0.7)
-                    } else {
-                        content(0.1)
-                    })
-                    .child(icon("globe", 14.))
-                    .child(div().flex_1().min_w_0().ml_2().child(self.address.clone())),
-            )
-            .child(
-                browser_icon(
-                    "browser-external",
-                    "Open in default browser",
-                    "external-link",
+        let address = div()
+            .id("browser-address-bar")
+            .debug_selector(|| "browser-address-bar".into())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .px_2()
+            .rounded_lg()
+            .bg(content(0.04))
+            .border_1()
+            .border_color(if self.address.focus_handle(cx).is_focused(window) {
+                accent_color().opacity(0.7)
+            } else {
+                content(0.1)
+            })
+            .child(icon("globe", 14.))
+            .child(div().flex_1().min_w_0().ml_2().child(self.address.clone()));
+
+        let toolbar = toolbar
+            .child(address)
+            .when(full_toolbar, |d| {
+                d.child(
+                    browser_icon(
+                        "browser-external",
+                        "Open in default browser",
+                        "external-link",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.open_external(cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let p = &this.profiles[this.profile];
-                    let url = &p.tabs[p.selected].url;
-                    if url.starts_with("https://") || url.starts_with("http://") {
-                        cx.open_url(url);
-                    }
-                })),
-            )
-            .child(
-                browser_icon("browser-find", "Find on page", "search").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.find_open = !this.find_open;
-                        if this.find_open {
-                            window.focus(&this.find.focus_handle(cx), cx);
-                        }
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                browser_icon(
-                    "browser-design-pick",
-                    "Pick element for Design Mode",
-                    "cursor.svg",
+                .child(
+                    browser_icon("browser-find", "Find on page", "search").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.toggle_find(window, cx);
+                        },
+                    )),
                 )
-                .when(self.picking, |d| d.bg(accent_color().opacity(0.15)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.picking = !this.picking;
-                    if let Some(page) = this.current_page() {
-                        page.read(cx)
-                            .eval(json!({"action":"pick","enabled":this.picking}), |_| {});
-                    }
-                    cx.notify();
-                })),
-            )
+                .child(
+                    browser_icon(
+                        "browser-design-pick",
+                        "Pick element for Design Mode",
+                        "cursor.svg",
+                    )
+                    .when(self.picking, |d| d.bg(accent_color().opacity(0.15)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_pick(cx);
+                    })),
+                )
+            })
             .child(
                 browser_icon("browser-more", "More browser controls", "more-horizontal")
                     .when(self.more_open, |d| d.bg(content(0.1)))
@@ -1833,23 +1913,43 @@ impl gpui::Render for Browser {
             .flex()
             .flex_col()
             .items_stretch()
-            .gap_1()
-            .p_2();
-        actions = actions
-            .child(control("browser-settings", "Profiles & extensions").on_click(cx.listener(|this, _, _, cx| {
-                this.settings = !this.settings;
-                this.more_open = false;
-                cx.notify();
-            })))
-            .child(control("browser-hard-reload", "Reload origin").on_click(cx.listener(|this, _, _, cx| {
+            .p_1()
+            .child(browser_menu_label("Page"))
+            .when(compact_navigation, |d| d.child(
+                browser_menu_item("browser-forward", "chevron-right", "Forward").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if this.active_lease().is_none() && let Some(page) = this.current_page() {
+                            page.read(cx).navigation("forward");
+                        }
+                        this.more_open = false;
+                        cx.notify();
+                    },
+                )),
+            ))
+            .when(!full_toolbar, |menu| {
+                menu.child(browser_menu_item("browser-find", "search", "Find on page").on_click(
+                    cx.listener(|this, _, window, cx| this.toggle_find(window, cx)),
+                ))
+                .child(browser_menu_item("browser-external", "external-link", "Open in default browser").on_click(
+                    cx.listener(|this, _, _, cx| this.open_external(cx)),
+                ))
+            })
+            .when(self.chromium_engine.is_none() && !profile.closed.is_empty(), |menu| {
+                menu.child(browser_menu_item("browser-reopen", "rotate-ccw", "Reopen closed tab").on_click(
+                    cx.listener(|this, _, _, cx| this.reopen_tab(cx)),
+                ))
+            })
+            .child(browser_menu_item("browser-hard-reload", "refresh-cw", "Reload without cache").on_click(cx.listener(|this, _, _, cx| {
                 if this.active_lease().is_none() && let Some(page) = this.current_page() {
                     page.read(cx).navigation("hard-reload");
                 }
+                this.more_open = false;
+                cx.notify();
             })))
-            .when(self.chromium_engine.is_some(),|d|d.child(div().text_size(px(11.)).text_color(content(0.6)).child("Chromium · extensions enabled")))
             .child(
-                control(
+                browser_menu_item(
                     "browser-pick",
+                    "cursor.svg",
                     if self.picking {
                         "Cancel pick"
                     } else {
@@ -1857,18 +1957,14 @@ impl gpui::Render for Browser {
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.picking = !this.picking;
-                    if let Some(p) = this.current_page() {
-                        p.read(cx)
-                            .eval(json!({"action":"pick","enabled":this.picking}), |_| {});
-                    }
-                    cx.notify();
+                    this.toggle_pick(cx);
                 })),
             )
             .child(
-                control(
+                browser_menu_item(
                     "browser-annotations",
-                    format!("Annotations {}", self.notes.len()),
+                    "note",
+                    format!("Annotations ({})", self.notes.len()),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.tray = !this.tray;
@@ -1877,7 +1973,7 @@ impl gpui::Render for Browser {
                 })),
             )
             .child(
-                control("browser-tools", "DevTools").on_click(cx.listener(|this, _, _, cx| {
+                browser_menu_item("browser-tools", "terminal", "Developer tools").on_click(cx.listener(|this, _, _, cx| {
                     this.tools = !this.tools;
                     this.more_open = false;
                     this.refresh_tools(cx);
@@ -1885,12 +1981,13 @@ impl gpui::Render for Browser {
                 })),
             )
             .child(
-                control(
+                browser_menu_item(
                     "browser-viewport",
+                    "window-restore",
                     if viewport == 0 {
-                        "Desktop"
+                        "Use phone viewport"
                     } else {
-                        "Phone"
+                        "Use full-width viewport"
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1903,12 +2000,14 @@ impl gpui::Render for Browser {
                 })),
             )
             .child(
-                control(
+                browser_menu_item(
                     "browser-mute",
+                    "bell-off",
+
                     if muted {
-                        "Unmute"
+                        "Unmute tab"
                     } else {
-                        "Mute"
+                        "Mute tab"
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1925,9 +2024,18 @@ impl gpui::Render for Browser {
                     cx.notify();
                 })),
             )
+            .child(browser_menu_label("Browser"))
+            .child(browser_menu_item("browser-settings", "settings", "Profiles & extensions").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.settings = !this.settings;
+                    this.more_open = false;
+                    cx.notify();
+                }),
+            ))
             .child(
-                control(
+                browser_menu_item(
                     "browser-agent",
+                    "shield",
                     if self.bridge.is_some() {
                         "Agent access on"
                     } else {
@@ -1936,53 +2044,91 @@ impl gpui::Render for Browser {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.enable_bridge(cx))),
             );
-        if let Some(owner) = lease {
+        if let Some(identity) = &self.remote_identity {
             actions = actions
+                .child(browser_menu_label("Remote browser"))
+                .child(div().px_2().min_w_0().truncate().text_size(px(12.)).text_color(content(0.7))
+                    .child(identity.clone()))
+                .child(browser_menu_item("remote-disconnect", "close", "Disconnect").on_click(
+                    cx.listener(|this, _, _, cx| this.connect_remote(cx)),
+                ))
+                .child(div().mx_2().my_1().px_2().border_1().border_color(content(0.1)).rounded_md()
+                    .child(self.remote_text.clone()))
+                .child(browser_menu_item("remote-send-text", "keyboard", "Type in Remote Page").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if this.active_lease().is_none() && let Some(page) = &this.remote_page {
+                            page.read(cx).eval(json!({"action":"insert-text","text":this.remote_text.read(cx).content.to_string()}), |_| {});
+                        }
+                    }),
+                ))
+                .child(browser_menu_item("remote-enter", "keyboard", "Send Enter").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if this.active_lease().is_none() && let Some(page) = &this.remote_page {
+                            page.read(cx).eval(json!({"action":"key","key":"Enter"}), |_| {});
+                        }
+                    }),
+                ));
+        }
+        let ownership = lease.then(|| {
+            div()
+                .id("browser-ownership")
+                .role(Role::Status)
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(accent_color().opacity(0.1))
+                .border_b_1()
+                .border_color(accent_color().opacity(0.24))
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(accent_color())
-                        .child(format!("● {owner}")),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(icon("shield", 13.).text_color(accent_color()))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(content(0.9))
+                                .child("Agent controls this browser"),
+                        ),
                 )
                 .child(
-                    control("browser-take-control", "Take control").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    chip_button("browser-take-control", None, "Take control", Chip::Quiet)
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.lease = None;
                             this.automation_generation += 1;
                             this.update_owner(cx);
                             this.status = Some("You control the browser".into());
                             cx.notify();
-                        },
-                    )),
-                );
-        }
-        if !self.more_open && self.active_lease().is_some() {
-            toolbar = toolbar.child(
-                browser_icon(
-                    "browser-owner",
-                    "Browser agent access and ownership",
-                    "shield",
+                        })),
                 )
-                .text_color(accent_color())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.more_open = true;
-                    cx.notify();
-                })),
-            );
-        }
-        if !self.more_open && !self.notes.is_empty() {
-            toolbar = toolbar.child(
-                browser_icon(
-                    "browser-open-annotations",
-                    "Open Design Mode annotations",
-                    "note",
+        });
+        let picking = (self.picking && !lease).then(|| {
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(accent_color().opacity(0.1))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(content(0.88))
+                        .child("Select an element on the page"),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.tray = !this.tray;
-                    cx.notify();
-                })),
-            );
-        }
+                .child(
+                    chip_button("browser-cancel-pick", None, "Cancel", Chip::Quiet)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))),
+                )
+        });
         let blank =
             self.remote_page.is_none() && profile.tabs[profile.selected].url == "about:blank";
         if let Some(page) = self.current_page().filter(|_| self.remote_page.is_none()) {
@@ -1991,21 +2137,10 @@ impl gpui::Render for Browser {
             });
         }
         let content_view = if blank || self.current_page().is_none() {
-            div().id("browser-start-page").debug_selector(||"browser-start-page".into()).size_full()
-                .flex().flex_col().justify_center().items_center().gap_3().p_6()
-                .child(div().size(px(44.)).rounded_lg().bg(content(0.04)).flex().items_center().justify_center().child(icon("globe",22.).text_color(content(0.5))))
-                .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).text_color(content(0.85)).child(if self.loading {"Opening browser"}else{"Browse alongside your work"}))
-                .child(div().max_w(px(280.)).text_center().text_size(px(12.)).line_height(px(18.)).text_color(content(0.5)).child("Enter a website or search in the address bar. Your tabs stay in this workspace."))
-                .child(control("browser-start-address","Enter address").on_click(cx.listener(|this,_,window,cx|window.focus(&this.address.focus_handle(cx),cx))))
-                .into_any_element()
+            self.start_page(&profile, cx).into_any_element()
         } else {
             self.current_page().unwrap().into_any_element()
         };
-        if let Some(identity) = &self.remote_identity {
-            actions=actions.child(div().text_size(px(11.)).text_color(accent_color()).child(format!("Remote network: {identity}"))).child(control("remote-disconnect","Disconnect").on_click(cx.listener(|this,_,_,cx|this.connect_remote(cx)))).child(div().w(px(220.)).child(self.remote_text.clone())).child(control("remote-send-text","Type").on_click(cx.listener(|this,_,_,cx|{if this.active_lease().is_some(){return;}
- if let Some(p)=&this.remote_page{p.read(cx).eval(json!({"action":"insert-text","text":this.remote_text.read(cx).content.to_string()}),|_|{});}}))).child(control("remote-enter","Enter").on_click(cx.listener(|this,_,_,cx|{if this.active_lease().is_some(){return;}
- if let Some(p)=&this.remote_page{p.read(cx).eval(json!({"action":"key","key":"Enter"}),|_|{});}})));
-        }
         let body = div()
             .id("browser-content-area")
             .debug_selector(|| "browser-content-area".into())
@@ -2056,7 +2191,8 @@ impl gpui::Render for Browser {
             .flex()
             .flex_col()
             .bg(background_base())
-            .child(self.bounds.layout_probe())
+            .child(self.bounds.layout_probe_for(cx.weak_entity()))
+            .tab_group()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"
@@ -2095,8 +2231,10 @@ impl gpui::Render for Browser {
                     cx.notify();
                 }),
             )
-            .child(tabs)
+            .child(tab_bar)
             .child(toolbar)
+            .children(ownership)
+            .children(picking)
             .children(
                 (self.address_edited && self.address.focus_handle(cx).is_focused(window)).then(
                     || {
@@ -2184,8 +2322,8 @@ impl gpui::Render for Browser {
                     Anchor::Slot(self.more_anchor.clone()),
                 )
                 .align(Align::End)
-                .width(258.)
-                .max_height(480.)
+                .width(266_f32.min((available.0 - 16.).max(1.)))
+                .max_height((available.1 - 24.).clamp(60., 520.))
                 .padding(0.)
                 .without_animation()
                 .on_dismiss(move |_, cx| {
@@ -2196,9 +2334,10 @@ impl gpui::Render for Browser {
                 })
                 .child(
                     div()
+                        .id("browser-more-scroll")
                         .opacity(more_progress)
-                        .max_h(px(480. * more_progress))
-                        .overflow_hidden()
+                        .max_h(px((available.1 - 96.).clamp(60., 440.) * more_progress))
+                        .overflow_y_scroll()
                         .child(actions),
                 ),
             );
@@ -2211,80 +2350,253 @@ impl gpui::Render for Browser {
                 .px_3()
                 .py_2()
                 .border_t_1()
-                .border_color(content(0.1));
+                .border_color(content(0.1))
+                .id("browser-downloads")
+                .flex_shrink_0()
+                .overflow_x_scroll();
             for (i, d) in self.downloads.iter().enumerate() {
                 let path = d.path.clone();
                 let reveal = path.clone();
                 let key = d.key;
-                shelf = shelf.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_size(px(11.)).child(format!(
-                            "{} · {}",
-                            path.file_name().unwrap_or_default().to_string_lossy(),
-                            d.state
-                        )))
-                        .child(
-                            control(("download-open", i), "Open").on_click(move |_, _, cx| {
-                                let path = path.clone();
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        let _ =
-                                            monocode_core::files::open_path_with_default_app(&path);
-                                    })
-                                    .detach();
-                            }),
-                        )
-                        .child(control(("download-reveal", i), "Reveal").on_click(
-                            move |_, _, cx| {
-                                let path = reveal.clone();
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        let _ = monocode_core::files::reveal_path(&path);
-                                    })
-                                    .detach();
-                            },
-                        ))
-                        .child(
-                            control(("download-cancel", i), "Cancel").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    for p in this.pages.values() {
-                                        p.read(cx).cancel_download(key);
-                                    }
+                shelf =
+                    shelf.child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .child(div().max_w(px(160.)).truncate().text_size(px(12.)).child(
+                                format!(
+                                    "{} · {}",
+                                    path.file_name().unwrap_or_default().to_string_lossy(),
+                                    d.state
+                                ),
+                            ))
+                            .child(control(("download-open", i), "Open").on_click(
+                                move |_, _, cx| {
+                                    let path = path.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            let _ =
+                                                monocode_core::files::open_path_with_default_app(
+                                                    &path,
+                                                );
+                                        })
+                                        .detach();
                                 },
-                            )),
-                        )
-                        .child(
-                            tab_close(("download-dismiss", i), true).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.downloads.retain(|d| d.key != key);
-                                    cx.notify();
+                            ))
+                            .child(control(("download-reveal", i), "Reveal").on_click(
+                                move |_, _, cx| {
+                                    let path = reveal.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            let _ = monocode_core::files::reveal_path(&path);
+                                        })
+                                        .detach();
                                 },
-                            )),
-                        ),
-                );
+                            ))
+                            .child(
+                                control(("download-cancel", i), "Cancel").on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        for p in this.pages.values() {
+                                            p.read(cx).cancel_download(key);
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                tab_close(("download-dismiss", i), true).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.downloads.retain(|d| d.key != key);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
             }
             root = root.child(shelf);
         }
         if let Some(status) = &self.status {
             root = root.child(
                 div()
+                    .id("browser-status")
+                    .role(Role::Status)
+                    .flex_shrink_0()
+                    .max_h(px(64.))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(content(0.08))
                     .px_3()
-                    .py_1()
-                    .text_size(px(11.))
-                    .text_color(content(0.5))
+                    .py_1p5()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(content(0.7))
                     .child(status.clone()),
             );
         }
-        let _ = window;
         root
     }
 }
 impl Browser {
+    fn open_external(&mut self, cx: &mut Context<Self>) {
+        let url = if self.remote_page.is_some() {
+            self.address.read(cx).content.as_ref()
+        } else {
+            self.selected_url()
+        };
+        if url.starts_with("https://") || url.starts_with("http://") {
+            cx.open_url(url);
+        }
+        self.more_open = false;
+        cx.notify();
+    }
+
+    fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.more_open = false;
+        self.find_open = !self.find_open;
+        if self.find_open {
+            window.focus(&self.find.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_pick(&mut self, cx: &mut Context<Self>) {
+        self.more_open = false;
+        self.picking = !self.picking;
+        if let Some(page) = self.current_page() {
+            page.read(cx)
+                .eval(json!({"action":"pick","enabled":self.picking}), |_| {});
+        }
+        cx.notify();
+    }
+
+    fn reopen_tab(&mut self, cx: &mut Context<Self>) {
+        if self.active_lease().is_some() || self.chromium_engine.is_some() {
+            return;
+        }
+        let profile = &mut self.profiles[self.profile];
+        if let Some(tab) = profile.closed.pop() {
+            profile.tabs.push(tab);
+            profile.selected = profile.tabs.len() - 1;
+            self.ensure_page(cx);
+            self.sync_address(cx);
+            self.save(cx);
+        }
+        self.more_open = false;
+        cx.notify();
+    }
+
+    fn start_page(&self, profile: &Profile, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let mut recent = profile
+            .history
+            .iter()
+            .rev()
+            .filter_map(|address| {
+                let url = gpui::http_client::Url::parse(address).ok()?;
+                let host = url.host_str()?;
+                (matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none())
+                .then(|| {
+                    (
+                        address,
+                        format!("{host}{}", url.path().trim_end_matches('/')),
+                    )
+                })
+            })
+            .take(4)
+            .peekable();
+        div()
+            .id("browser-start-page")
+            .debug_selector(|| "browser-start-page".into())
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .min_h(gpui::relative(1.))
+                    .px_4()
+                    .py_6()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(420.))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .size(px(36.))
+                                            .flex_shrink_0()
+                                            .rounded_lg()
+                                            .bg(accent_color().opacity(0.12))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon("globe", 19.).text_color(accent_color())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(21.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(content(0.96))
+                                            .child(if self.loading {
+                                                "Opening browser…"
+                                            } else {
+                                                "New tab"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                browser_menu_item(
+                                    "browser-start-address",
+                                    "search",
+                                    "Search or enter a URL",
+                                )
+                                .h(px(40.))
+                                .rounded_lg()
+                                .bg(content(0.035))
+                                .border_1()
+                                .border_color(content(0.12))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        window.focus(&this.address.focus_handle(cx), cx);
+                                    },
+                                )),
+                            )
+                            .when(recent.peek().is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .mt_2()
+                                        .flex()
+                                        .flex_col()
+                                        .child(browser_menu_label("Recently visited"))
+                                        .children(recent.enumerate().map(|(i, (url, label))| {
+                                            let url = url.clone();
+                                            browser_menu_item(("browser-recent", i), "clock", label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.navigate(&url, cx);
+                                                    this.sync_address(cx);
+                                                }))
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+    }
+
     fn annotation_tray(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut tray = div()
+            .id("browser-annotations-scroll")
+            .overflow_y_scroll()
             .w_full()
             .max_w_full()
             .h_full()
@@ -2320,6 +2632,7 @@ impl Browser {
         tray = tray.child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_1()
                 .child(
@@ -2428,10 +2741,11 @@ impl Browser {
                             })),
                     ),
             );
-        let mut profiles = div().flex().items_center().gap_1();
+        let mut profiles = div().flex().flex_wrap().items_center().gap_1();
         for (i, p) in self.profiles.iter().enumerate() {
             profiles = profiles.child(
                 control(("browser-profile", i), p.name.clone())
+                    .max_w(px(180.))
                     .when(i == self.profile, |d| d.bg(content(0.08)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.active_lease().is_some() {
@@ -2452,7 +2766,7 @@ impl Browser {
                     div()
                         .flex()
                         .gap_2()
-                        .child(div().flex_1().child(self.profile_name.clone()))
+                        .child(div().min_w_0().flex_1().child(self.profile_name.clone()))
                         .child(control("browser-add-profile", "Create profile").on_click(
                             cx.listener(|this, _, _, cx| {
                                 if this.active_lease().is_some() {
@@ -2478,7 +2792,7 @@ impl Browser {
                     div()
                         .flex()
                         .gap_2()
-                        .child(div().flex_1().child(self.user_agent.clone()))
+                        .child(div().min_w_0().flex_1().child(self.user_agent.clone()))
                         .child(control("browser-set-ua", "Apply user agent").on_click(
                             cx.listener(|this, _, _, cx| {
                                 if this.active_lease().is_some() || this.remote_page.is_some() {
@@ -2496,12 +2810,6 @@ impl Browser {
                             }),
                         )),
                 );
-        view = view.child(control("browser-link-destination", "Open conversation links here").child(icon(if self.embedded_links {"check"}else{"minus"},12.).text_color(content(0.6))).on_click(cx.listener(|this, _, _, cx| {
-            let enabled = !this.embedded_links;
-            this.embedded_links = enabled;
-            if this.preference_queue.send((this.root.clone(), this.cwd.clone(), enabled)).is_err() { this.embedded_links = !enabled; this.status = Some("Could not save the browser link destination".into()); }
-            cx.notify();
-        }))).child(div().text_size(px(11.)).text_color(content(0.45)).child("Applies to this worktree. Option-click a conversation link to use the other browser."));
         let path = self.directory.clone();
         view=view.child(div().flex().flex_wrap().gap_1().child(control("browser-import-cookies","Import cookies…").on_click(cx.listener(|this,_,_,cx|this.import_cookies(cx)))).child(control("browser-clear-google","Clear Google cookies").on_click(cx.listener(|this,_,_,cx|{if this.active_lease().is_some()||this.remote_page.is_some(){return;}
  if let Some(p)=this.current_page(){p.read(cx).cookie_import(vec![],true,|_|{});}this.status=Some("Google sign-in cookies cleared for this profile".into());cx.notify();}))).child(control("browser-extension","Install content-script extension…").on_click(cx.listener(|this,_,_,cx|this.install_extension(cx)))).child(control("browser-copy-command","Copy agent command").on_click(move|_,_,cx|{let exe=std::env::current_exe().unwrap_or_default();cx.write_to_clipboard(ClipboardItem::new_string(format!("{} browser snapshot --profile {} --json '{{}}'",quote(&exe.to_string_lossy()),quote(&path.to_string_lossy()))));}))).child(div().text_size(px(11.)).text_color(content(0.45)).child("Profiles isolate cookies, cache and storage. Import JSON/Netscape exports from your browser; encrypted Chrome databases and Google login import are excluded. WebKit handles supported external security keys. Use Inspect Element for the system Web Inspector."));
@@ -2540,7 +2848,7 @@ impl Browser {
         });
     }
     fn tools_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut tabs = div().flex().items_center().gap_1();
+        let mut tabs = div().flex().flex_wrap().items_center().gap_1();
         for (i, name) in ["Console", "Network", "DOM"].iter().enumerate() {
             tabs = tabs.child(
                 control(("browser-tools-tab", i), *name)
@@ -2702,6 +3010,55 @@ fn url_identity(endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opt-in offscreen Metal snapshots"]
+    fn capture_browser_layouts() {
+        use gpui::AppContext;
+        for (width, light, menu, name) in [
+            (320., false, false, "browser-narrow"),
+            (390., true, true, "browser-menu-light"),
+            (1040., false, false, "browser-wide"),
+        ] {
+            let mut cx = crate::ui_test::context_with_appearance(light);
+            let root = std::env::temp_dir().join(format!(
+                "monocode-browser-ui-{}",
+                monocode_core::mono::new_id()
+            ));
+            let view = cx
+                .open_window(gpui::size(px(width), px(680.)), |_, cx| {
+                    cx.new(|cx| Browser::new("/fixture/project".into(), root, cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+            view.update(&mut cx, |browser, _, cx| {
+                let profile = &mut browser.profiles[browser.profile];
+                profile.tabs = [
+                    "Review API documentation",
+                    "Repository",
+                    "Design review with a long title",
+                    "New tab",
+                ]
+                .into_iter()
+                .map(|title| Tab {
+                    title: title.into(),
+                    ..Tab::default()
+                })
+                .collect();
+                profile.selected = 3;
+                profile.history = vec![
+                    "https://example.org/engineering".into(),
+                    "https://example.com/projects/monocode/browser/review".into(),
+                    "https://example.net/docs".into(),
+                ];
+                browser.more_open = menu;
+                cx.notify();
+            })
+            .unwrap();
+            crate::ui_test::capture(&mut cx, view.into(), name);
+        }
+    }
+
     #[gpui::test]
     fn compact_browser_disclosures_keep_page_geometry_and_reduced_motion(
         cx: &mut gpui::TestAppContext,
@@ -2719,6 +3076,24 @@ mod tests {
         cx.simulate_window_resize(window.into(), gpui::size(px(560.), px(700.)));
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.refresh().unwrap();
+        for width in [320., 560.] {
+            visual.simulate_resize(gpui::size(px(width), px(700.)));
+            // Complete a measurement frame and apply the resulting pane layout.
+            for _ in 0..3 {
+                visual.update(|window, cx| {
+                    window.refresh();
+                    let _ = window.draw(cx);
+                });
+                visual.run_until_parked();
+            }
+            let address = visual.debug_bounds("browser-address-bar").unwrap();
+            let new_tab = visual.debug_bounds("browser-new-tab-control").unwrap();
+            assert!(
+                address.size.width >= px(140.),
+                "width {width}, address {address:?}"
+            );
+            assert!(new_tab.right() <= px(width));
+        }
         let before = visual.debug_bounds("browser-content-area").unwrap();
         assert!(
             visual.debug_bounds("browser-start-page").is_some(),
@@ -2839,12 +3214,12 @@ mod tests {
             this.open_url("https://example.invalid/old", true, cx);
             this.open_url("https://example.invalid/new", true, cx);
             assert_eq!(
-                this.pending_open.as_ref().unwrap().0,
+                this.pending_open.last().unwrap().0,
                 "https://example.invalid/new"
             );
             assert_eq!(this.profiles[0].tabs.len(), 1);
             this.loading = false;
-            this.pending_open = None;
+            this.pending_open.clear();
             this.load_failed = true;
             this.open_url("https://example.invalid/not-loaded", true, cx);
             assert_eq!(this.profiles[0].tabs.len(), 1);
@@ -2864,6 +3239,7 @@ mod tests {
             monocode_core::mono::new_id()
         ));
         let browser = cx.new(|cx| Browser::new("/fixture/project".into(), root, cx));
+        cx.run_until_parked();
         browser.update(cx, |browser, cx| {
             browser.profiles = vec![Profile::default()];
             browser.profiles[0].tabs.push(Tab::default());

@@ -7,10 +7,14 @@ use crate::{
     theme::*,
 };
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use monocode_core::provider::Kind;
 impl SettingsView {
     pub(super) fn mcp_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let project = self.project_picker(cx);
         let busy = self.mcp_busy || self.management.as_ref().is_some_and(|e| e.busy);
+        let hermes_config = (self.mcp_filter == "hermes")
+            .then(monocode_core::mcp::hermes_config_path)
+            .flatten();
         let mut page = vec![
             div()
                 .relative()
@@ -68,14 +72,35 @@ impl SettingsView {
                             })),
                         )
                         .child(
-                            secondary_button("add-mcp", "Add MCP server", false, busy)
-                                .debug_selector(|| "settings-add-mcp".into())
-                                .child(icon("plus", 14.))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            secondary_button(
+                                "add-mcp",
+                                if hermes_config.is_some() {
+                                    "Edit Hermes MCP config"
+                                } else {
+                                    "Add MCP server"
+                                },
+                                false,
+                                busy,
+                            )
+                            .debug_selector(|| "settings-add-mcp".into())
+                            .child(icon(
+                                if hermes_config.is_some() {
+                                    "pencil-edit"
+                                } else {
+                                    "plus"
+                                },
+                                14.,
+                            ))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     if !busy {
-                                        this.open_management(Target::Mcp, window, cx);
+                                        let target = hermes_config
+                                            .clone()
+                                            .map_or(Target::Mcp, Target::HermesConfig);
+                                        this.open_management(target, window, cx);
                                     }
-                                })),
+                                },
+                            )),
                         ),
                 )
                 .into_any_element(),
@@ -83,17 +108,15 @@ impl SettingsView {
         let filter = self.mcp_filter.clone();
         let counts = std::iter::once(("all", "All"))
             .chain(
-                [
-                    ("claude", "Claude Code"),
-                    ("claude_desktop", "Claude Desktop"),
-                    ("codex", "Codex"),
-                    ("cursor", "Cursor"),
-                    ("opencode", "OpenCode"),
-                ]
-                .into_iter()
-                .filter(|(p, _)| {
-                    self.mcp_show_all || self.discovery.mcp.iter().any(|s| s.provider == *p)
-                }),
+                monocode_core::mcp::ADD_PROVIDERS
+                    .iter()
+                    .copied()
+                    .chain([("hermes", "Hermes Agent")])
+                    .filter(|(p, _)| {
+                        self.mcp_show_all
+                            || *p == filter
+                            || self.discovery.mcp.iter().any(|s| s.provider == *p)
+                    }),
             )
             .map(|(id, label)| {
                 let count = self
@@ -105,24 +128,28 @@ impl SettingsView {
                 (id, format!("{label} {count}"))
             })
             .collect::<Vec<_>>();
-        let options = counts
-            .iter()
-            .map(|(id, label)| (*id, label.as_str()))
-            .collect::<Vec<_>>();
         page.push(
             div()
                 .mt_6()
-                .child(self.segmented(
-                    "mcp-filter",
-                    "Filter MCP servers by provider",
-                    &filter,
-                    &options,
-                    cx,
-                    |this, v, cx| {
-                        this.mcp_filter = v.into();
-                        cx.notify();
-                    },
-                ))
+                .w(px(240.))
+                .max_w_full()
+                .child(
+                    self.select(
+                        "mcp-filter",
+                        "Filter MCP servers by provider",
+                        &filter,
+                        counts
+                            .into_iter()
+                            .map(|(id, label)| (id.into(), label.into(), None))
+                            .collect(),
+                        None,
+                        cx,
+                        |this, value, cx| {
+                            this.mcp_filter = value;
+                            cx.notify();
+                        },
+                    ),
+                )
                 .into_any_element(),
         );
         if let Some(error) = &self.discovery.mcp_error {
@@ -216,7 +243,7 @@ impl SettingsView {
                                             .child(server.path.display().to_string()),
                                     ),
                             );
-                        if server.provider != "claude_desktop"
+                        if monocode_core::mcp::supports_login(&server.provider)
                             && !server.transport.is_empty()
                             && !matches!(server.transport.as_str(), "stdio" | "local" | "ws")
                         {
@@ -288,17 +315,29 @@ impl SettingsView {
                                     },
                                 )),
                             );
-                        } else {
+                        }
+                        if !server.path.as_os_str().is_empty() {
                             let path = server.path;
                             row = row.child(
                                 secondary_button(
-                                    SharedString::from(format!("mcp-show-{ix}")),
-                                    "Show config",
+                                    SharedString::from(format!("mcp-edit-{ix}")),
+                                    "Edit config",
                                     false,
-                                    false,
+                                    busy,
                                 )
-                                .child("Show config")
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                .debug_selector(move || format!("mcp-edit-config-{ix}"))
+                                .child("Edit config")
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        if !busy {
+                                            this.open_management(
+                                                Target::EditFile(path.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
                             );
                         }
                         row
@@ -312,9 +351,10 @@ impl SettingsView {
     pub(crate) fn refresh_mcp_health(&mut self, cx: &mut Context<Self>) {
         let cwd = self.selected_project.clone();
         let expected = cwd.clone();
+        let profile = self.provider_profile(Kind::Claude, cx);
         let work = cx
             .background_executor()
-            .spawn(async move { monocode_core::mcp::claude_health(&cwd) });
+            .spawn(async move { monocode_core::mcp::claude_health(&cwd, &profile) });
         self.mcp_health = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -336,16 +376,16 @@ impl SettingsView {
                                 continue;
                             }
                             let lower = detail.to_lowercase();
-                            let status = if lower.contains("connected") {
-                                "Connected"
-                            } else if lower.contains("authentication")
+                            let status = if lower.contains("authentication")
                                 || lower.contains("needs auth")
                             {
                                 "Needs authentication"
-                            } else if lower.contains("failed") {
+                            } else if lower.contains("failed") || lower.contains("disconnected") {
                                 "Failed"
                             } else if lower.contains("disabled") {
                                 "Disabled"
+                            } else if lower.contains("connected") {
+                                "Connected"
                             } else {
                                 "Configured"
                             };
@@ -392,12 +432,17 @@ impl SettingsView {
         self.mcp_busy = true;
         let cwd = self.selected_project.clone();
         let expected = cwd.clone();
+        let profile = self.provider_profile(Kind::from_id(&server.provider), cx);
         let work = cx.background_executor().spawn(async move {
-            if remove {
-                monocode_core::mcp::remove(&cwd, &server.name, &server.scope)
+            let result = if remove {
+                monocode_core::mcp::remove(&cwd, &server.name, &server.scope, &profile)
             } else {
-                monocode_core::mcp::login(&cwd, &server.provider, &server.name)
+                monocode_core::mcp::login(&cwd, &server.provider, &server.name, &profile)
+            };
+            if result.is_ok() {
+                monocode_core::provider::configuration_changed();
             }
+            result
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;

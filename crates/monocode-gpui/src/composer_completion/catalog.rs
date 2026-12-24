@@ -144,7 +144,7 @@ fn builtin_mode(id: &'static str) -> Option<&'static str> {
     .then_some(id)
 }
 
-/// Every suggestion for `token`, best first, capped at `limit`.
+/// Returns suggestions in rank order. The caller can limit slash results.
 pub(crate) fn complete(
     token: &Token,
     sources: &CompletionSources,
@@ -268,7 +268,7 @@ fn complete_commands(
         (
             "goal",
             "Goal mode",
-            "Run a persistent objective · pause, resume, status, clear",
+            "Run a persistent objective · add --check \"cmd\" to decide when it is done · pause, resume, status, clear",
         ),
         (
             "retry",
@@ -385,7 +385,11 @@ fn complete_commands(
                     kind: CompletionKind::Skill,
                     label: skill.name.trim_start_matches('/').into(),
                     detail: if skill.description.is_empty() {
-                        format!("{} · {}", skill.scope, skill.source)
+                        if skill.scope == monocode_core::skills::GLOBAL_SCOPE {
+                            "Monocode library".into()
+                        } else {
+                            format!("{} · {}", skill.scope, skill.source)
+                        }
                     } else {
                         skill.description.clone()
                     },
@@ -398,11 +402,9 @@ fn complete_commands(
         }
     }
     choices.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.label.cmp(&y.label)));
-    // Native command lists are already complete; their size is the provider's.
-    let cap = if sources.native_commands.is_empty() {
-        60.min(limit)
-    } else {
-        limit
-    };
-    choices.into_iter().take(cap).map(|(_, c)| c).collect()
+    choices
+        .into_iter()
+        .take(limit)
+        .map(|(_, choice)| choice)
+        .collect()
 }

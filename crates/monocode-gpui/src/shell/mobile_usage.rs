@@ -50,6 +50,7 @@ fn account(account: &AccountUsage) -> Value {
 
 fn provider(provider: &ProviderUsage) -> Value {
     let mut value = account(&AccountUsage {
+        kiro_credits: provider.kiro_credits,
         provider: provider.provider.clone(),
         account_id: None,
         receipt_count: provider.receipt_count,

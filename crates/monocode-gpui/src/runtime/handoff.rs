@@ -57,7 +57,7 @@ pub(super) fn prepare(
         });
         let mut account = source.account.clone();
         if account.id != monocode_core::accounts::DEFAULT && account.root.is_none() {
-            account.root = root;
+            account.root = root.clone();
         }
         let request = Request {
             kind,
@@ -83,9 +83,8 @@ pub(super) fn prepare(
             provider::run_with_controls(request, cancel, Some(control_rx), |events| {
                 for event in events {
                     match event {
-                        // The retained packet is at most 1,800 characters.
-                        // Ignore an unhelpful oversized recap without
-                        // introducing another provider failure condition.
+                        // Bound the optional recap; the stored transcript is
+                        // always the source of the deterministic handoff.
                         Event::Text(text) if brief.len() < 64 * 1024 => {
                             let mut end = text.len().min(64 * 1024 - brief.len());
                             while !text.is_char_boundary(end) {
@@ -121,8 +120,49 @@ pub(super) fn prepare(
     if let Some(id) = binding.filter(|id| Some(id) != source.provider_id.as_ref()) {
         provider::forget_session(kind, &id, &source.account.id, Path::new(cwd));
     }
+    let mut brief = monocode_core::response::choose_handoff_brief(&brief, rows);
+    if let Some(root) = root {
+        let directory = root
+            .join("sessions")
+            .join(session.to_string())
+            .join("handoff");
+        let name = format!(
+            "{}.md",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = directory.join(name);
+        let record = monocode_core::response::handoff_transcript(rows);
+        let saved = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&directory)?;
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&path)?.write_all(record.as_bytes())
+        })();
+        if saved.is_ok() {
+            brief.push_str(&format!(
+                "\n\nFull conversation record (read for older details): {}\n",
+                path.display()
+            ));
+        } else {
+            // A failed file write must not silently discard the only full copy.
+            brief.push_str("\n\n## Full conversation record\n");
+            brief.push_str(&record);
+        }
+    } else {
+        brief.push_str("\n\n## Full conversation record\n");
+        brief.push_str(&monocode_core::response::handoff_transcript(rows));
+    }
     Handoff {
         from: source.from.clone(),
-        brief: monocode_core::response::choose_handoff_brief(&brief, rows),
+        brief,
     }
 }

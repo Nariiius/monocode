@@ -34,7 +34,6 @@ impl Conversation {
             "please login",
             "no longer signed in",
             "sign in to claude web",
-            "sign in to qwen web",
         ]
         .iter()
         .any(|s| status.contains(s))
@@ -222,7 +221,7 @@ impl Conversation {
             cx.notify();
             return;
         }
-        self.launch_prompt("Continue from where you left off.".into(), cx);
+        self.launch_continuation(monocode_core::agent::TurnIntent::Resume, cx);
         cx.emit(SessionChanged);
         cx.notify();
     }

@@ -96,6 +96,10 @@ fn choices(
     sources: &[Source],
 ) -> Vec<FilterChoice> {
     let mut values = dimension.values(options).to_vec();
+    // Providers without usage in this range stay selectable, so none disappear.
+    if dimension == FilterDimension::Provider {
+        values.extend(Kind::ALL.into_iter().map(|kind| kind.id().to_owned()));
+    }
     // Retain the selection even if its source was removed while this view was open.
     if let Some(value) = selected {
         values.push(value.to_owned());
@@ -213,7 +217,7 @@ impl UsageDashboardView {
         }
     }
 
-    fn close_filter_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_filter_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_picker = None;
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -269,13 +273,8 @@ impl UsageDashboardView {
     }
 
     pub(super) fn render_dimension_selectors(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .pt_1()
-            .children(FilterDimension::ALL.into_iter().map(|dimension| {
+        div().flex().flex_wrap().items_center().gap_2().children(
+            FilterDimension::ALL.into_iter().map(|dimension| {
                 let selected = self.selected_filter(dimension);
                 let rows = self.filter_choices(dimension, cx);
                 let row = rows
@@ -307,7 +306,8 @@ impl UsageDashboardView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .max_w(px(260.))
+                            .max_w(px(232.))
+                            .h(px(29.))
                             .px_2p5()
                             .py(px(5.))
                             .rounded_md()
@@ -315,8 +315,15 @@ impl UsageDashboardView {
                             .border_color(content(if open { 0.25 } else { 0.1 }))
                             .bg(content(if selected.is_some() { 0.1 } else { 0.03 }))
                             .hover(|s| s.bg(content(0.1)))
-                            .text_size(px(11.))
-                            .child(div().text_color(content(0.5)).child(dimension.label()))
+                            .text_size(px(12.))
+                            .when(selected.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(content(0.69))
+                                        .child(dimension.label()),
+                                )
+                            })
                             .child(
                                 div()
                                     .min_w_0()
@@ -358,7 +365,11 @@ impl UsageDashboardView {
                                     dimension.label().to_lowercase()
                                 ))
                                 .cursor_pointer()
-                                .p_1()
+                                .size(px(22.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded_md()
                                 .hover(|s| s.bg(content(0.1)))
                                 .child(icon("close", 12.).text_color(content(0.55)))
@@ -368,7 +379,8 @@ impl UsageDashboardView {
                                 })),
                         )
                     })
-            }))
+            }),
+        )
     }
 
     pub(super) fn render_filter_popover(

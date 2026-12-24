@@ -103,6 +103,7 @@ pub(crate) fn status_icon_and_color(
 #[derive(Default)]
 pub(crate) struct State {
     pub open: bool,
+    hovered: bool,
     pub anchor: AnchorSlot,
     pub loading: bool,
     pub saving: bool,
@@ -118,6 +119,20 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn running_task_index(&self) -> Option<usize> {
+        let list = self.snapshot.as_ref()?;
+        list.items
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| task.status == TaskStatus::InProgress)
+            .min_by_key(|(_, task)| {
+                !list.current_task.as_deref().is_some_and(|current| {
+                    current == task.text || task.id.as_deref() == Some(current)
+                })
+            })
+            .map(|(index, _)| index)
+    }
+
     pub fn progress_counts(&self) -> (usize, usize) {
         let tasks = self.phases.iter().flat_map(|phase| phase.tasks.iter());
         let done = tasks
@@ -312,14 +327,122 @@ impl Conversation {
     }
 
     pub(super) fn omp_tasks_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.running_task().map(|task| {
+            task.text
+                .as_str()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
         workspace_button("omp-tasks-trigger", "list-bullet", "Tasks".into(), true)
-            .aria_label("Conversation tasks")
+            .debug_selector(|| "omp-tasks-trigger".into())
+            .aria_label(running.as_ref().map_or_else(
+                || "Conversation tasks".into(),
+                |task| format!("Conversation tasks, in progress: {task}"),
+            ))
             .aria_expanded(self.omp_tasks.open)
             .child(self.omp_tasks.anchor.probe())
+            .when_some(running, |d, task| {
+                d.child(
+                    div()
+                        .debug_selector(|| "running-task-label".into())
+                        .max_w(px(184.))
+                        .truncate()
+                        .text_color(content(0.8))
+                        .child(task),
+                )
+            })
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.omp_tasks.hovered = *hovered && !this.omp_tasks.open;
+                if this.omp_tasks.hovered {
+                    this.sync_tasks_from_history(cx);
+                    if this.needs_history_restore() {
+                        this.load(cx);
+                    }
+                }
+                cx.notify();
+            }))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_omp_tasks(cx);
             }))
+            .when(self.omp_tasks.hovered && !self.omp_tasks.open, |d| {
+                d.child(self.tasks_preview())
+            })
             .into_any_element()
+    }
+
+    fn running_task(&self) -> Option<&monocode_core::tool::tasks::Task> {
+        let index = self.omp_tasks.running_task_index()?;
+        self.omp_tasks.snapshot.as_ref()?.items.get(index)
+    }
+
+    fn tasks_preview(&self) -> impl IntoElement {
+        const PREVIEW_ITEMS: usize = 4;
+        let list = self
+            .omp_tasks
+            .snapshot
+            .as_ref()
+            .filter(|list| !list.items.is_empty());
+        let mut body = div()
+            .id("tasks-preview-content")
+            .debug_selector(|| "tasks-preview-content".into())
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .text_size(px(12.))
+            .text_color(content(0.85))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Tasks"))
+                    .when_some(list.map(TaskList::progress), |d, progress| {
+                        d.child(div().text_color(content(0.5)).child(progress))
+                    }),
+            );
+        if let Some(list) = list {
+            let running = self.omp_tasks.running_task_index();
+            let indices = running
+                .into_iter()
+                .chain((0..list.items.len()).filter(|index| Some(*index) != running));
+            for index in indices.take(PREVIEW_ITEMS) {
+                let task = &list.items[index];
+                let (glyph, color, label) = status_icon_and_color(task.status);
+                body = body.child(
+                    div()
+                        .id(("preview-task", index))
+                        .debug_selector(move || format!("preview-task-{index}"))
+                        .role(Role::Group)
+                        .aria_label(format!("{label}: {}", task.text))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(glyph, 14.).text_color(color))
+                        .child(div().min_w_0().truncate().child(task.text.clone())),
+                );
+            }
+            if list.items.len() > PREVIEW_ITEMS {
+                body = body.child(
+                    div()
+                        .text_color(content(0.5))
+                        .child(format!("{} more", list.items.len() - PREVIEW_ITEMS)),
+                );
+            }
+        } else {
+            body = body.child(div().text_color(content(0.5)).child(
+                if self.needs_history_restore() {
+                    "Loading tasks…"
+                } else {
+                    "No tasks yet"
+                },
+            ));
+        }
+        popover("tasks-preview", Anchor::Slot(self.omp_tasks.anchor.clone()))
+            .side(Side::Top)
+            .width(300.)
+            .child(body)
     }
 
     pub(crate) fn toggle_omp_tasks(&mut self, cx: &mut Context<Self>) {
@@ -332,10 +455,14 @@ impl Conversation {
 
     pub(crate) fn open_omp_tasks(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        self.monitor.open = false;
+        if self.response_menu.is_some() {
+            self.close_response_menu(cx);
+        }
+        self.close_monitor(cx);
         self.tree.open = false;
         self.close_inspector(cx);
         self.omp_tasks.open = true;
+        self.omp_tasks.hovered = false;
         self.sync_tasks_from_history(cx);
         if self.needs_history_restore() {
             self.load(cx);
@@ -368,6 +495,17 @@ impl Conversation {
                 Some(raw_phases_from_call(&call))
             })
             .flatten();
+        // The saved board is written by the provider's task command. It can be
+        // newer than any transcript row, so a populated board wins.
+        let snapshot = if self.is_omp() {
+            snapshot
+        } else {
+            let root = locked(&self.store).map(|store| store.discovery_data_dir());
+            root.ok()
+                .and_then(|root| monocode_core::task_board::load(&root, self.summary.id))
+                .map(|(_, plan)| plan)
+                .or(snapshot)
+        };
         let fingerprint = serde_json::to_string(&(&snapshot, &raw)).unwrap_or_default();
         if self.omp_tasks.seen_snapshot.as_deref() == Some(&fingerprint) {
             return;
@@ -419,7 +557,7 @@ impl Conversation {
             return;
         }
         self.menu = None;
-        self.monitor.open = false;
+        self.close_monitor(cx);
         self.omp_tasks.open = true;
         self.omp_tasks.loading = true;
         self.omp_tasks.error = None;
@@ -560,11 +698,12 @@ impl Conversation {
             rows = rows.child(
                 div()
                     .text_color(content(0.5))
-                    .child("No tasks reported in this chat."),
+                    .child("Nothing planned yet. Tasks appear here when the agent makes a plan or you start a /goal."),
             );
         }
         let mut body = div()
             .id("conversation-tasks-readonly")
+            .debug_selector(|| "conversation-tasks-readonly".into())
             .role(Role::Group)
             .aria_label("Conversation tasks")
             .size_full()
@@ -621,6 +760,7 @@ impl Conversation {
         .side(Side::Top)
         .width(500.)
         .height(540.)
+        .allow_outside_press()
         .on_dismiss(move |_, cx| {
             let _ = weak.update(cx, |this, cx| this.close_omp_tasks(cx));
         })
@@ -778,6 +918,7 @@ impl Conversation {
         .side(Side::Top)
         .width(500.)
         .height(540.)
+        .allow_outside_press()
         .on_dismiss(move |_, cx| {
             let _ = weak.update(cx, |this, cx| {
                 this.close_omp_tasks(cx);

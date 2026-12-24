@@ -491,11 +491,10 @@ pub(crate) fn icon(path: &'static str, side: f32) -> Svg {
 pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
     let (top, bottom) = match provider {
         "claude" | "claude-web" => (0xE3876A, 0xD06A49),
-        "qwen-web" => (0x7563ED, 0x5848BC),
         "antigravity" => return None,
         // The violet-to-pink of its mark.
         "omp" => (0xC45BE0, 0x8A5CF2),
-        "cursor" | "grok" | "pi" | "fx" | "freebuff" => (0x343434, 0x161616),
+        "cursor" | "grok" | "pi" | "fx" => (0x343434, 0x161616),
         "opencode" => (0x3B3636, 0x1F1C1C),
         "hermes" | "devin" => (0x3A3A3E, 0x1E1E22),
         "kiro" => (0x9046FF, 0x7133D6),
@@ -508,13 +507,6 @@ pub(crate) fn provider_tile(provider: &str) -> Option<(Hsla, Hsla)> {
 /// The provider's mark in white, to sit on its [`provider_tile`] colour.
 /// A multicolour logo sits on a neutral tile in that tile's ink.
 pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
-    if provider == "qwen-web" {
-        return div()
-            .text_size(px(side))
-            .text_color(gpui::white())
-            .child("Q")
-            .into_any_element();
-    }
     let (path, scale) = match provider {
         "kiro" => {
             return img("kiro.svg")
@@ -543,7 +535,6 @@ pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
         "fx" => ("fx.svg", 1.),
         "hermes" => ("hermes.svg", 0.72),
         "devin" => ("devin.svg", 0.88),
-        "freebuff" => ("freebuff.svg", 1.),
         _ => ("codex-glyph.svg", 1.),
     };
     svg()
@@ -555,14 +546,6 @@ pub(crate) fn provider_glyph(provider: &str, side: f32) -> AnyElement {
 }
 
 pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
-    if provider == "qwen-web" {
-        return div()
-            .size(px(side))
-            .flex_shrink_0()
-            .text_size(px(side * 0.85))
-            .text_color(rgb(0x7563ED))
-            .child("Q");
-    }
     let (path, monochrome, scale) = match provider {
         "claude" | "claude-web" => ("claude.svg", false, 1.),
         "cursor" => ("cursor.svg", true, 1.),
@@ -574,7 +557,6 @@ pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
         "fx" => ("fx.svg", true, 1.),
         "hermes" => ("hermes.svg", true, 0.72),
         "devin" => ("devin.svg", true, 0.88),
-        "freebuff" => ("freebuff.svg", true, 1.),
         "kiro" => ("kiro.svg", false, 1.),
         _ => ("codex.svg", false, 1.),
     };
@@ -597,6 +579,68 @@ pub(crate) fn provider_icon(provider: &str, side: f32) -> Div {
         .items_center()
         .justify_center()
         .child(mark)
+}
+/// How loud a [`chip_button`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chip {
+    /// A calm action that sits beside others.
+    Quiet,
+    /// The action you most likely want next.
+    Primary,
+    /// Discards or removes something.
+    Danger,
+}
+/// A small labelled action: an optional icon, a hairline border and a soft
+/// fill that firms up on hover. Add `.on_click` to the result.
+pub(crate) fn chip_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: Option<&'static str>,
+    label: impl Into<gpui::SharedString>,
+    tone: Chip,
+) -> Stateful<Div> {
+    let label: gpui::SharedString = label.into();
+    let (ink, fill, line, hover_fill) = match tone {
+        Chip::Quiet => (content(0.75), content(0.04), content(0.1), content(0.1)),
+        Chip::Primary => {
+            let accent = accent_color();
+            (
+                accent,
+                Hsla { a: 0.12, ..accent },
+                Hsla { a: 0.35, ..accent },
+                Hsla { a: 0.22, ..accent },
+            )
+        }
+        Chip::Danger => (
+            rgb(0xf87171).into(),
+            Hsla { a: 0.08, ..Hsla::from(rgb(0xf87171)) },
+            Hsla { a: 0.3, ..Hsla::from(rgb(0xf87171)) },
+            Hsla { a: 0.18, ..Hsla::from(rgb(0xf87171)) },
+        ),
+    };
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .cursor_pointer()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(5.))
+        .h(px(24.))
+        .px(px(9.))
+        .rounded_md()
+        .border_1()
+        .border_color(line)
+        .bg(fill)
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .text_color(ink)
+        .hover(move |s| s.bg(hover_fill).border_color(Hsla { a: (line.a + 0.1).min(1.), ..line }))
+        .active(|s| s.opacity(0.8))
+        .when_some(glyph, move |d, glyph| d.child(icon(glyph, 12.).text_color(ink)))
+        .child(label)
 }
 pub(crate) fn icon_button(
     id: &'static str,

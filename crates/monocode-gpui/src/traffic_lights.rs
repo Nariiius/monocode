@@ -112,39 +112,6 @@ pub(crate) fn hide(window: &Window) {
         window.orderOut(None);
     }
 }
-/// Keep a background web host "visible" to WebKit while the user sees
-/// nothing. WebKit stops requestAnimationFrame (and the page's own rendering)
-/// in a window that is not on screen, which starves sites that draw their
-/// message list on animation frames. A transparent, click-through window that
-/// is ordered in but never key keeps the page rendering.
-#[cfg(not(test))]
-pub(crate) fn conceal_host(window: &Window) {
-    use objc2_app_kit::NSWindowCollectionBehavior;
-    let Some(window) = ns_window(window) else {
-        return;
-    };
-    window.setCollectionBehavior(
-        NSWindowCollectionBehavior::IgnoresCycle
-            | NSWindowCollectionBehavior::Transient
-            | NSWindowCollectionBehavior::FullScreenAuxiliary,
-    );
-    window.setHasShadow(false);
-    window.setIgnoresMouseEvents(true);
-    window.setAlphaValue(0.0);
-    window.orderFrontRegardless();
-}
-/// Make a concealed host an ordinary window again, for an explicit open.
-#[cfg(not(test))]
-pub(crate) fn reveal_host(window: &Window) {
-    use objc2_app_kit::NSWindowCollectionBehavior;
-    let Some(window) = ns_window(window) else {
-        return;
-    };
-    window.setCollectionBehavior(NSWindowCollectionBehavior::empty());
-    window.setHasShadow(true);
-    window.setIgnoresMouseEvents(false);
-    window.setAlphaValue(1.0);
-}
 /// mono_chat.rs's floating panel: GPUI's pop-up is already a non-activating
 /// panel on every Space. Like Tauri's, it hides the window buttons, resizes,
 /// and floats at the status level instead of above menus.

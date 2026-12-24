@@ -400,10 +400,12 @@ impl Conversation {
                 return;
             }
             if let Some(controls) = &self.controls {
+                let mut steered = message.clone();
+                steered.skill_catalog = Some(crate::settings::skill_catalog(cx, &self.summary.cwd));
                 if controls
                     .send(Control {
                         id: message.id.clone(),
-                        decision: Decision::Steer(message.clone()),
+                        decision: Decision::Steer(steered),
                     })
                     .is_ok()
                 {
@@ -504,7 +506,7 @@ impl Conversation {
         // Resume the interrupted provider turn before releasing its outbox,
         // matching App.tsx's queueStatus = "resuming" continuation.
         self.follow_ups.resuming = true;
-        self.launch_prompt("Continue from where you left off.".into(), cx);
+        self.launch_continuation(monocode_core::agent::TurnIntent::Resume, cx);
         if !self.busy {
             self.follow_ups.resuming = false;
         }

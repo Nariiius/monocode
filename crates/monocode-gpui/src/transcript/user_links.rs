@@ -184,15 +184,7 @@ impl TranscriptView {
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     this.hide_work_item_card(cx);
-                    window.dispatch_action(
-                        Box::new(crate::web_links::Open {
-                            url: open_url.clone(),
-                            cwd: this.file_link_base.clone(),
-                            invert: event.modifiers().alt,
-                            embedded: None,
-                        }),
-                        cx,
-                    );
+                    crate::web_links::click(&open_url, event, window, cx);
                 }),
             )
             .into_any_element()

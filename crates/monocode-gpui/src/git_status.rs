@@ -3,7 +3,7 @@
 //! useProjectDiffStats over one off-thread reader. Reads never overlap; a
 //! read requested meanwhile runs once the current one returns, and only a
 //! changed snapshot notifies.
-use gpui::{Context, EventEmitter, Task};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Subscription, Task};
 use monocode_core::scm::{self, DiffIndex, DiffStats};
 use std::{
     collections::HashMap,
@@ -65,6 +65,9 @@ pub(crate) struct ProjectGit {
     /// The active session's working folder (its worktree, if it has one):
     /// Sidebar.tsx's `gitRoot`.
     project: String,
+    // A folder opened in Explore has its own snapshot and watcher. The
+    // checkout snapshot still backs chat, project badges, and file links.
+    panel: Option<(Entity<ProjectGit>, [Subscription; 2])>,
     pub root: String,
     pub index: Option<DiffIndex>,
     pub stats: Option<DiffStats>,
@@ -88,6 +91,7 @@ impl ProjectGit {
         let mut this = Self {
             root: project.clone(),
             project: String::new(),
+            panel: None,
             index: None,
             stats: None,
             statuses: StatusMap::default(),
@@ -107,6 +111,37 @@ impl ProjectGit {
     pub(crate) fn project(&self) -> &str {
         &self.project
     }
+    pub(crate) fn panel<'a>(&'a self, cx: &'a App) -> &'a Self {
+        self.panel.as_ref().map_or(self, |(git, _)| git.read(cx))
+    }
+    pub(crate) fn panel_folder<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        self.panel.as_ref().map(|(git, _)| git.read(cx).project())
+    }
+    pub(crate) fn set_panel_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        use monocode_core::files::{is_equal_or_inside, path_key};
+        if path_key(&path) == path_key(self.panel(cx).project())
+            || !self.available()
+            || !is_equal_or_inside(&path, &self.project)
+        {
+            return;
+        }
+        self.panel = if path_key(&path) == path_key(&self.project) {
+            None
+        } else {
+            let git = cx.new(|cx| {
+                let mut git = Self::new(path, cx);
+                git.set_polling(self.poll.is_some(), cx);
+                git
+            });
+            let subscriptions = [
+                cx.observe(&git, |_, _, cx| cx.notify()),
+                cx.subscribe(&git, |_, _, _: &GitChanged, cx| cx.emit(GitChanged)),
+            ];
+            Some((git, subscriptions))
+        };
+        cx.emit(GitChanged);
+        cx.notify();
+    }
     pub(crate) fn available(&self) -> bool {
         !self.project.is_empty() && self.project != "~"
     }
@@ -116,6 +151,7 @@ impl ProjectGit {
         if project == self.project {
             return;
         }
+        self.panel = None;
         self.project = project.clone();
         self.root = project.clone();
         self.index = self.remembered.get(&project).map(|(_, i)| i.clone());
@@ -142,6 +178,9 @@ impl ProjectGit {
     /// checkout or its Git directory changes on disk, and every 30s besides.
     /// Without a file watcher, poll every 2s instead.
     pub(crate) fn set_polling(&mut self, polling: bool, cx: &mut Context<Self>) {
+        if let Some((git, _)) = &self.panel {
+            git.update(cx, |git, cx| git.set_polling(polling, cx));
+        }
         if polling == self.poll.is_some() {
             return;
         }
@@ -192,6 +231,9 @@ impl ProjectGit {
     }
     /// useProjectDiffStats reads again on focus once its snapshot is 30s old.
     pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
+        if let Some((git, _)) = &self.panel {
+            git.update(cx, |git, cx| git.resume(cx));
+        }
         if self
             .stats_loaded
             .is_none_or(|at| at.elapsed() >= RESUME_TTL)
@@ -203,6 +245,12 @@ impl ProjectGit {
     }
     /// A mutation or file operation: reread now and tell every view.
     pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
+        if let Some((git, _)) = &self.panel {
+            git.update(cx, |git, cx| {
+                git.warm_choices(cx);
+                git.reload(cx);
+            });
+        }
         self.epoch += 1;
         cx.emit(GitChanged);
         self.warm_choices(cx);

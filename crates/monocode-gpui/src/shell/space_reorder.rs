@@ -346,13 +346,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn holding_a_drag_at_the_bottom_edge_scrolls_along(cx: &mut TestAppContext) {
+    fn holding_a_drag_at_the_bottom_edge_keeps_every_row_visible(cx: &mut TestAppContext) {
         let (window, mut visual) = spaces(cx);
         let visual = &mut visual;
         window
             .update(visual, |shell, _, cx| {
-                // More than two rows even at the widest sidebar used here.
-                shell.workspace.projects = (0..30).map(|i| format!("/work/{i}")).collect();
+                // Thirteen projects make three rows, all shown without scrolling.
+                shell.workspace.projects = (0..13).map(|i| format!("/work/{i}")).collect();
                 shell.workspace.project = "/work/0".into();
                 shell.invalidate_chrome(cx);
                 cx.notify();
@@ -363,7 +363,6 @@ mod tests {
         let strip = window
             .update(visual, |shell, _, _| shell.space_reorder.scroll.bounds())
             .unwrap();
-        // Stay inside the test window so the pointer event reaches the root.
         let bottom = point(from.x, strip.bottom() - px(2.));
         visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         visual.simulate_mouse_move(bottom, MouseButton::Left, Modifiers::default());
@@ -373,13 +372,10 @@ mod tests {
         }
         window
             .update(visual, |shell, _, _| {
-                assert!(
-                    shell.space_reorder.scroll.offset().y < px(0.),
-                    "holding a drag at the bottom edge scrolls the viewport: bounds={:?}, max={:?}, drag={:?}, edge={}",
-                    shell.space_reorder.scroll.bounds(),
-                    shell.space_reorder.scroll.max_offset(),
-                    shell.space_reorder.drag.as_ref().map(|drag|(drag.active,drag.scrolling,drag.pointer)),
-                    shell.space_drag_edge()
+                assert_eq!(
+                    shell.space_reorder.scroll.offset().y,
+                    px(0.),
+                    "every row is shown, so the strip does not scroll"
                 );
             })
             .unwrap();
@@ -490,27 +486,17 @@ mod tests {
         let (window, mut visual) = spaces(cx);
         let visual = &mut visual;
 
-        // Verify balanced 4 + 3 layout and dynamic hit targets
+        // Seven projects: row 0 holds five, row 1 holds two.
         let s0 = space(visual, 0);
-        let s3 = space(visual, 3);
         let s4 = space(visual, 4);
+        let s5 = space(visual, 5);
         let s6 = space(visual, 6);
 
-        assert_eq!(s0.top(), s3.top(), "row 0 items share top coordinate");
-        assert_eq!(s4.top(), s6.top(), "row 1 items share top coordinate");
-        assert!(s4.top() > s0.bottom(), "row 1 sits below row 0");
+        assert_eq!(s0.top(), s4.top(), "row 0 items share top coordinate");
+        assert_eq!(s5.top(), s6.top(), "row 1 items share top coordinate");
+        assert!(s5.top() > s0.bottom(), "row 1 sits below row 0");
 
-        // Both rows span the same horizontal extent: row 1 is NOT stranded on the left
-        assert_eq!(s0.left(), s4.left(), "both rows start at the left edge");
-        assert_eq!(s3.right(), s6.right(), "both rows reach the right edge");
-
-        // Row 1's 3 items are wider than row 0's 4 items
-        assert!(
-            s4.size.width > s0.size.width,
-            "row 1 items (3) are wider than row 0 items (4)"
-        );
-
-        // Drag across rows: move /work/b (index 1 on row 0) to index 5 on row 1
+        // Drag across rows: move /work/1 (row 0) into slot 5 (row 1).
         let from = space(visual, 1).center();
         let to = space(visual, 5).center();
         visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
@@ -554,16 +540,15 @@ mod tests {
     }
 
     #[gpui::test]
-    fn resizing_sidebar_dynamically_reflows_spaces(cx: &mut TestAppContext) {
+    fn resizing_sidebar_keeps_rows_of_five(cx: &mut TestAppContext) {
         let (window, mut visual) = spaces(cx);
         let visual = &mut visual;
 
-        // Initially 4 + 3 on 2 rows
+        // Seven projects always split 5 + 2, whatever the sidebar width.
+        let s5 = space(visual, 5);
         let s0 = space(visual, 0);
-        let s6 = space(visual, 6);
-        assert!(s6.top() > s0.bottom(), "initially 2 rows");
+        assert!(s5.top() > s0.bottom(), "the sixth project starts a new row");
 
-        // Resize sidebar wide enough to fit 7 icons on 1 row (400px)
         window
             .update(visual, |shell, _, cx| {
                 shell.workspace.sidebar_width = 400.;
@@ -574,11 +559,10 @@ mod tests {
         visual.run_until_parked();
 
         let s0_wide = space(visual, 0);
-        let s6_wide = space(visual, 6);
-        assert_eq!(
-            s0_wide.top(),
-            s6_wide.top(),
-            "all 7 fit on a single row when wide"
+        let s5_wide = space(visual, 5);
+        assert!(
+            s5_wide.top() > s0_wide.bottom(),
+            "widening the sidebar does not pull the sixth project onto row one"
         );
     }
 }

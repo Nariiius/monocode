@@ -440,7 +440,7 @@ impl SettingsView {
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(content(1.)))
                                     .child("Get the iPhone app")
-                                    .on_click(|_, _, cx| cx.open_url(TESTFLIGHT_URL)),
+                                    .on_click(|event, window, cx| crate::web_links::click(TESTFLIGHT_URL, event, window, cx)),
                             ),
                     ),
             )
