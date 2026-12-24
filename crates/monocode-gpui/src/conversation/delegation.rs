@@ -575,6 +575,35 @@ impl Conversation {
                 "Resume-at-reset is armed for this session".into(),
             ));
         }
+        // External CLI conflict (FR-055): a bound provider transcript that
+        // changed on disk after this session's last activity was probably
+        // also driven from another terminal.
+        if let Some(binding) = &self.settings.external_session {
+            if let Some(path) = monocode_core::conflict::locate_transcript(binding) {
+                if let Some(fp) = monocode_core::conflict::fingerprint_path(&path) {
+                    let last_activity = self
+                        .settings
+                        .turns
+                        .iter()
+                        .map(|(_, info)| info.completed_at.unwrap_or(info.started_at.unwrap_or(0)))
+                        .max()
+                        .unwrap_or(0)
+                        .max(self.summary.updated_at);
+                    if monocode_core::conflict::externally_modified(true, &fp, last_activity as i64)
+                    {
+                        out.push(base(
+                            format!("external-conflict:{}", self.summary.id),
+                            AttentionKind::Blocked,
+                            "Changed in another terminal?".into(),
+                            format!(
+                                "The {} transcript changed on disk after this session's last turn ({} bytes). Sending here may diverge the two histories — check the other terminal first.",
+                                binding.source.harness, fp.len
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         out.extend(self.room.delegate_outcomes.iter().cloned());
         // Running delegates are visible (and their live transcript
         // viewable) until their outcome item replaces them.

@@ -11,6 +11,7 @@ pub mod browser;
 pub mod catalog;
 pub mod checkpoint;
 pub mod computer_use;
+pub mod conflict;
 pub mod context;
 pub mod delegation;
 pub mod desktop_preferences;
