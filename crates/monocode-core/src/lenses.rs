@@ -103,13 +103,15 @@ fn first_file_ref(line: &str) -> Option<String> {
     for raw in line.split_whitespace() {
         let token = raw.trim_matches(|c| matches!(c, ',' | ';' | ')' | '(' | '"' | '\''));
         let parts: Vec<&str> = token.split(':').collect();
-        if parts.len() >= 2 && looks_like_path(parts[0]) {
-            if parts[1].parse::<usize>().is_ok() && !parts[1].is_empty() {
-                let valid_third =
-                    parts.len() == 2 || (parts.len() >= 3 && parts[2].parse::<usize>().is_ok());
-                if valid_third {
-                    return Some(token.to_string());
-                }
+        if parts.len() >= 2
+            && looks_like_path(parts[0])
+            && !parts[1].is_empty()
+            && parts[1].parse::<usize>().is_ok()
+        {
+            let valid_third =
+                parts.len() == 2 || (parts.len() >= 3 && parts[2].parse::<usize>().is_ok());
+            if valid_third {
+                return Some(token.to_string());
             }
         }
     }
@@ -220,14 +222,14 @@ pub fn lens_output(command: &str, output: &str) -> LensReport {
         } else if lower.starts_with("warning") {
             entry_kind = Some(LensKind::Warning);
             report.warnings += 1;
-        } else if trimmed.starts_with("test ") && trimmed.ends_with("FAILED") {
-            entry_kind = Some(LensKind::TestFailure);
-        } else if trimmed.starts_with("FAIL ") || trimmed.starts_with("FAIL\t") {
+        } else if (trimmed.starts_with("test ") && trimmed.ends_with("FAILED"))
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAIL\t")
+        {
             entry_kind = Some(LensKind::TestFailure);
         }
 
-        if entry_kind.is_some() {
-            let kind = entry_kind.expect("checked above");
+        if let Some(kind) = entry_kind {
             let target = first_file_ref(trimmed);
             push(
                 &mut report,
