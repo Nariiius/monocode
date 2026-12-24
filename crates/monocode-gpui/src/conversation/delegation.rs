@@ -16,7 +16,11 @@ use serde_json::json;
 use std::{collections::HashMap, time::Duration};
 
 enum DelegateUpdate {
-    Progress(String),
+    Progress {
+        id: String,
+        status: String,
+        delta: String,
+    },
     Done {
         id: String,
         owner: String,
@@ -377,6 +381,9 @@ impl Conversation {
         self.room.delegates.insert(id.clone(), cancel.clone());
         let (control_tx, control_rx) = std::sync::mpsc::channel();
         self.room.delegate_controls.insert(id.clone(), control_tx);
+        self.room
+            .delegate_titles
+            .insert(id.clone(), validated.task.chars().take(80).collect());
         self.status = format!(
             "{} {} ({})…",
             if review {
@@ -450,8 +457,15 @@ impl Conversation {
                 let done = matches!(update, DelegateUpdate::Done { .. });
                 let _ = this.update(cx, |this, cx| {
                     match update {
-                        DelegateUpdate::Progress(text) => {
-                            this.status = text;
+                        DelegateUpdate::Progress { id, status, delta } => {
+                            const CAP: usize = 64 * 1024;
+                            let entry = this.room.delegate_transcripts.entry(id).or_default();
+                            entry.push_str(&delta);
+                            if entry.len() > CAP {
+                                let excess = entry.len() - CAP;
+                                entry.drain(..excess);
+                            }
+                            this.status = status;
                         }
                         DelegateUpdate::Done {
                             id,
@@ -461,6 +475,7 @@ impl Conversation {
                         } => {
                             this.room.delegates.remove(&id);
                             this.room.delegate_controls.remove(&id);
+                            this.room.delegate_titles.remove(&id);
                             this.room.file_claims.release_owner(&owner);
                             this.room.delegate_outcomes.push_back(
                                 monocode_core::resilience::AttentionItem {
@@ -561,6 +576,28 @@ impl Conversation {
             ));
         }
         out.extend(self.room.delegate_outcomes.iter().cloned());
+        // Running delegates are visible (and their live transcript
+        // viewable) until their outcome item replaces them.
+        for id in self.room.delegate_controls.keys() {
+            if self
+                .room
+                .delegate_outcomes
+                .iter()
+                .any(|item| item.id == format!("delegate:{id}"))
+            {
+                continue;
+            }
+            out.push(base(
+                format!("delegate:{id}"),
+                AttentionKind::Running,
+                self.room
+                    .delegate_titles
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "Delegate running".into()),
+                "In progress — transcript updates live.".into(),
+            ));
+        }
         // Failed last turn, classified (FR-030/031): hard stops are labelled
         // as never-auto-retry, rate limits point at their reset wake.
         if !self.busy && self.has_interrupted_turn(cx) {
@@ -667,6 +704,11 @@ impl Conversation {
         .detach();
     }
 
+    /// Live/finished delegate transcripts by call id (for Needs You rows).
+    pub(crate) fn delegate_transcripts(&self) -> HashMap<String, String> {
+        self.room.delegate_transcripts.clone()
+    }
+
     pub(super) fn cancel_delegates(&mut self) {
         for cancel in self.room.delegates.values() {
             cancel.store(true, Ordering::Relaxed);
@@ -762,12 +804,16 @@ fn run_delegation(
                             .chars()
                             .rev()
                             .collect();
-                        let _ = progress.try_send(DelegateUpdate::Progress(format!(
-                            "{} ({})… {}",
-                            v.kind.label(),
-                            v.model,
-                            tail.replace('\n', " ")
-                        )));
+                        let _ = progress.try_send(DelegateUpdate::Progress {
+                            id: call.id.clone(),
+                            status: format!(
+                                "{} ({})… {}",
+                                v.kind.label(),
+                                v.model,
+                                tail.replace('\n', " ")
+                            ),
+                            delta: text.clone(),
+                        });
                     }
                 }
                 Event::Tool(_) => {

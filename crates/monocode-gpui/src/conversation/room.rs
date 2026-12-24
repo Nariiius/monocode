@@ -30,6 +30,10 @@ pub(super) struct State {
     /// Recent delegate/verify outcomes for the Needs You queue (capped).
     pub(super) delegate_outcomes:
         std::collections::VecDeque<monocode_core::resilience::AttentionItem>,
+    /// Live text per running/finished delegate call id (capped), shown from
+    /// the Needs You outcome rows.
+    pub(super) delegate_transcripts: HashMap<String, String>,
+    pub(super) delegate_titles: HashMap<String, String>,
     pub(super) file_claims: monocode_core::delegation::Claims,
 }
 

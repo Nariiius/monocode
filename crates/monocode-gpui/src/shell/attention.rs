@@ -16,6 +16,8 @@ pub(crate) enum Event {
 pub(crate) struct AttentionView {
     queue: AttentionQueue,
     focus: FocusHandle,
+    transcripts: std::collections::HashMap<String, String>,
+    expanded: std::collections::HashSet<String>,
 }
 
 impl AttentionView {
@@ -23,14 +25,23 @@ impl AttentionView {
         Self {
             queue: AttentionQueue::new(),
             focus: cx.focus_handle(),
+            transcripts: std::collections::HashMap::new(),
+            expanded: std::collections::HashSet::new(),
         }
     }
 
-    /// Merge freshly gathered items (read state survives re-gathering).
-    pub(crate) fn refresh(&mut self, items: Vec<AttentionItem>, cx: &mut Context<Self>) {
+    /// Merge freshly gathered items (read state survives re-gathering) and
+    /// replace the delegate transcript map (keyed by delegate call id).
+    pub(crate) fn refresh(
+        &mut self,
+        items: Vec<AttentionItem>,
+        transcripts: std::collections::HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
         for item in items {
             self.queue.upsert(item);
         }
+        self.transcripts = transcripts;
         cx.notify();
     }
 }
@@ -43,7 +54,12 @@ impl Focusable for AttentionView {
     }
 }
 
-fn row(item: AttentionItem, cx: &mut Context<AttentionView>) -> gpui::Stateful<Div> {
+fn row(
+    item: AttentionItem,
+    transcript: Option<String>,
+    expanded: bool,
+    cx: &mut Context<AttentionView>,
+) -> gpui::Stateful<Div> {
     let id = item.id.clone();
     let session_id = item.session_id;
     let mut header = div()
@@ -113,6 +129,38 @@ fn row(item: AttentionItem, cx: &mut Context<AttentionView>) -> gpui::Stateful<D
                     })),
             ),
     );
+    if let Some(text) = &transcript {
+        let toggle_id = item.id.clone();
+        let label = if expanded {
+            "Hide transcript"
+        } else {
+            "View transcript"
+        };
+        out = out.child(
+            div()
+                .id(format!("attention-transcript-toggle-{toggle_id}"))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.expanded.insert(toggle_id.clone()) {
+                        this.expanded.remove(&toggle_id);
+                    }
+                    cx.notify();
+                })),
+        );
+        if expanded {
+            for line in text.lines() {
+                out = out.child(
+                    div()
+                        .px(px(12.))
+                        .text_size(px(12.))
+                        .text_color(gpui::hsla(0., 0., 0.3, 1.))
+                        .child(line.to_string()),
+                );
+            }
+        }
+    }
     out
 }
 
@@ -158,7 +206,14 @@ impl Render for AttentionView {
             );
         } else {
             for item in pending {
-                list = list.child(row(item, cx));
+                let call_id = item.id.strip_prefix("delegate:").map(str::to_string);
+                let transcript = call_id
+                    .as_ref()
+                    .and_then(|id| self.transcripts.get(id).cloned());
+                let expanded = call_id
+                    .as_ref()
+                    .is_some_and(|id| self.expanded.contains(id));
+                list = list.child(row(item, transcript, expanded, cx));
             }
         }
         list

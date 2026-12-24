@@ -957,8 +957,13 @@ impl Shell {
             .values()
             .flat_map(|conv| conv.read(cx).attention_items(cx))
             .collect();
+        let transcripts: std::collections::HashMap<String, String> = self
+            .sessions
+            .values()
+            .flat_map(|conv| conv.read(cx).delegate_transcripts())
+            .collect();
         if let Some(view) = &self.attention {
-            view.update(cx, |view, cx| view.refresh(items, cx));
+            view.update(cx, |view, cx| view.refresh(items, transcripts, cx));
         }
     }
 

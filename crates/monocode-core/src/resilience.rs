@@ -239,6 +239,7 @@ pub enum AttentionKind {
     RateLimited,
     Failed,
     Finished,
+    Running,
 }
 impl AttentionKind {
     /// Lower sorts first: things a human must unblock come before results.
@@ -249,6 +250,7 @@ impl AttentionKind {
             Self::RateLimited => 2,
             Self::Failed => 3,
             Self::Finished => 4,
+            Self::Running => 5,
         }
     }
     pub fn label(self) -> &'static str {
@@ -259,6 +261,7 @@ impl AttentionKind {
             Self::RateLimited => "Waiting for limit reset",
             Self::Failed => "Failed",
             Self::Finished => "Finished",
+            Self::Running => "Running",
         }
     }
 }
