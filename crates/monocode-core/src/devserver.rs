@@ -166,7 +166,7 @@ pub fn wait_for_url<R: Read + Send + 'static>(reader: R, timeout: Duration) -> O
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         let buf = BufReader::new(reader);
-        for line in buf.lines().flatten() {
+        for line in buf.lines().map_while(Result::ok) {
             if tx.send(line).is_err() {
                 break;
             }

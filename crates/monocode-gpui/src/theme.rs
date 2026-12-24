@@ -612,9 +612,18 @@ pub(crate) fn chip_button(
         }
         Chip::Danger => (
             rgb(0xf87171).into(),
-            Hsla { a: 0.08, ..Hsla::from(rgb(0xf87171)) },
-            Hsla { a: 0.3, ..Hsla::from(rgb(0xf87171)) },
-            Hsla { a: 0.18, ..Hsla::from(rgb(0xf87171)) },
+            Hsla {
+                a: 0.08,
+                ..Hsla::from(rgb(0xf87171))
+            },
+            Hsla {
+                a: 0.3,
+                ..Hsla::from(rgb(0xf87171))
+            },
+            Hsla {
+                a: 0.18,
+                ..Hsla::from(rgb(0xf87171))
+            },
         ),
     };
     div()
@@ -637,9 +646,16 @@ pub(crate) fn chip_button(
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
         .text_color(ink)
-        .hover(move |s| s.bg(hover_fill).border_color(Hsla { a: (line.a + 0.1).min(1.), ..line }))
+        .hover(move |s| {
+            s.bg(hover_fill).border_color(Hsla {
+                a: (line.a + 0.1).min(1.),
+                ..line
+            })
+        })
         .active(|s| s.opacity(0.8))
-        .when_some(glyph, move |d, glyph| d.child(icon(glyph, 12.).text_color(ink)))
+        .when_some(glyph, move |d, glyph| {
+            d.child(icon(glyph, 12.).text_color(ink))
+        })
         .child(label)
 }
 pub(crate) fn icon_button(

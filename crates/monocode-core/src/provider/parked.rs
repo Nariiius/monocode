@@ -323,9 +323,10 @@ pub(super) fn key(request: &Request) -> String {
             .as_ref()
             .map(|mono| (&mono.root, &mono.mono.id)),
         request.settings.disable_claude_hooks,
-        request.settings.provider_configuration_revision.unwrap_or_else(|| {
-            CONFIGURATION_REVISION.load(Ordering::Relaxed)
-        }),
+        request
+            .settings
+            .provider_configuration_revision
+            .unwrap_or_else(|| { CONFIGURATION_REVISION.load(Ordering::Relaxed) }),
         crate::accounts::claude_entrypoint()
     ])
     .to_string()

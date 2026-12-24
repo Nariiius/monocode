@@ -294,10 +294,13 @@ impl Render for View {
                                 .gap_1()
                                 .child("Couldn’t load reminders.")
                                 .child(
-                                    chip_button("reminder-retry", Some("refresh-cw"), "Retry", Chip::Quiet)
-                                        .on_click(
-                                            cx.listener(|_, _, _, cx| cx.emit(Action::Retry)),
-                                        ),
+                                    chip_button(
+                                        "reminder-retry",
+                                        Some("refresh-cw"),
+                                        "Retry",
+                                        Chip::Quiet,
+                                    )
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::Retry))),
                                 ),
                         )
                     })

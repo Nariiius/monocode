@@ -581,7 +581,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             .or_else(|| {
                 profile
                     .parent()
-                    .filter(|parent| parent.file_name().is_some_and(|n| n == "browser-agents" || n == "browser"))
+                    .filter(|parent| {
+                        parent
+                            .file_name()
+                            .is_some_and(|n| n == "browser-agents" || n == "browser")
+                    })
                     .and_then(Path::parent)
                     .map(Path::to_path_buf)
             })

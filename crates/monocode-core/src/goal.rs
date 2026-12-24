@@ -232,7 +232,13 @@ impl Goal {
         let failed: Vec<&CheckOutcome> = outcomes.iter().filter(|o| !o.passed).collect();
         let evidence: Vec<String> = outcomes
             .iter()
-            .map(|o| format!("{}: {}", o.command, if o.passed { "passed" } else { "failed" }))
+            .map(|o| {
+                format!(
+                    "{}: {}",
+                    o.command,
+                    if o.passed { "passed" } else { "failed" }
+                )
+            })
             .collect();
         self.revision += 1;
         if failed.is_empty() {
@@ -1110,7 +1116,10 @@ mod tests {
         assert!(!goal.native && goal.native_status.is_none());
         assert_eq!(goal.binding.provider, "kiro");
         assert!(goal.resume(&other).is_ok());
-        assert!(goal.progress.iter().any(|p| p.text.contains("Continued on kiro")));
+        assert!(goal
+            .progress
+            .iter()
+            .any(|p| p.text.contains("Continued on kiro")));
         assert_eq!(goal.rebind(&other).unwrap(), None);
     }
 
@@ -1137,7 +1146,11 @@ mod tests {
         goal.apply_checks(std::slice::from_ref(&fail));
         assert_eq!(goal.status, Status::Running);
         assert!(goal.reason.as_deref().unwrap().contains("1 failed"));
-        let pass = CheckOutcome { passed: true, tail: String::new(), ..fail };
+        let pass = CheckOutcome {
+            passed: true,
+            tail: String::new(),
+            ..fail
+        };
         goal.apply_checks(&[pass]);
         assert_eq!(goal.status, Status::Completed);
         assert!(goal.prompt().contains("Done checks") || goal.checks.len() == 1);
@@ -1162,7 +1175,11 @@ mod tests {
         );
         assert!(results[0].passed && results[0].tail.contains("ok"));
         assert!(!results[1].passed && results[1].tail.contains("bad"));
-        let slow = run_checks(&["sleep 5".to_string()], &dir, std::time::Duration::from_millis(200));
+        let slow = run_checks(
+            &["sleep 5".to_string()],
+            &dir,
+            std::time::Duration::from_millis(200),
+        );
         assert!(!slow[0].passed && slow[0].tail.contains("timed out"));
     }
 }

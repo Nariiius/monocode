@@ -226,11 +226,7 @@ pub struct CliOptions {
 }
 
 pub fn parse_options(args: &[String]) -> CliOptions {
-    let option = |name: &str| {
-        args.windows(2)
-            .find(|w| w[0] == name)
-            .map(|w| w[1].clone())
-    };
+    let option = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
     CliOptions {
         reason: option("--reason").unwrap_or_default(),
         target: option("--target").unwrap_or_default(),
@@ -282,7 +278,15 @@ mod tests {
         let waiter = {
             let path = path.clone();
             std::thread::spawn(move || {
-                submit(&path, BROWSER, "Check the page\nnow", "", "/work", "", Duration::from_secs(10))
+                submit(
+                    &path,
+                    BROWSER,
+                    "Check the page\nnow",
+                    "",
+                    "/work",
+                    "",
+                    Duration::from_secs(10),
+                )
             })
         };
         let mut open = Vec::new();
@@ -294,7 +298,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
         }
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0].reason, "Check the page now", "control characters are removed");
+        assert_eq!(
+            open[0].reason, "Check the page now",
+            "control characters are removed"
+        );
         respond(&path, &open[0].id, true, "ok").unwrap();
         let answer = waiter.join().unwrap().unwrap();
         assert!(answer.approved);
@@ -305,8 +312,16 @@ mod tests {
     #[test]
     fn unanswered_requests_time_out_and_bad_input_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let error = submit(root.path(), COMPUTER_USE, "", "full", "/w", "", Duration::from_millis(300))
-            .unwrap_err();
+        let error = submit(
+            root.path(),
+            COMPUTER_USE,
+            "",
+            "full",
+            "/w",
+            "",
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
         assert!(error.contains("No answer"));
         assert!(submit(root.path(), "shell", "", "", "", "", Duration::ZERO).is_err());
         assert!(respond(root.path(), "../escape", true, "").is_err());
@@ -327,7 +342,11 @@ mod tests {
             created_ms: now_ms(),
         };
         let id = uuid::Uuid::new_v4().to_string();
-        std::fs::write(request_path(root.path(), &id), serde_json::to_vec(&forged).unwrap()).unwrap();
+        std::fs::write(
+            request_path(root.path(), &id),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
         std::fs::write(dir.join("not-a-uuid.request.json"), b"{}").unwrap();
         assert!(pending(root.path()).is_empty());
     }

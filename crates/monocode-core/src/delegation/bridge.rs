@@ -477,38 +477,33 @@ mod tests {
         let handler = std::thread::spawn(move || {
             let call = calls.recv_timeout(Duration::from_secs(10)).unwrap();
             assert_eq!(call.action, "delegate_task");
-            let req: DelegateRequest =
-                serde_json::from_value(call.input.clone()).unwrap();
+            let req: DelegateRequest = serde_json::from_value(call.input.clone()).unwrap();
             let v = crate::delegation::validate_delegate(&req).unwrap();
             assert_eq!(v.kind, Kind::Codex);
-            let mut settings = crate::agent::Settings::default();
-            settings.access = crate::agent::AccessMode::ReadOnly;
-            settings.text_only = true;
+            let settings = crate::agent::Settings {
+                access: crate::agent::AccessMode::ReadOnly,
+                text_only: true,
+                ..Default::default()
+            };
             let request = Request {
                 kind: v.kind,
                 binary: crate::provider::resolve(v.kind).expect("codex installed"),
                 cwd: std::env::temp_dir(),
-                prompt: crate::delegation::delegate_prompt(
-                    &v,
-                    None,
-                ),
+                prompt: crate::delegation::delegate_prompt(&v, None),
                 provider_id: None,
                 model: Some(handler_model),
                 settings,
             };
             let mut answer = String::new();
-            let result = crate::provider::run(
-                request,
-                Arc::new(AtomicBool::new(false)),
-                |events| {
+            let result =
+                crate::provider::run(request, Arc::new(AtomicBool::new(false)), |events| {
                     for event in events {
                         if let Event::Text(text) = event {
                             answer.push_str(&text);
                         }
                     }
                     Ok(())
-                },
-            );
+                });
             let reply = match result {
                 Ok(()) => Ok(json!({"outcome":"completed","provider":"codex","answer":answer})),
                 Err(error) => Err(error),

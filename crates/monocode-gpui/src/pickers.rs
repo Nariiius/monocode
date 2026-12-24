@@ -2747,14 +2747,21 @@ impl Render for ModelList {
                                         .text_color(content(0.5))
                                         .child(error)
                                         .child(
-                                            chip_button("retry-models", Some("refresh-cw"), "Retry", Chip::Quiet)
-                                                .aria_label("Retry model discovery")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                            chip_button(
+                                                "retry-models",
+                                                Some("refresh-cw"),
+                                                "Retry",
+                                                Chip::Quiet,
+                                            )
+                                            .aria_label("Retry model discovery")
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
                                                     if let Some(kind) = kind {
                                                         this.discover(kind, cx);
                                                         cx.notify();
                                                     }
-                                                })),
+                                                }),
+                                            ),
                                         ),
                                 )
                             }),

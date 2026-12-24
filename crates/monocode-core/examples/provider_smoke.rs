@@ -127,11 +127,7 @@ fn inspect(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
         tools.len(),
         started.elapsed()
     );
-    if !done
-        || tools.is_empty()
-        || text_batches < 2
-        || messages < 2
-    {
+    if !done || tools.is_empty() || text_batches < 2 || messages < 2 {
         return Err(
             "Live repository request did not exercise tools and incremental messages".into(),
         );

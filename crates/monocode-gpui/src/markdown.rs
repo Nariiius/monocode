@@ -471,7 +471,12 @@ fn inline_selected(
                         return;
                     }
                 }
-                open_link(&clicked_urls[ix], crate::web_links::system_modifier(event.modifiers()), window, cx);
+                open_link(
+                    &clicked_urls[ix],
+                    crate::web_links::system_modifier(event.modifiers()),
+                    window,
+                    cx,
+                );
             }
         })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -549,7 +554,12 @@ fn rich_inline(
                             .hover(|s| s.bg(content(0.13)))
                             .on_click(move |event, window, cx| {
                                 if activate_link(event, clicked_selection.as_ref()) {
-                                    open_link(&path, crate::web_links::system_modifier(event.modifiers()), window, cx)
+                                    open_link(
+                                        &path,
+                                        crate::web_links::system_modifier(event.modifiers()),
+                                        window,
+                                        cx,
+                                    )
                                 }
                             })
                             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -632,7 +642,12 @@ fn rich_inline(
                             if let Some(url) = &link
                                 && activate_link(event, clicked_selection.as_ref())
                             {
-                                open_link(url, crate::web_links::system_modifier(event.modifiers()), window, cx);
+                                open_link(
+                                    url,
+                                    crate::web_links::system_modifier(event.modifiers()),
+                                    window,
+                                    cx,
+                                );
                             }
                         })
                         .on_mouse_down(MouseButton::Right, move |event, window, cx| {

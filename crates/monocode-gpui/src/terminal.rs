@@ -589,7 +589,12 @@ impl Terminal {
     }
     /// A click that pressed and released on the same link, without
     /// dragging out a selection, opens it as the web build's xterm does.
-    fn mouse_up(&mut self, event: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_selection();
         let Some(link) = self.pressed_link.take() else {
             return;
@@ -601,7 +606,12 @@ impl Terminal {
             .as_ref()
             .is_some_and(|selection| !selection.is_empty());
         if !selected && self.link_at(event.position).as_ref() == Some(&link) {
-            crate::web_links::request(&link.uri, crate::web_links::system_modifier(event.modifiers), window, cx);
+            crate::web_links::request(
+                &link.uri,
+                crate::web_links::system_modifier(event.modifiers),
+                window,
+                cx,
+            );
         }
     }
     fn stop_selection(&mut self) {

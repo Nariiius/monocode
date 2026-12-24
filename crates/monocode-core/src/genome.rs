@@ -182,7 +182,7 @@ fn extract_imports(path: &Path, text: &str) -> Vec<String> {
                     }
                 } else if let Some(rest) = line.strip_prefix("import ") {
                     for part in rest.split(',') {
-                        let head = part.trim().split_whitespace().next().unwrap_or("");
+                        let head = part.split_whitespace().next().unwrap_or("");
                         if !head.is_empty() {
                             push(head);
                         }

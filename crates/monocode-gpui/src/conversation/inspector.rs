@@ -1,9 +1,9 @@
 //! Monocode's native context/diagnostics popover, using the conversation's
 //! existing workspace controls, input, scroll surfaces and theme.
 use super::*;
+use gpui::Div;
 use monocode_core::diagnostics::{self, Artifact, Policy, RequestRow, Snapshot};
 use monocode_core::provider::{self, Kind, Request};
-use gpui::Div;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -39,7 +39,12 @@ mod tests {
             artifact("instructions", "project", "/p/AGENTS.md", &"x".repeat(4000)),
             artifact("memory", "pinned", "/m/a.md", &"y".repeat(800)),
             artifact("memory", "project", "/m/b.md", &"z".repeat(8000)),
-            artifact("attachment", "current message", "/tmp/shot.png", "90000 bytes"),
+            artifact(
+                "attachment",
+                "current message",
+                "/tmp/shot.png",
+                "90000 bytes",
+            ),
             artifact("configuration", "global", "/c/settings.json", "{}"),
         ];
         let active: Vec<_> = artifacts.iter().map(in_context).collect();
@@ -55,7 +60,11 @@ mod tests {
         assert_eq!(tokens("Pinned memory"), 200);
         assert_eq!(tokens("Attachments"), 1_500, "images use a flat allowance");
         assert_eq!(tokens("Conversation"), 10_000 - 1_000 - 200 - 1_500);
-        assert!(context_breakdown(&artifacts, None).iter().all(|r| r.0 != "Conversation"));
+        assert!(
+            context_breakdown(&artifacts, None)
+                .iter()
+                .all(|r| r.0 != "Conversation")
+        );
     }
 
     use monocode_core::store::Store;
@@ -207,7 +216,8 @@ mod tests {
                     kind: "instructions".into(),
                     path: "/project/AGENTS.md".into(),
                     scope: "project".into(),
-                    evidence: "Instruction file. Providers that read it load it on every turn".into(),
+                    evidence: "Instruction file. Providers that read it load it on every turn"
+                        .into(),
                     text: "x".repeat(6_000),
                     revision: "1".into(),
                 },
@@ -960,7 +970,9 @@ impl Conversation {
                 bar = bar.child(
                     div()
                         .h_full()
-                        .w(gpui::relative((*tokens as f32 / denominator as f32).min(1.)))
+                        .w(gpui::relative(
+                            (*tokens as f32 / denominator as f32).min(1.),
+                        ))
                         .bg(*color),
                 );
             }
@@ -1092,10 +1104,14 @@ impl Conversation {
                         serde_json::to_string(&(control.id.clone(), value.clone())).unwrap()
                     );
                     options = options.child(
-                        choice(("provider-option", position), label.clone(), current == value)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.menu_choice(&encoded, cx)),
-                            ),
+                        choice(
+                            ("provider-option", position),
+                            label.clone(),
+                            current == value,
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.menu_choice(&encoded, cx)),
+                        ),
                     );
                 }
                 let card = div()
@@ -1601,7 +1617,9 @@ impl Conversation {
                                         .text_color(content(0.45))
                                         .child(format!(
                                             "≈{} tokens",
-                                            monocode_core::context::format_tokens(estimated_tokens(&a))
+                                            monocode_core::context::format_tokens(
+                                                estimated_tokens(&a)
+                                            )
                                         )),
                                 ),
                         )
@@ -1734,11 +1752,15 @@ impl Conversation {
                             inspector_action("inspector-unpin", "Stop including this memory")
                                 .child("Unpin")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.inspector.policy.pinned_memories.retain(|p| p != &pinned);
                                     this.inspector
-                                        .snapshot
-                                        .artifacts
-                                        .retain(|a| !(a.kind == "memory" && a.path == pinned && a.scope == "pinned"));
+                                        .policy
+                                        .pinned_memories
+                                        .retain(|p| p != &pinned);
+                                    this.inspector.snapshot.artifacts.retain(|a| {
+                                        !(a.kind == "memory"
+                                            && a.path == pinned
+                                            && a.scope == "pinned")
+                                    });
                                     this.save_inspector_policy(cx);
                                 })),
                         );
@@ -2027,8 +2049,14 @@ impl Conversation {
                                         .text_color(content(0.7))
                                         .child(format!("Input {}", metric("input_tokens")))
                                         .child(format!("Output {}", metric("output_tokens")))
-                                        .child(format!("Cache read {}", metric("cache_read_tokens")))
-                                        .child(format!("Cache write {}", metric("cache_write_tokens"))),
+                                        .child(format!(
+                                            "Cache read {}",
+                                            metric("cache_read_tokens")
+                                        ))
+                                        .child(format!(
+                                            "Cache write {}",
+                                            metric("cache_write_tokens")
+                                        )),
                                 )
                             })
                             .child(note(
@@ -2114,11 +2142,13 @@ impl Conversation {
                                 selected,
                             )
                             .opacity(if enabled { 1. } else { 0.45 })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if enabled {
-                                    this.apply_cache_warming(mode, cx)
-                                }
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if enabled {
+                                        this.apply_cache_warming(mode, cx)
+                                    }
+                                },
+                            )),
                         );
                     }
                     body = body.child(modes);
@@ -2163,16 +2193,17 @@ impl Conversation {
                                 serde_json::to_string(&(control.id.clone(), value.clone()))
                                     .unwrap()
                             );
-                            options = options.child(
-                                choice(
-                                    ("cache-provider-control", ix * 1000 + position),
-                                    label.clone(),
-                                    current == value,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.menu_choice(&encoded, cx)
-                                })),
-                            );
+                            options =
+                                options.child(
+                                    choice(
+                                        ("cache-provider-control", ix * 1000 + position),
+                                        label.clone(),
+                                        current == value,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| this.menu_choice(&encoded, cx),
+                                    )),
+                                );
                         }
                         body = body.child(options);
                     }
@@ -2242,7 +2273,11 @@ impl Conversation {
                 }
                 body = body.child(group_heading("RETENTION ESTIMATE"));
                 let mut estimates = div().flex().flex_wrap().gap_2();
-                for (seconds, label) in [(None, "None"), (Some(300), "5 minutes"), (Some(3600), "1 hour")] {
+                for (seconds, label) in [
+                    (None, "None"),
+                    (Some(300), "5 minutes"),
+                    (Some(3600), "1 hour"),
+                ] {
                     estimates = estimates.child(
                         choice(
                             ("cache-retention", seconds.unwrap_or(0) as usize),
@@ -2319,7 +2354,9 @@ impl Conversation {
                         })),
                     );
                 }
-                body = body.child(idle).child(group_heading("COMPACTION AND REPEATED OUTPUT"));
+                body = body
+                    .child(idle)
+                    .child(group_heading("COMPACTION AND REPEATED OUTPUT"));
                 let mut any = false;
                 for (ix, evidence) in self
                     .inspector
@@ -2364,9 +2401,11 @@ impl Conversation {
                                     Chip::Quiet,
                                 )
                                 .aria_label("Reveal original transcript evidence")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.reveal_inspector_evidence(&evidence, window, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.reveal_inspector_evidence(&evidence, window, cx)
+                                    },
+                                )),
                             ),
                     );
                 }

@@ -1270,7 +1270,9 @@ impl Shell {
                     .github
                     .update(cx, |feed, cx| feed.acknowledge(id, cx));
             }
-            LinkedActivityEvent::OpenUrl(url, external) => crate::web_links::request_active(&url, external, cx),
+            LinkedActivityEvent::OpenUrl(url, external) => {
+                crate::web_links::request_active(&url, external, cx)
+            }
             LinkedActivityEvent::OpenDiscussion(id, external) => {
                 // A native threaded discussion pane is not implemented yet.
                 if let Some(item) = self

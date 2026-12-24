@@ -9,7 +9,7 @@ use crate::agent::TurnInfo;
 #[cfg(test)]
 use crate::agent::TurnMetrics;
 use chrono::{Local, TimeZone};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,7 +36,7 @@ const SOURCE_TURN_EXISTS_EXCLUDING: &str = "SELECT EXISTS(
 
 mod analytics;
 pub mod api_pricing;
-pub use analytics::{DailyUsage, MAX_TREND_DAYS, UsageDashboard};
+pub use analytics::{DailyUsage, UsageDashboard, MAX_TREND_DAYS};
 
 /// Errors encountered while operating the usage ledger.
 #[derive(Debug)]
@@ -3086,11 +3086,9 @@ mod tests {
         assert_eq!(vip_summary.estimated_cost_usd, Some(6.00));
 
         // Reset account override: reverts to generic override or unpriced
-        assert!(
-            ledger
-                .reset_price_override("anthropic", Some("vip-account"), "claude-custom")
-                .unwrap()
-        );
+        assert!(ledger
+            .reset_price_override("anthropic", Some("vip-account"), "claude-custom")
+            .unwrap());
         let vip_reverted = ledger
             .query(&UsageFilter::new().account("vip-account"))
             .unwrap();
@@ -3122,11 +3120,9 @@ mod tests {
             cost_kind: Some(CostKind::Recorded),
             ..Default::default()
         };
-        assert!(
-            ledger
-                .record_with_provenance(&r_recorded, Some(&prov))
-                .unwrap()
-        );
+        assert!(ledger
+            .record_with_provenance(&r_recorded, Some(&prov))
+            .unwrap());
 
         // Set a price override for gpt-4o with different rates ($1/M and $2/M = $3 total)
         let override_pricing =
@@ -3430,11 +3426,9 @@ mod tests {
                 provider_turn_id: Some("same-turn-with-two-requests".into()),
                 ..Default::default()
             };
-            assert!(
-                ledger
-                    .record_with_provenance(&receipt, Some(&provenance))
-                    .unwrap()
-            );
+            assert!(ledger
+                .record_with_provenance(&receipt, Some(&provenance))
+                .unwrap());
         }
         assert_eq!(ledger.query(&UsageFilter::new()).unwrap().receipt_count, 2);
     }
@@ -3459,11 +3453,9 @@ mod tests {
             cost_kind: Some(CostKind::Estimated),
             ..Default::default()
         };
-        assert!(
-            ledger
-                .record_with_provenance(&old_receipt, Some(&old_prov))
-                .unwrap()
-        );
+        assert!(ledger
+            .record_with_provenance(&old_receipt, Some(&old_prov))
+            .unwrap());
 
         let initial_query = ledger.query(&UsageFilter::new()).unwrap();
         assert_eq!(initial_query.receipt_count, 1);
@@ -3521,11 +3513,9 @@ mod tests {
             cost_kind: Some(CostKind::Recorded),
             ..Default::default()
         };
-        assert!(
-            ledger
-                .record_with_provenance(&live_receipt, Some(&live_prov))
-                .unwrap()
-        );
+        assert!(ledger
+            .record_with_provenance(&live_receipt, Some(&live_prov))
+            .unwrap());
 
         // 2. Refresh batch must reject non-native receipt IDs
         let mut invalid_receipt =
@@ -3584,11 +3574,9 @@ mod tests {
             cost_kind: Some(CostKind::Estimated),
             ..Default::default()
         };
-        assert!(
-            ledger
-                .record_with_provenance(&receipt, Some(&prov))
-                .unwrap()
-        );
+        assert!(ledger
+            .record_with_provenance(&receipt, Some(&prov))
+            .unwrap());
 
         // 2. Set price override for openai / gpt-4o: $2/M input, $3/M output = $5 total
         let price =

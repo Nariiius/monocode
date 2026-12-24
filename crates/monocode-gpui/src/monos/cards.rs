@@ -614,7 +614,11 @@ impl Monos {
                 } else if let (Some(repo), Some(number)) =
                     (value["repo"].as_str(), value["number"].as_u64())
                 {
-                    crate::web_links::request_active(&format!("https://github.com/{repo}/pull/{number}"), false, cx);
+                    crate::web_links::request_active(
+                        &format!("https://github.com/{repo}/pull/{number}"),
+                        false,
+                        cx,
+                    );
                 }
             }
             _ => (),

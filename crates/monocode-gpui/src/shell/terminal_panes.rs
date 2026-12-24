@@ -157,7 +157,12 @@ impl Shell {
         else {
             return;
         };
-        let over = over.map(|(target, edge)| (self.resolve_mono_target(target, super::mono_panes::MonoFinalize::Close, cx), edge));
+        let over = over.map(|(target, edge)| {
+            (
+                self.resolve_mono_target(target, super::mono_panes::MonoFinalize::Close, cx),
+                edge,
+            )
+        });
         // Never take the shell out of the dock without somewhere to put it:
         // a terminal pane no tab holds is pruned, and its shell stops.
         if insert.is_none()

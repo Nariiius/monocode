@@ -187,10 +187,7 @@ pub fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 pub fn supports_profiles(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Codex | Kind::Claude | Kind::ClaudeWeb
-    )
+    matches!(kind, Kind::Codex | Kind::Claude | Kind::ClaudeWeb)
 }
 pub fn supports_accounts(kind: Kind) -> bool {
     PROVIDERS.contains(&kind)

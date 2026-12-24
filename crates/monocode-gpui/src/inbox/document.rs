@@ -197,7 +197,9 @@ impl InboxDocument {
                     .min_w_0()
                     .cursor_pointer()
                     .child(media)
-                    .on_click(move |event, window, cx| crate::web_links::click(&url, event, window, cx))
+                    .on_click(move |event, window, cx| {
+                        crate::web_links::click(&url, event, window, cx)
+                    })
                     .into_any_element()
             }
             Row::Markdown(row, code_width) => {

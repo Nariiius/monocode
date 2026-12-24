@@ -67,8 +67,11 @@ define_class!(
                     || url.to_string().starts_with("http://"))
             {
                 let url = url.to_string();
-                let external = unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command);
-                self.ivars().clone().update(|cx| crate::web_links::request_active(&url, external, cx));
+                let external =
+                    unsafe { action.modifierFlags() }.contains(NSEventModifierFlags::Command);
+                self.ivars()
+                    .clone()
+                    .update(|cx| crate::web_links::request_active(&url, external, cx));
             }
             let allowed = url.is_none_or(|url| {
                 let s = url.to_string();

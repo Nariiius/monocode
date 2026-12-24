@@ -372,7 +372,12 @@ impl Shell {
         } else {
             (right_width, full)
         };
-        (panel_full_screen, max_animating, drawn_right_width, drawn_right_full)
+        (
+            panel_full_screen,
+            max_animating,
+            drawn_right_width,
+            drawn_right_full,
+        )
     }
     fn classic_body(
         &mut self,

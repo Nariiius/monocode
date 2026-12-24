@@ -10,9 +10,11 @@ pub(crate) fn kiro_credit_total(summaries: &serde_json::Value) -> Option<f64> {
     let credits = summaries
         .as_array()?
         .iter()
-        .filter(|row| row["unit"].as_str().is_some_and(|unit| {
-            unit.eq_ignore_ascii_case("credit") || unit.eq_ignore_ascii_case("credits")
-        }))
+        .filter(|row| {
+            row["unit"].as_str().is_some_and(|unit| {
+                unit.eq_ignore_ascii_case("credit") || unit.eq_ignore_ascii_case("credits")
+            })
+        })
         .filter_map(|row| row["usage"].as_f64())
         .filter(|value| value.is_finite() && *value >= 0.0)
         .reduce(|total, value| total + value)?;

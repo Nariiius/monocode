@@ -610,16 +610,16 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         let add = visual.debug_bounds("settings-add-skill").unwrap();
-        assert!(
-            visual
-                .debug_bounds("settings-import-skill")
-                .is_some()
-        );
+        assert!(visual.debug_bounds("settings-import-skill").is_some());
         visual.simulate_click(add.center(), Default::default());
         visual.run_until_parked();
         assert!(visual.debug_bounds("settings-skill-form").is_some());
         assert!(visual.debug_bounds("settings-skill-projects-all").is_some());
-        assert!(visual.debug_bounds("settings-skill-providers-all").is_some());
+        assert!(
+            visual
+                .debug_bounds("settings-skill-providers-all")
+                .is_some()
+        );
         assert!(visual.debug_bounds("settings-management-dialog").is_none());
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();

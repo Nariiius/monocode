@@ -3,8 +3,8 @@
 //! and finished results (FR-019/020). Backed by the core resilience queue;
 //! the shell re-gathers items from open conversations when the view opens.
 use gpui::{
-    div, px, App, Context, Div, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    App, Context, Div, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
 };
 use monocode_core::resilience::{AttentionItem, AttentionQueue};
 

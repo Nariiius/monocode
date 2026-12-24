@@ -60,9 +60,9 @@ pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
         ]);
     }
     if !probe && !request.settings.text_only {
-        if let Some(text) = crate::delegation::bridge::pi_instructions(
-            &request.settings.environment,
-        ) {
+        if let Some(text) =
+            crate::delegation::bridge::pi_instructions(&request.settings.environment)
+        {
             command.arg(format!("--append-system-prompt={text}"));
         }
     }
@@ -1062,7 +1062,9 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        assert!(!args.iter().any(|a| a.starts_with("--append-system-prompt=")));
+        assert!(!args
+            .iter()
+            .any(|a| a.starts_with("--append-system-prompt=")));
     }
     #[test]
     fn structured_todo_state_does_not_swallow_the_omp_handshake() {

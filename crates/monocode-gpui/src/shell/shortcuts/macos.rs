@@ -40,8 +40,8 @@ impl NativeKeys {
             }
             if event.r#type() == NSEventType::LeftMouseDown {
                 let loc = event.locationInWindow();
-                let super_pt = unsafe { view.superview() }
-                    .map_or(loc, |s| s.convertPoint_fromView(loc, None));
+                let super_pt =
+                    unsafe { view.superview() }.map_or(loc, |s| s.convertPoint_fromView(loc, None));
                 let hit_native = view.hitTest(super_pt).is_some_and(|hit| {
                     !ptr::eq(
                         (&*hit as *const NSView).cast::<()>(),

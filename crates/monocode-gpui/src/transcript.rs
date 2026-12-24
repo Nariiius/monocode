@@ -2077,26 +2077,32 @@ impl TranscriptView {
                                         "Retry",
                                         Chip::Quiet,
                                     )
-                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
                                             cx.emit(MonoResponseAction::Queue {
                                                 id: retry.clone(),
                                                 remove: false,
                                             })
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
                                     chip_button(
-                                        SharedString::from(format!("mono-pending-discard-{discard}")),
+                                        SharedString::from(format!(
+                                            "mono-pending-discard-{discard}"
+                                        )),
                                         None,
                                         "Discard",
                                         Chip::Danger,
                                     )
-                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
                                             cx.emit(MonoResponseAction::Queue {
                                                 id: discard.clone(),
                                                 remove: true,
                                             })
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                     }),

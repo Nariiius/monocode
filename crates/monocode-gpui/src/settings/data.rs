@@ -72,16 +72,16 @@ pub(super) fn discover(
             Ok(Default::default())
         };
 
-            Skill {
-                name: s.name,
-                description: s.description,
-                path,
-                scope: s.scope,
-                provider: s.source,
-                availability,
-            }
-        })
-        .collect();
+        Skill {
+            name: s.name,
+            description: s.description,
+            path,
+            scope: s.scope,
+            provider: s.source,
+            availability,
+        }
+    })
+    .collect();
     match monocode_core::mcp::discover_for_accounts(cwd, codex, claude) {
         Ok(servers) => {
             data.mcp = servers

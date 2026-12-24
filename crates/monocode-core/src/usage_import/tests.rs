@@ -1108,14 +1108,27 @@ fn kiro_history_fills_live_credits_and_imports_earlier_turns_once() {
     let lines = [
         event(1000, json!({"type":"user","content":"previous prompt!"})),
         event(1100, json!({"type":"turn_start","turnId":"historical"})),
-        event(1200, json!({"type":"assistant","turnId":"historical","operationType":"Say","content":"done"})),
-        event(1250, json!({"type":"usage_summary","turnId":"historical","elapsedTime":150,"promptTurnSummaries":[{"unit":"credit","usage":0.25}]})),
+        event(
+            1200,
+            json!({"type":"assistant","turnId":"historical","operationType":"Say","content":"done"}),
+        ),
+        event(
+            1250,
+            json!({"type":"usage_summary","turnId":"historical","elapsedTime":150,"promptTurnSummaries":[{"unit":"credit","usage":0.25}]}),
+        ),
         event(1300, json!({"type":"user","content":"new"})),
         event(1400, json!({"type":"turn_start","turnId":"overlapping"})),
-        event(1450, json!({"type":"usage_summary","turnId":"overlapping","elapsedTime":50,"promptTurnSummaries":[{"unit":"credit","usage":0.125}]})),
+        event(
+            1450,
+            json!({"type":"usage_summary","turnId":"overlapping","elapsedTime":50,"promptTurnSummaries":[{"unit":"credit","usage":0.125}]}),
+        ),
     ];
     write_jsonl(&log, &lines);
-    fs::write(log.with_file_name("session.json"), br#"{"id":"session","workspacePaths":["/repo"],"modelId":"auto"}"#).unwrap();
+    fs::write(
+        log.with_file_name("session.json"),
+        br#"{"id":"session","workspacePaths":["/repo"],"modelId":"auto"}"#,
+    )
+    .unwrap();
     let live = UsageReceipt {
         id: "live:kiro:session:1".into(),
         session_id: Some("session".into()),
@@ -1137,17 +1150,29 @@ fn kiro_history_fills_live_credits_and_imports_earlier_turns_once() {
     };
     ledger.record(&live).unwrap();
 
-    let scan = || refresh(&path, std::slice::from_ref(&source), &AtomicBool::new(false));
+    let scan = || {
+        refresh(
+            &path,
+            std::slice::from_ref(&source),
+            &AtomicBool::new(false),
+        )
+    };
     assert_eq!(scan().total_imported, 2);
     let filter = UsageFilter::new().provider("kiro");
     let report = ledger.query_report(&filter).unwrap();
     assert_eq!(report.summary.receipt_count, 2);
     assert_eq!(report.summary.kiro_credits, Some(0.375));
     assert_eq!(report.summary.total_tokens, live.total_tokens() + 5);
-    assert!(report.projects.iter().any(|project| project.project.as_deref() == Some("/repo")));
+    assert!(report
+        .projects
+        .iter()
+        .any(|project| project.project.as_deref() == Some("/repo")));
     assert_eq!(scan().total_imported, 0);
     let mut changed = lines.to_vec();
-    changed.push(event(1550, json!({"type":"session_metadata","key":"contextUsage","value":1})));
+    changed.push(event(
+        1550,
+        json!({"type":"session_metadata","key":"contextUsage","value":1}),
+    ));
     write_jsonl(&log, &changed);
     assert_eq!(scan().total_imported, 0);
     assert_eq!(ledger.query(&filter).unwrap().kiro_credits, Some(0.375));

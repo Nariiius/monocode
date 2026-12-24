@@ -162,9 +162,17 @@ impl Shell {
             return;
         }
         let target = if self.app_view_open() || self.search_page() {
-            self.resolve_mono_target(super::mono_panes::APP_VIEW, super::mono_panes::MonoFinalize::Close, cx)
+            self.resolve_mono_target(
+                super::mono_panes::APP_VIEW,
+                super::mono_panes::MonoFinalize::Close,
+                cx,
+            )
         } else if self.mono_active(cx) {
-            self.resolve_mono_target(super::mono_panes::MONO_VIEW, super::mono_panes::MonoFinalize::Preserve, cx)
+            self.resolve_mono_target(
+                super::mono_panes::MONO_VIEW,
+                super::mono_panes::MonoFinalize::Preserve,
+                cx,
+            )
         } else if let Some(pane) = self.workspace.active {
             pane
         } else {

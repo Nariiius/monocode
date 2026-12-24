@@ -125,8 +125,7 @@ impl Conversation {
 
     pub(super) fn retry_last_turn(&mut self, cx: &mut Context<Self>) {
         if !self.can_prepare_edit(cx) || self.in_room() {
-            self.status =
-                "Retry requires an idle conversation with no pending work.".into();
+            self.status = "Retry requires an idle conversation with no pending work.".into();
             cx.notify();
             return;
         }

@@ -1702,7 +1702,9 @@ impl Inbox {
                                             )
                                             .on_click(move |event, window, cx| {
                                                 if !url.is_empty() {
-                                                    crate::web_links::click(&url, event, window, cx);
+                                                    crate::web_links::click(
+                                                        &url, event, window, cx,
+                                                    );
                                                 }
                                             }),
                                     ),
@@ -2508,11 +2510,16 @@ impl Inbox {
                                 )
                             })
                             .when(provider == "github", |d| {
-                                d.child(
-                                    action("inbox-gh-guide", "Installation guide").on_click(
-                                        |event, window, cx| crate::web_links::click("https://cli.github.com/", event, window, cx),
-                                    ),
-                                )
+                                d.child(action("inbox-gh-guide", "Installation guide").on_click(
+                                    |event, window, cx| {
+                                        crate::web_links::click(
+                                            "https://cli.github.com/",
+                                            event,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                ))
                             })
                             .child(div().flex_1())
                             .child(

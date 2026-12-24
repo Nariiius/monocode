@@ -613,9 +613,7 @@ impl Conversation {
             self.goal.pending = Some(cx.spawn(async move |this, cx| {
                 let outcomes = cx
                     .background_executor()
-                    .spawn(async move {
-                        goal::run_checks(&checks, &cwd, Duration::from_secs(300))
-                    })
+                    .spawn(async move { goal::run_checks(&checks, &cwd, Duration::from_secs(300)) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.goal.pending = None;

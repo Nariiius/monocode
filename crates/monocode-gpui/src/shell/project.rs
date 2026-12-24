@@ -7,10 +7,7 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
 };
-use monocode_core::{
-    devserver::Recipe,
-    worktree_cleanup::WorktreeReport,
-};
+use monocode_core::{devserver::Recipe, worktree_cleanup::WorktreeReport};
 use std::{path::PathBuf, process::Child, time::Duration};
 
 pub(crate) enum Event {
@@ -117,7 +114,9 @@ impl ProjectView {
             let _ = this.update(cx, |this, cx| {
                 if let State::Ready { notice, .. } = &mut this.state {
                     *notice = Some(match result {
-                        Ok((removed, _)) if !removed.is_empty() => format!("Removed {}", removed[0]),
+                        Ok((removed, _)) if !removed.is_empty() => {
+                            format!("Removed {}", removed[0])
+                        }
                         Ok((_, skipped)) => skipped
                             .into_iter()
                             .next()
@@ -166,7 +165,10 @@ impl ProjectView {
                                         server.url = Some(url);
                                         server.status = "running".into();
                                     }
-                                    None => server.status = "no URL detected (check the recipe output)".into(),
+                                    None => {
+                                        server.status =
+                                            "no URL detected (check the recipe output)".into()
+                                    }
                                 }
                             }
                         }
@@ -203,7 +205,12 @@ fn section(title: &str) -> gpui::Div {
         .child(title.to_string())
 }
 
-fn action_button(id: String, label: &str, cx: &mut Context<ProjectView>, on_click: impl Fn(&mut ProjectView, &mut Context<ProjectView>) + 'static) -> gpui::Stateful<gpui::Div> {
+fn action_button(
+    id: String,
+    label: &str,
+    cx: &mut Context<ProjectView>,
+    on_click: impl Fn(&mut ProjectView, &mut Context<ProjectView>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .cursor_pointer()
@@ -289,11 +296,11 @@ impl Render for ProjectView {
                         .gap_1()
                         .px(px(12.))
                         .py(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .child(format!("{} [{}]", report.path, report.verdict.id())),
-                        )
+                        .child(div().text_size(px(13.)).child(format!(
+                            "{} [{}]",
+                            report.path,
+                            report.verdict.id()
+                        )))
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -333,11 +340,11 @@ impl Render for ProjectView {
                         .gap_1()
                         .px(px(12.))
                         .py(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .child(format!("{} — `{}`", recipe.name, recipe.argv.join(" "))),
-                        )
+                        .child(div().text_size(px(13.)).child(format!(
+                            "{} — `{}`",
+                            recipe.name,
+                            recipe.argv.join(" ")
+                        )))
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -370,11 +377,7 @@ impl Render for ProjectView {
                         );
                     if let Some(url) = &server.url {
                         let open_url = url.clone();
-                        row = row.child(
-                            div()
-                                .text_size(px(12.))
-                                .child(url.clone()),
-                        );
+                        row = row.child(div().text_size(px(12.)).child(url.clone()));
                         row = row.child(action_button(
                             "project-open-url".into(),
                             "Open in browser",

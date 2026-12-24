@@ -1868,7 +1868,10 @@ mod tests {
         assert_eq!(s.layout(1).leaf_ids(), [1, 2, 3]);
         let visible = s.visible_leaves(1);
         assert_eq!(visible.len(), 1);
-        assert_eq!((visible[0].id, visible[0].rect), (2, crate::pane_layout::Rect::FULL));
+        assert_eq!(
+            (visible[0].id, visible[0].rect),
+            (2, crate::pane_layout::Rect::FULL)
+        );
 
         // Restart preserves maximized pane when valid.
         let saved = serde_json::to_string(&s).unwrap();

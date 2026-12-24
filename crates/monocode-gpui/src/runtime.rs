@@ -1068,7 +1068,9 @@ fn run_turn_using(
                             boundary = true;
                         }
                         Event::Metrics(mut reading) => {
-                            if kind == Kind::Kiro && let Some(previous) = metrics {
+                            if kind == Kind::Kiro
+                                && let Some(previous) = metrics
+                            {
                                 let previous: monocode_core::agent::TurnMetrics = previous;
                                 if reading.kiro_credits.is_some() {
                                     reading = monocode_core::agent::TurnMetrics {
@@ -1577,4 +1579,3 @@ mod edited_paths_tests {
         assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
     }
 }
-

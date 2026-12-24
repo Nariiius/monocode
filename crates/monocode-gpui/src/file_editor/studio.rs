@@ -318,9 +318,7 @@ impl FileEditor {
                             .document
                             .as_ref()
                             .map(|doc| doc.text.clone())
-                            .unwrap_or_else(|| {
-                                payload["text"].as_str().unwrap_or_default().into()
-                            });
+                            .unwrap_or_else(|| payload["text"].as_str().unwrap_or_default().into());
                         if let Some(doc) = &this.document {
                             this.input.update(cx, |input, cx| {
                                 input.reload_file(doc.text.clone(), false, cx)
@@ -553,7 +551,10 @@ impl FileEditor {
             "open" => {
                 if let Some(path) = value["path"].as_str() {
                     let lower = path.to_ascii_lowercase();
-                    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") {
+                    if lower.starts_with("https://")
+                        || lower.starts_with("http://")
+                        || lower.starts_with("mailto:")
+                    {
                         let external = value["external"].as_bool().unwrap_or(false);
                         crate::web_links::request_active(path, external, cx);
                     } else if !path.contains("://")

@@ -292,12 +292,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         .map(|w| PathBuf::from(&w[1]))
         .ok_or("Provide --profile PATH for this Monocode data directory")?;
     if args[0] == "request-access" {
-        return crate::access_request::cli(
-            &profile,
-            crate::access_request::COMPUTER_USE,
-            "",
-            args,
-        );
+        return crate::access_request::cli(&profile, crate::access_request::COMPUTER_USE, "", args);
     }
     let mut text = String::new();
     std::io::stdin()

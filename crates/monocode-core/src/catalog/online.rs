@@ -758,16 +758,25 @@ mod tests {
     fn effort_and_thinking_decorations_are_priced_as_their_base_model() {
         let catalog = open_weight_fixture();
         let price = |id: &str| catalog.api_pricing(id, None).map(|p| (p.input, p.output));
-        assert_eq!(price("gemini-4-hydrogen-high"), Some((Some(1.5), Some(7.5))));
+        assert_eq!(
+            price("gemini-4-hydrogen-high"),
+            Some((Some(1.5), Some(7.5)))
+        );
         assert_eq!(price("gemini-4-hydrogen-xhigh"), price("gemini-4-hydrogen"));
-        assert_eq!(price("claude-opus-4-6-thinking"), Some((Some(5.), Some(25.))));
+        assert_eq!(
+            price("claude-opus-4-6-thinking"),
+            Some((Some(5.), Some(25.)))
+        );
         assert_eq!(
             price("google-antigravity/claude-opus-4-6-thinking"),
             Some((Some(5.), Some(25.)))
         );
         // Not every dash-suffix is a decoration.
         assert_eq!(price("claude-opus-4-6-fast"), None);
-        assert_eq!(price_base("gemini-4-hydrogen-high"), Some("gemini-4-hydrogen"));
+        assert_eq!(
+            price_base("gemini-4-hydrogen-high"),
+            Some("gemini-4-hydrogen")
+        );
         assert_eq!(price_base("gpt-oss-120b-medium"), Some("gpt-oss-120b"));
         assert_eq!(price_base("some-model-high"), None);
     }
@@ -788,7 +797,6 @@ mod tests {
             .unwrap();
         assert_eq!(opus.metadata.pricing.unwrap().input, Some(5.));
     }
-
 
     #[test]
     fn exact_route_and_canonical_mapping_preserve_prices_and_evaluation_conditions() {

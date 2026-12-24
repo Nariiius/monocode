@@ -147,7 +147,10 @@ impl Render for LinkedActivity {
                         .cursor_pointer()
                         .on_click(cx.listener(move |_, event: &gpui::ClickEvent, _, cx| {
                             cx.emit(LinkedActivityEvent::Acknowledge(session));
-                            cx.emit(LinkedActivityEvent::OpenUrl(item_url.clone(), crate::web_links::system_modifier(event.modifiers())));
+                            cx.emit(LinkedActivityEvent::OpenUrl(
+                                item_url.clone(),
+                                crate::web_links::system_modifier(event.modifiers()),
+                            ));
                         }))
                         .child(
                             div()
@@ -207,7 +210,10 @@ impl Render for LinkedActivity {
                             .hover(|s| s.bg(content(0.05)))
                             .on_click(cx.listener(move |_, event: &gpui::ClickEvent, _, cx| {
                                 cx.emit(LinkedActivityEvent::Acknowledge(session));
-                                cx.emit(LinkedActivityEvent::OpenUrl(url.clone(), crate::web_links::system_modifier(event.modifiers())));
+                                cx.emit(LinkedActivityEvent::OpenUrl(
+                                    url.clone(),
+                                    crate::web_links::system_modifier(event.modifiers()),
+                                ));
                             }))
                     })
                     .child(
@@ -362,9 +368,15 @@ impl Render for LinkedActivity {
                         .on_click(cx.listener(move |_, event: &gpui::ClickEvent, _, cx| {
                             cx.emit(LinkedActivityEvent::Acknowledge(session));
                             if discussion {
-                                cx.emit(LinkedActivityEvent::OpenDiscussion(session, crate::web_links::system_modifier(event.modifiers())));
+                                cx.emit(LinkedActivityEvent::OpenDiscussion(
+                                    session,
+                                    crate::web_links::system_modifier(event.modifiers()),
+                                ));
                             } else {
-                                cx.emit(LinkedActivityEvent::OpenUrl(open_url.clone(), crate::web_links::system_modifier(event.modifiers())));
+                                cx.emit(LinkedActivityEvent::OpenUrl(
+                                    open_url.clone(),
+                                    crate::web_links::system_modifier(event.modifiers()),
+                                ));
                             }
                         }))
                         .child(open_label),

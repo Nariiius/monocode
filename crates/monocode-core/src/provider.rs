@@ -19,8 +19,7 @@ mod acp;
 mod commands;
 pub use commands::{
     compact, discover_commands, native_invocation, native_prompt, prepare_prompt,
-    prepare_prompt_with_catalog, supports_compact,
-    NativeCommand, NativeSubcommand,
+    prepare_prompt_with_catalog, supports_compact, NativeCommand, NativeSubcommand,
 };
 mod attachments;
 pub mod claude_web;
@@ -57,8 +56,7 @@ pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Pat
         opencode::forget_session(provider_id, account_id, cwd);
     }
 }
-static CONFIGURATION_REVISION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static CONFIGURATION_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn configuration_changed() {
     CONFIGURATION_REVISION.fetch_add(1, Ordering::Relaxed);
@@ -1804,10 +1802,7 @@ fn run_attempt(
             command.arg("app-server");
             crate::visual_bridge::configure_codex(&mut command, &request.settings.environment);
             crate::room::bridge::configure_codex(&mut command, &request.settings.environment);
-            crate::delegation::bridge::configure_codex(
-                &mut command,
-                &request.settings.environment,
-            );
+            crate::delegation::bridge::configure_codex(&mut command, &request.settings.environment);
             crate::mono::bridge::configure_codex(
                 &mut command,
                 request.settings.mono.as_ref(),

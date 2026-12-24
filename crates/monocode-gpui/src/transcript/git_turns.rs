@@ -443,7 +443,9 @@ impl TranscriptView {
                         .child(icon(glyph, 13.).text_color(content(0.6)))
                         .child(label)
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |event, window, cx| crate::web_links::click(&url, event, window, cx)),
+                        .on_click(move |event, window, cx| {
+                            crate::web_links::click(&url, event, window, cx)
+                        }),
                 )
             });
 

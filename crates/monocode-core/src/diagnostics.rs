@@ -277,7 +277,9 @@ fn inspect_file(snapshot: &mut Snapshot, path: PathBuf, kind: &str, scope: &str)
             path,
             scope: scope.into(),
             evidence: match kind {
-                "instructions" => "Instruction file. Providers that read it load it on every turn".into(),
+                "instructions" => {
+                    "Instruction file. Providers that read it load it on every turn".into()
+                }
                 "memory" if scope == "pinned" => "Pinned. Included in your next prompts".into(),
                 "memory" => "Memory file on disk. Included only when pinned or matched".into(),
                 "skill" => "Skill on disk. Loaded only when the agent uses it".into(),

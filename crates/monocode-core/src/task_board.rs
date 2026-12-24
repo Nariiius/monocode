@@ -203,7 +203,11 @@ fn replace(root: &Path, session: i64, plan: TaskList) -> Result<(), String> {
         },
     )
 }
-fn task(text: String, status: crate::tool::tasks::TaskStatus, phase: &str) -> crate::tool::tasks::Task {
+fn task(
+    text: String,
+    status: crate::tool::tasks::TaskStatus,
+    phase: &str,
+) -> crate::tool::tasks::Task {
     crate::tool::tasks::Task {
         id: None,
         text,

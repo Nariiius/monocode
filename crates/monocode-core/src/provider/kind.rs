@@ -109,11 +109,7 @@ impl Kind {
     pub fn is_acp(self) -> bool {
         !matches!(
             self,
-            Self::Codex
-                | Self::Claude
-                | Self::ClaudeWeb
-                | Self::Pi
-                | Self::Omp
+            Self::Codex | Self::Claude | Self::ClaudeWeb | Self::Pi | Self::Omp
         )
     }
     /// Whether turns report token counts. Kiro bills credits and Cursor bills

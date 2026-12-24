@@ -145,7 +145,13 @@ impl Shell {
             }
         }
         for key in [project, self.workspace.project.as_str()] {
-            if let Some(chat) = self.workspace.project_focus.get(key).copied().and_then(matches) {
+            if let Some(chat) = self
+                .workspace
+                .project_focus
+                .get(key)
+                .copied()
+                .and_then(matches)
+            {
                 return Ok(chat);
             }
         }
@@ -639,10 +645,7 @@ impl Shell {
                     .find(|cwd| monocode_core::browser::project_directory(root, cwd) == profile)
                     .ok_or("Start a new turn to get this worktree’s browser profile")?;
                 self.open_browser_project(cwd.clone(), window, cx);
-                let browser = self
-                    .browser
-                    .clone()
-                    .ok_or("Browser pane could not open")?;
+                let browser = self.browser.clone().ok_or("Browser pane could not open")?;
                 browser.update(cx, |browser, cx| {
                     browser.set_project(cwd, cx);
                     browser.allow_agent_access(cx)
@@ -778,9 +781,7 @@ impl Shell {
             Some(AppView::Notes) => self.notes.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Project) => self.project.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Genome) => self.genome.as_ref().map(|view| view.focus_handle(cx)),
-            Some(AppView::Attention) => {
-                self.attention.as_ref().map(|view| view.focus_handle(cx))
-            }
+            Some(AppView::Attention) => self.attention.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Inbox) => self.inbox.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Automations) => {
                 self.automations.as_ref().map(|view| view.focus_handle(cx))

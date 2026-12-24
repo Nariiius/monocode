@@ -319,14 +319,12 @@ impl Shell {
     }
     pub(super) fn view_pane_visible(&self, view: &TitleTab) -> bool {
         self.workspace.view_pane(view).is_some_and(|pane| {
-            self.workspace
-                .active_tab()
-                .is_some_and(|tab| {
-                    self.workspace
-                        .visible_leaves(tab)
-                        .iter()
-                        .any(|leaf| leaf.id == pane)
-                })
+            self.workspace.active_tab().is_some_and(|tab| {
+                self.workspace
+                    .visible_leaves(tab)
+                    .iter()
+                    .any(|leaf| leaf.id == pane)
+            })
         }) && self.active_app_view.is_none()
     }
     pub(super) fn open_view_pane(

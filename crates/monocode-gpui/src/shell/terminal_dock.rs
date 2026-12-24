@@ -179,9 +179,20 @@ impl Shell {
             .when(maximized, |d| d.bg(content(0.08)))
             .hover(|s| s.bg(content(0.1)))
             .child(
-                icon(if maximized { "minimize-2" } else { "maximize-2" }, 12.)
-                    .text_color(if maximized { content(0.9) } else { content(0.5) })
-                    .group_hover("maximize-terminal-dock", |s| s.text_color(content(1.))),
+                icon(
+                    if maximized {
+                        "minimize-2"
+                    } else {
+                        "maximize-2"
+                    },
+                    12.,
+                )
+                .text_color(if maximized {
+                    content(0.9)
+                } else {
+                    content(0.5)
+                })
+                .group_hover("maximize-terminal-dock", |s| s.text_color(content(1.))),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {

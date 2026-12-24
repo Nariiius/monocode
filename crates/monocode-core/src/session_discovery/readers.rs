@@ -99,14 +99,19 @@ pub(crate) fn usage_candidates(
         let sessions = source.root.join("sessions");
         walk(&sessions, 3, &mut files, cancel)?;
         files.sort();
-        return files.into_iter()
+        return files
+            .into_iter()
             .filter(|path| {
-                path.file_name().is_some_and(|name| name == "messages.jsonl")
-                    && path.strip_prefix(&sessions).is_ok_and(|path| path.components().count() == 3)
+                path.file_name()
+                    .is_some_and(|name| name == "messages.jsonl")
+                    && path
+                        .strip_prefix(&sessions)
+                        .is_ok_and(|path| path.components().count() == 3)
             })
             .map(|path| {
                 let log_version = version(&path)?;
-                let meta_version = version(&path.with_file_name("session.json")).unwrap_or_default();
+                let meta_version =
+                    version(&path.with_file_name("session.json")).unwrap_or_default();
                 Ok((path, format!("{log_version}:{meta_version}")))
             })
             .collect();

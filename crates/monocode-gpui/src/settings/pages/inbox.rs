@@ -64,7 +64,9 @@ impl SettingsView {
                         false,
                     )
                     .child("Installation guide")
-                    .on_click(|event, window, cx| crate::web_links::click("https://cli.github.com/", event, window, cx))
+                    .on_click(|event, window, cx| {
+                        crate::web_links::click("https://cli.github.com/", event, window, cx)
+                    })
                     .into_any_element(),
                     secondary_button("github-check-again", "Check again", false, false)
                         .child("Check again")

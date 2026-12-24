@@ -3,14 +3,13 @@ mod actions;
 mod app_commands;
 mod app_views;
 mod attention;
-mod genome;
-mod project;
 mod automation_runs;
 mod classic_sidebar;
 #[cfg(test)]
 mod classic_surface_tests;
 mod classic_surfaces;
 mod file_panes;
+mod genome;
 mod github_star;
 mod idle_agents;
 #[cfg(test)]
@@ -28,6 +27,7 @@ mod notifications;
 mod orchestration;
 mod picker_preferences;
 mod pinned_tabs;
+mod project;
 mod project_rail;
 mod project_removal;
 mod project_settings;
@@ -4784,9 +4784,12 @@ impl Shell {
             self.drop_dock_terminal(ix, drag.over, drag.insert, window, cx);
             return;
         }
-        let mut over = drag
-            .over
-            .map(|(target, edge)| (self.resolve_mono_target(target, mono_panes::MonoFinalize::Close, cx), edge));
+        let mut over = drag.over.map(|(target, edge)| {
+            (
+                self.resolve_mono_target(target, mono_panes::MonoFinalize::Close, cx),
+                edge,
+            )
+        });
         let mut before = self.active_leaves();
         let id = drag.source.session();
         if matches!(drag.source, DragSource::Pane(_))
@@ -9728,15 +9731,15 @@ impl Render for Shell {
                 this.open_settings(crate::settings::Section::General, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenInbox, window, cx| this.open_inbox(window, cx)))
-            .on_action(cx.listener(|this, _: &OpenAttention, window, cx| {
-                this.open_attention(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &OpenGenome, window, cx| {
-                this.open_genome(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &OpenProjectOps, window, cx| {
-                this.open_project_ops(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &OpenAttention, window, cx| this.open_attention(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenGenome, window, cx| this.open_genome(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenProjectOps, window, cx| {
+                    this.open_project_ops(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &OpenNotes, window, cx| this.open_notes(window, cx)))
             .on_action(cx.listener(|this, _: &OpenUsage, window, cx| this.open_usage(window, cx)))
             .on_action(cx.listener(|this, _: &OpenComputerUse, window, cx| {

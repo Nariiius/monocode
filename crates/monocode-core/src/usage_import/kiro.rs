@@ -1,6 +1,6 @@
 use super::{ImportItem, ParseOutcome};
 use crate::{
-    session_discovery::{Source, readers},
+    session_discovery::{readers, Source},
     usage_history::{ReceiptProvenance, UsageReceipt},
 };
 use serde_json::Value;

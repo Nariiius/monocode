@@ -2,8 +2,8 @@
 //! current working-tree changes, and git co-change pairs for the project.
 //! Scan runs on the background executor; rows open files like the Explorer.
 use gpui::{
-    div, px, App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled,
+    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
 };
 use monocode_core::genome::{Genome, ScanOptions};
 use std::{path::Path, path::PathBuf};

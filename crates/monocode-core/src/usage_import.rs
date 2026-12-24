@@ -941,7 +941,11 @@ fn reconcile_with_live_receipts(
             if item.receipt.provider == "kiro" {
                 let mut matches = existing_receipts.iter().filter(|live| {
                     live.receipt_id.starts_with("live:")
-                        && match (live.started_at, live.completed_at, item.receipt.completed_at) {
+                        && match (
+                            live.started_at,
+                            live.completed_at,
+                            item.receipt.completed_at,
+                        ) {
                             (Some(start), Some(end), Some(at)) => at >= start && at <= end,
                             _ => false,
                         }

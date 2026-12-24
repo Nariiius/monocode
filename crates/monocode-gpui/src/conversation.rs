@@ -7,6 +7,7 @@ mod changes_shelf;
 mod commands;
 pub(crate) mod composer_features;
 mod composer_shelf;
+mod delegation;
 mod edit_last_turn;
 mod follow_up;
 pub(crate) mod git_actions;
@@ -23,7 +24,6 @@ pub(crate) mod omp_tasks;
 mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
-mod delegation;
 mod room;
 pub(crate) mod session_fork;
 #[cfg(test)]
@@ -2979,8 +2979,8 @@ impl Conversation {
             })
             .flatten();
         let provider = Kind::from_id(&self.summary.provider);
-        let web = matches!(kind, ComposerMenu::Model | ComposerMenu::Setting(0))
-            && provider.is_web();
+        let web =
+            matches!(kind, ComposerMenu::Model | ComposerMenu::Setting(0)) && provider.is_web();
         let provider_items = if web { items.clone() } else { Vec::new() };
         let menu = cx.new(|cx| {
             let menu = Menu::new(label, items, window, cx)

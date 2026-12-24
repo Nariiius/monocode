@@ -872,23 +872,23 @@ mod tests {
             "MONOCODE_DELEGATE_EXE".into(),
             "/usr/local/bin/monocode-gpui".into(),
         );
-        request.settings.environment.insert(
-            "MONOCODE_DELEGATE_TOKEN".into(),
-            "tok-123".into(),
-        );
-        request.settings.environment.insert(
-            "MONOCODE_DELEGATE_ENDPOINT".into(),
-            "127.0.0.1:9".into(),
-        );
-        request.settings.environment.insert(
-            "MONOCODE_DELEGATE_ACTOR".into(),
-            "session:7".into(),
-        );
-        // A user's own config content must survive the merge.
         request
             .settings
             .environment
-            .insert("OPENCODE_CONFIG_CONTENT".into(), "{\"theme\":\"dark\"}".into());
+            .insert("MONOCODE_DELEGATE_TOKEN".into(), "tok-123".into());
+        request
+            .settings
+            .environment
+            .insert("MONOCODE_DELEGATE_ENDPOINT".into(), "127.0.0.1:9".into());
+        request
+            .settings
+            .environment
+            .insert("MONOCODE_DELEGATE_ACTOR".into(), "session:7".into());
+        // A user's own config content must survive the merge.
+        request.settings.environment.insert(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            "{\"theme\":\"dark\"}".into(),
+        );
         let cmd = command(&request).unwrap();
         let sent = cmd
             .get_envs()
@@ -915,11 +915,9 @@ mod tests {
             settings: Settings::default(),
         };
         let cmd = command(&plain).unwrap();
-        assert!(
-            !cmd
-                .get_envs()
-                .any(|(key, _)| key.to_string_lossy() == "OPENCODE_CONFIG_CONTENT")
-        );
+        assert!(!cmd
+            .get_envs()
+            .any(|(key, _)| key.to_string_lossy() == "OPENCODE_CONFIG_CONTENT"));
     }
 
     #[test]
