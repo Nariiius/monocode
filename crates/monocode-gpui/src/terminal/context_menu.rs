@@ -46,6 +46,7 @@ impl Terminal {
             MenuAction::new("select-all", "Select All")
                 .shortcut(format!("{modifier}A"))
                 .into(),
+            MenuAction::new("lens", "Analyze output (lens)").into(),
         ];
         let menu = cx.new(|cx| Menu::new("Terminal editing", items, window, cx));
         let events = cx.subscribe_in(&menu, window, |this, _, event, window, cx| {
@@ -55,6 +56,7 @@ impl Terminal {
                     "copy" => this.copy(cx),
                     "paste" => this.paste(cx),
                     "select-all" => this.select_all(cx),
+                    "lens" => this.lens_output(cx),
                     _ => {}
                 }
             }

@@ -135,6 +135,8 @@ pub(crate) struct Terminal {
     hover: Option<gpui::Point<gpui::Pixels>>,
     /// The link a plain click pressed; releasing on it opens it.
     pressed_link: Option<Link>,
+    /// Latest command-output lens result, shown as a bottom overlay.
+    lens_report: Option<monocode_core::lenses::LensReport>,
     pub(crate) visible: bool,
     _events: Task<()>,
     _poll: Task<()>,
@@ -328,6 +330,7 @@ impl Terminal {
             url_regex: RegexSearch::new(URL_PATTERN).ok(),
             hover: None,
             pressed_link: None,
+            lens_report: None,
             visible: true,
             _events: events,
             _poll: poll,
@@ -495,6 +498,83 @@ impl Terminal {
         term.selection = Some(selection);
         drop(term);
         cx.notify();
+    }
+
+    /// Lens the whole terminal buffer (Tern-style command lenses): select
+    /// all, extract plain text, and summarize it into the overlay report.
+    fn lens_output(&mut self, cx: &mut Context<Self>) {
+        self.select_all(cx);
+        let text = self.term.lock().selection_to_string().unwrap_or_default();
+        let command = self
+            .foreground
+            .clone()
+            .unwrap_or_else(|| "terminal".to_string());
+        self.lens_report = Some(monocode_core::lenses::lens_output(&command, &text));
+        cx.notify();
+    }
+
+    /// Bottom overlay showing the latest lens headline + top findings.
+    fn lens_overlay(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let report = self.lens_report.as_ref()?;
+        let mut column = div().flex().flex_col().gap(px(2.)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(TEXT))
+                        .child(report.headline.clone()),
+                )
+                .child(
+                    div()
+                        .id("terminal-lens-dismiss")
+                        .cursor_pointer()
+                        .text_color(rgb(MUTED))
+                        .child("\u{00d7}")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.lens_report = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+        for entry in report.entries.iter().take(6) {
+            let mut line = format!("[{}] {}", entry.kind.label(), entry.text);
+            if let Some(target) = &entry.target {
+                if !matches!(
+                    entry.kind,
+                    monocode_core::lenses::LensKind::FileRef | monocode_core::lenses::LensKind::Url
+                ) {
+                    line.push_str(&format!(" @ {target}"));
+                }
+            }
+            column = column.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(line));
+        }
+        if report.entries.len() > 6 {
+            column = column.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(format!("+ {} more", report.entries.len() - 6)),
+            );
+        }
+        Some(
+            div()
+                .id("terminal-lens")
+                .absolute()
+                .bottom(px(10.))
+                .left(px(10.))
+                .right(px(10.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded_md()
+                .bg(rgb(0x1e1e1e))
+                .border_1()
+                .border_color(rgb(0x3d3d3d))
+                .child(column),
+        )
     }
 
     /// The cell under a window position, and which half of it.
@@ -731,6 +811,7 @@ impl Render for Terminal {
         let focused = self.focus.is_focused(window);
         div()
             .id("terminal")
+            .relative()
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
@@ -772,6 +853,7 @@ impl Render for Terminal {
                 focused,
             })
             .children(self.editing_menu(cx))
+            .children(self.lens_overlay(cx))
     }
 }
 
@@ -1506,6 +1588,28 @@ mod tests {
     }
     fn bytes(spec: &str) -> Option<Vec<u8>> {
         key_bytes(&key(spec), TermMode::empty())
+    }
+
+    #[gpui::test]
+    fn terminal_lens_summarizes_buffer_output(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|cx| Terminal::new("/tmp".into(), cx));
+        view.update(cx, |terminal, cx| {
+                write_note(
+                    &terminal.term,
+                    "error[E0308]: mismatched types\n  --> src/main.rs:10:5\ntest result: ok. 3 passed; 1 failed; 0 ignored\n",
+                );
+                terminal.lens_output(cx);
+                let report = terminal.lens_report.as_ref().expect("lens report");
+                assert_eq!(report.errors, 1, "{report:?}");
+                assert_eq!(report.tests_passed, Some(3), "{report:?}");
+                assert_eq!(report.tests_failed, Some(1), "{report:?}");
+                let entry = report
+                    .entries
+                    .iter()
+                    .find(|entry| entry.kind == monocode_core::lenses::LensKind::Error)
+                    .expect("error entry");
+                assert_eq!(entry.target.as_deref(), Some("src/main.rs:10:5"));
+        });
     }
 
     #[gpui::test]
