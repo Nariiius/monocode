@@ -318,6 +318,21 @@ impl Book {
         }
         Ok(())
     }
+    /// Failover candidate (FR-028): the first listed account for `kind`
+    /// that is neither the current account nor known-exhausted. Listing
+    /// order is stable (default first, then creation order), so failover
+    /// is deterministic. Never crosses providers.
+    pub fn next_account(
+        &self,
+        kind: Kind,
+        current_id: &str,
+        exhausted: &std::collections::HashSet<String>,
+    ) -> Option<Account> {
+        self.list(kind)
+            .into_iter()
+            .find(|account| account.id != current_id && !exhausted.contains(&account.id))
+    }
+
     pub fn selected(&self, kind: Kind, project: &str) -> String {
         self.selections
             .get(&project_key(project))

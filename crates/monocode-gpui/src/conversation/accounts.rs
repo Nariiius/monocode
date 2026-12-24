@@ -131,6 +131,28 @@ impl Conversation {
             }
             self.settings.usage_limit = Some(limit);
             self.save_settings(cx);
+            // FR-028 opt-in failover: move this session to the next
+            // non-exhausted account of the same provider in place.
+            let auto_switch = cx
+                .try_global::<crate::settings::Preferences>()
+                .is_some_and(|prefs| prefs.auto_switch_accounts);
+            if auto_switch && !self.busy && !self.account_switching {
+                if let Some(center) = crate::accounts::get(cx) {
+                    let kind = Kind::from_id(&self.summary.provider);
+                    let current_id = self.settings.account.id.clone();
+                    let exhausted: std::collections::HashSet<String> =
+                        [current_id.clone()].into_iter().collect();
+                    let next = center
+                        .read(cx)
+                        .book
+                        .next_account(kind, &current_id, &exhausted);
+                    let root = center.read(cx).root.clone();
+                    if let Some(next) = next {
+                        self.switch_account(Profile::new(&next.id, &root), cx);
+                        return;
+                    }
+                }
+            }
             self.follow_ups.state.paused = true;
             self.save_follow_ups(cx);
             let kind = Kind::from_id(&self.summary.provider);

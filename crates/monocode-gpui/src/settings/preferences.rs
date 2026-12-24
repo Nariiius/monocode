@@ -79,6 +79,10 @@ pub(crate) struct Preferences {
     pub mask_emails: bool,
     pub idle_agents: u32,
     pub claude_hooks: bool,
+    /// When a limit hits, automatically switch this session to the next
+    /// non-exhausted account of the same provider (FR-028, opt-in).
+    #[serde(default)]
+    pub auto_switch_accounts: bool,
     /// Experimental: report Monocode instead of `sdk-cli` as Claude's entrypoint.
     pub claude_entrypoint: bool,
     pub binary_paths: HashMap<String, String>,
@@ -170,6 +174,7 @@ impl Default for Preferences {
             mask_emails: true,
             idle_agents: 3,
             claude_hooks: true,
+            auto_switch_accounts: false,
             claude_entrypoint: false,
             binary_paths: HashMap::new(),
             disabled_skill_paths: Vec::new(),

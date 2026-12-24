@@ -311,3 +311,33 @@ fn claude_entrypoint_label_is_opt_in_for_every_profile() {
         assert_eq!(label(false, &profile), Some("sdk-cli".into()));
     }
 }
+
+#[test]
+fn failover_picks_next_non_exhausted_account_same_provider() {
+    let mut book = Book::default();
+    let work = book.add(Kind::Codex, "Work").unwrap();
+    let school = book.add(Kind::Codex, "School").unwrap();
+    let _claude = book.add(Kind::Claude, "ClaudeWork").unwrap();
+    // Default exhausted + current -> next is Work, never a Claude account.
+    let exhausted: std::collections::HashSet<String> = [DEFAULT.to_string()].into_iter().collect();
+    let next = book.next_account(Kind::Codex, DEFAULT, &exhausted).unwrap();
+    assert_eq!(next.id, work.id);
+    // Work also exhausted -> School.
+    let mut exhausted2 = exhausted;
+    exhausted2.insert(work.id.clone());
+    assert_eq!(
+        book.next_account(Kind::Codex, DEFAULT, &exhausted2)
+            .unwrap()
+            .id,
+        school.id
+    );
+    // All exhausted -> None (caller falls back to resume-at-reset).
+    exhausted2.insert(school.id.clone());
+    assert!(book
+        .next_account(Kind::Codex, DEFAULT, &exhausted2)
+        .is_none());
+    // Provider without profiles only ever lists the default.
+    assert!(book
+        .next_account(Kind::Cursor, DEFAULT, &exhausted2)
+        .is_none());
+}
