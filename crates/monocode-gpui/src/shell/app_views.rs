@@ -886,8 +886,15 @@ impl Shell {
             self.project = Some(view);
         }
         let project_root = self.workspace.project.clone();
+        let active_provider = self
+            .workspace
+            .active
+            .and_then(|id| self.sessions.get(&id))
+            .map(|conv| conv.read(cx).summary.provider.clone());
         if let Some(view) = &self.project {
-            view.update(cx, |view, cx| view.refresh(project_root, cx));
+            view.update(cx, |view, cx| {
+                view.refresh(project_root, active_provider, cx)
+            });
         }
     }
 

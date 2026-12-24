@@ -11,6 +11,9 @@ pub struct BacklogTask {
     pub id: String,
     pub title: String,
     pub provider: String,
+    /// Optional pinned model; `None` uses the provider CLI's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Higher runs sooner; ties keep enqueue order.
     pub priority: i32,
 }
@@ -20,6 +23,7 @@ impl Default for BacklogTask {
             id: String::new(),
             title: String::new(),
             provider: String::new(),
+            model: None,
             priority: 0,
         }
     }
@@ -176,6 +180,73 @@ impl BacklogQueue {
         }
     }
 
+    /// Return a running task to the queue (e.g. when a rate limit pauses
+    /// the batch before the task really ran).
+    pub fn requeue(&mut self, id: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.task.id == id) {
+            if matches!(entry.state, TaskState::Running) {
+                entry.state = TaskState::Queued;
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String, String> {
+        #[derive(Serialize, Deserialize)]
+        struct Persisted {
+            max_concurrency: usize,
+            next_seq: u64,
+            paused_until_ms: Option<i64>,
+            paused_plan: Option<ResumePlan>,
+            entries: Vec<Entry>,
+        }
+        serde_json::to_string_pretty(&Persisted {
+            max_concurrency: self.max_concurrency,
+            next_seq: self.next_seq,
+            paused_until_ms: self.paused_until_ms,
+            paused_plan: self.paused_plan.clone(),
+            entries: self.entries.clone(),
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Persisted {
+            max_concurrency: usize,
+            next_seq: u64,
+            #[serde(default)]
+            paused_until_ms: Option<i64>,
+            #[serde(default)]
+            paused_plan: Option<ResumePlan>,
+            entries: Vec<Entry>,
+        }
+        let persisted: Persisted =
+            serde_json::from_str(text).map_err(|e| format!("Invalid backlog file: {e}"))?;
+        Ok(Self {
+            max_concurrency: persisted.max_concurrency.clamp(1, 8),
+            entries: persisted.entries,
+            next_seq: persisted.next_seq,
+            paused_until_ms: persisted.paused_until_ms,
+            paused_plan: persisted.paused_plan,
+        })
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, self.to_json()?).map_err(|e| e.to_string())
+    }
+
+    /// Load from `path`, falling back to an empty queue with the given
+    /// concurrency when the file is missing or unreadable.
+    pub fn load(path: &std::path::Path, max_concurrency: usize) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text).unwrap_or_else(|_| Self::new(max_concurrency)),
+            Err(_) => Self::new(max_concurrency),
+        }
+    }
+
     /// Snapshot for UI: (id, state label) in enqueue order.
     pub fn snapshot(&self) -> Vec<(String, String)> {
         self.entries
@@ -218,6 +289,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             provider: "codex".into(),
+            model: None,
             priority,
         }
     }
@@ -274,6 +346,32 @@ mod tests {
         let again = crate::resilience::plan_resume(&class, 7, "codex", 3, 1_700_000_000_500);
         assert_eq!(again.idempotency_key, plan.idempotency_key);
         assert_eq!(again.wake_at_ms, plan.wake_at_ms);
+    }
+
+    #[test]
+    fn json_round_trip_preserves_queue_pause_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".monocode/backlog.json");
+        let mut q = BacklogQueue::new(2);
+        q.enqueue(task("a", 1));
+        q.enqueue(task("b", 5));
+        assert_eq!(q.next_ready(100).unwrap().id, "b");
+        let class = crate::resilience::classify_failure("429 rate limit");
+        q.pause_for_failure(&class, 9, "codex", 1, 1000);
+        q.requeue("b");
+        q.save(&path).unwrap();
+        let loaded = BacklogQueue::load(&path, 1);
+        assert_eq!(loaded.max_concurrency(), 2);
+        assert_eq!(loaded.snapshot(), q.snapshot());
+        assert_eq!(loaded.paused_until_ms(), q.paused_until_ms());
+        assert_eq!(loaded.queued_count(), 2);
+        // Missing/corrupt files fall back to an empty queue, never panic.
+        assert_eq!(
+            BacklogQueue::load(&dir.path().join("nope.json"), 3).max_concurrency(),
+            3
+        );
+        std::fs::write(&path, "garbage").unwrap();
+        assert_eq!(BacklogQueue::load(&path, 4).queued_count(), 0);
     }
 
     #[test]

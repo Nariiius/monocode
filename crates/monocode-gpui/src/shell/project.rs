@@ -3,11 +3,17 @@
 //! default; the only destructive action is removing worktrees the core
 //! plan marks safe_to_remove (clean + fully merged), one explicit click
 //! each. Dev servers spawn only from an explicit Run click.
+use crate::input::Input;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
+    App, AppContext, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
 };
-use monocode_core::{devserver::Recipe, worktree_cleanup::WorktreeReport};
+use monocode_core::{
+    backlog::{BacklogQueue, BacklogTask},
+    devserver::Recipe,
+    provider::{self, Event as ProviderEvent, Kind},
+    worktree_cleanup::WorktreeReport,
+};
 use std::{path::PathBuf, process::Child, time::Duration};
 
 pub(crate) enum Event {
@@ -38,6 +44,9 @@ pub(crate) struct ProjectView {
     generation: u64,
     root: String,
     child: Option<Child>,
+    backlog: BacklogQueue,
+    backlog_input: gpui::Entity<Input>,
+    backlog_provider: String,
 }
 
 impl Drop for ProjectView {
@@ -54,7 +63,151 @@ impl ProjectView {
             generation: 0,
             root: String::new(),
             child: None,
+            backlog: BacklogQueue::new(1),
+            backlog_input: cx.new(|cx| {
+                Input::field(
+                    "Backlog task",
+                    "Task title to run later…",
+                    gpui::hsla(0., 0., 0.4, 1.),
+                    cx,
+                )
+            }),
+            backlog_provider: "codex".into(),
         }
+    }
+
+    fn backlog_path(&self) -> PathBuf {
+        PathBuf::from(&self.root)
+            .join(".monocode")
+            .join("backlog.json")
+    }
+
+    fn save_backlog(&self, cx: &mut Context<Self>) {
+        let path = self.backlog_path();
+        let queue = self.backlog.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = queue.save(&path);
+            })
+            .detach();
+    }
+
+    fn add_backlog_task(&mut self, cx: &mut Context<Self>) {
+        let title = self.backlog_input.read(cx).content.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let id = format!("task-{}", monocode_core::mono::new_id());
+        let added = self.backlog.enqueue(BacklogTask {
+            id,
+            title,
+            provider: self.backlog_provider.clone(),
+            model: None,
+            priority: 0,
+        });
+        if added {
+            self.backlog_input
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            self.save_backlog(cx);
+        }
+        cx.notify();
+    }
+
+    fn run_next_backlog(&mut self, cx: &mut Context<Self>) {
+        let now = monocode_core::time::now_ms() as i64;
+        let Some(task) = self.backlog.next_ready(now) else {
+            if let State::Ready { notice, .. } = &mut self.state {
+                *notice = Some(match self.backlog.paused_until_ms() {
+                    Some(wake) => {
+                        format!("Backlog paused until the provider reset (wake at {wake}).")
+                    }
+                    None => "No queued backlog tasks.".into(),
+                });
+            }
+            cx.notify();
+            return;
+        };
+        let provider = task.provider.clone();
+        let provider_for_outcome = provider.clone();
+        let title = task.title.clone();
+        let task_id = task.id.clone();
+        let work = cx.background_executor().spawn(async move {
+            let kind = Kind::parse(&provider).unwrap_or(Kind::Codex);
+            let binary = match provider::resolve(kind) {
+                Some(binary) => binary,
+                None => {
+                    return Err(kind.unavailable_hint());
+                }
+            };
+            let settings = monocode_core::agent::Settings {
+                access: monocode_core::agent::AccessMode::ReadOnly,
+                text_only: true,
+                model: task.model.clone(),
+                ..Default::default()
+            };
+            let request = provider::Request {
+                kind,
+                binary,
+                cwd: std::env::temp_dir(),
+                prompt: format!(
+                    "You are completing a queued backlog task. {title}\nReply concisely with the result."
+                ),
+                provider_id: None,
+                model: task.model.clone(),
+                settings,
+            };
+            let mut answer = String::new();
+            provider::run(
+                request,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                |events| {
+                    for event in events {
+                        if let ProviderEvent::Text(text) = event {
+                            answer.push_str(&text);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok::<_, String>(answer)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(answer) => {
+                        this.backlog.complete(&task_id);
+                        if let State::Ready { notice, .. } = &mut this.state {
+                            let preview: String = answer.chars().take(120).collect();
+                            *notice = Some(format!("Backlog task done: {preview}"));
+                        }
+                    }
+                    Err(error) => {
+                        let class = monocode_core::resilience::classify_failure(&error);
+                        let plan = this.backlog.pause_for_failure(
+                            &class,
+                            0,
+                            &provider_for_outcome,
+                            1,
+                            monocode_core::time::now_ms() as i64,
+                        );
+                        if plan.hard_stop {
+                            this.backlog.fail(&task_id, &error);
+                        } else {
+                            this.backlog.requeue(&task_id);
+                        }
+                        if let State::Ready { notice, .. } = &mut this.state {
+                            *notice = Some(format!("Backlog task paused: {}", class.message()));
+                        }
+                    }
+                }
+                this.save_backlog(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        self.save_backlog(cx);
+        cx.notify();
     }
 
     fn stop_server(&mut self) {
@@ -67,7 +220,15 @@ impl ProjectView {
         }
     }
 
-    pub(crate) fn refresh(&mut self, root: String, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(
+        &mut self,
+        root: String,
+        provider: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(provider) = provider {
+            self.backlog_provider = provider;
+        }
         self.root = root.clone();
         self.generation += 1;
         let generation = self.generation;
@@ -77,7 +238,9 @@ impl ProjectView {
             let path = PathBuf::from(&root);
             let reports = monocode_core::worktree_cleanup::plan(&path).unwrap_or_default();
             let recipes = monocode_core::devserver::detect(&path);
-            Ok::<_, String>((reports, recipes))
+            let backlog_path = path.join(".monocode").join("backlog.json");
+            let backlog = BacklogQueue::load(&backlog_path, 1);
+            Ok::<_, String>((reports, recipes, backlog))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -86,12 +249,15 @@ impl ProjectView {
                     return;
                 }
                 this.state = match result {
-                    Ok((reports, recipes)) => State::Ready {
-                        reports,
-                        recipes,
-                        server: None,
-                        notice: None,
-                    },
+                    Ok((reports, recipes, backlog)) => {
+                        this.backlog = backlog;
+                        State::Ready {
+                            reports,
+                            recipes,
+                            server: None,
+                            notice: None,
+                        }
+                    }
                     Err(error) => State::Failed(error),
                 };
                 cx.notify();
@@ -124,7 +290,7 @@ impl ProjectView {
                         Err(error) => error,
                     });
                 }
-                this.refresh(root_again, cx);
+                this.refresh(root_again, None, cx);
             });
         })
         .detach();
@@ -364,6 +530,45 @@ impl Render for ProjectView {
                         move |this, cx| this.run_recipe(run_name.clone(), cx),
                     ));
                     list = list.child(row);
+                }
+                list = list.child(section("Backlog"));
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .child(div().flex_1().child(self.backlog_input.clone()))
+                        .child(action_button(
+                            "project-backlog-add".into(),
+                            "Add",
+                            cx,
+                            move |this, cx| this.add_backlog_task(cx),
+                        ))
+                        .child(action_button(
+                            "project-backlog-run".into(),
+                            "Run next",
+                            cx,
+                            move |this, cx| this.run_next_backlog(cx),
+                        )),
+                );
+                if let Some(wake) = self.backlog.paused_until_ms() {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .child(format!("Paused until provider reset (wake {wake} ms).")),
+                    );
+                }
+                for (id, state) in self.backlog.snapshot() {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .child(format!("{id}: {state}")),
+                    );
                 }
                 if let Some(server) = server {
                     let mut row = div()
