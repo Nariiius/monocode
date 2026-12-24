@@ -60,7 +60,7 @@ Desktop.ini
 /work/mono-document-preview.html
 
 # Local runtime state from dev runs (browser profiles, task boards, usage DBs)
-/browser/
+browser/
 session-tasks/
 usage-history.sqlite
 usage-history.sqlite-*
