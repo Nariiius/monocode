@@ -210,6 +210,44 @@ fn extract_imports(path: &Path, text: &str) -> Vec<String> {
     out
 }
 
+/// Stream a file line-by-line (bounded by MAX_FILE_BYTES via the caller's
+/// size check), counting lines and feeding only import-relevant lines to
+/// the extractor — identical results to whole-file extraction without
+/// materializing large files.
+fn scan_file_streaming(path: &Path) -> (usize, Vec<String>) {
+    use std::io::BufRead as _;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let relevant = |line: &str| -> bool {
+        let trimmed = line.trim_start();
+        match ext {
+            "rs" => trimmed.starts_with("use ") || trimmed.starts_with("mod "),
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => {
+                trimmed.starts_with("import ")
+                    || trimmed.starts_with("export ")
+                    || line.contains("require(")
+            }
+            "py" => trimmed.starts_with("import ") || trimmed.starts_with("from "),
+            "go" => trimmed.starts_with("import ") || trimmed.starts_with('"'),
+            _ => trimmed.starts_with("#include "),
+        }
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, Vec::new());
+    };
+    let reader = std::io::BufReader::new(file);
+    let mut lines = 0usize;
+    let mut acc = String::new();
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        lines += 1;
+        if relevant(&line) {
+            acc.push_str(&line);
+            acc.push('\n');
+        }
+    }
+    (lines, extract_imports(path, &acc))
+}
+
 fn resolve_one(
     from_rel: &str,
     spec: &str,
@@ -355,17 +393,11 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Genome, String> {
         let Ok(meta) = std::fs::metadata(path) else {
             continue;
         };
-        let text = if meta.len() <= MAX_FILE_BYTES {
-            std::fs::read_to_string(path).unwrap_or_default()
+        let (lines, imports) = if meta.len() <= MAX_FILE_BYTES {
+            scan_file_streaming(path)
         } else {
-            String::new()
+            (0, Vec::new())
         };
-        let lines = if text.is_empty() {
-            0
-        } else {
-            text.lines().count()
-        };
-        let imports = extract_imports(path, &text);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let resolved: Vec<String> = imports
             .iter()

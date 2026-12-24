@@ -90,10 +90,23 @@ pub(crate) struct Browser {
     sounding: Vec<String>,
     save_queue: std::sync::mpsc::Sender<(PathBuf, Vec<Profile>, Vec<Annotation>)>,
     save_snapshot: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>>,
+    /// Live browser state retained per project (LRU, capped): switching
+    /// projects no longer destroys webviews/tabs, it stashes them here.
+    saved_projects: HashMap<String, SavedProject>,
+    project_lru: Vec<String>,
     focus: FocusHandle,
     _timer: Task<()>,
     _events: Vec<Subscription>,
 }
+/// Stashed live browser state for one project (see `set_project`).
+struct SavedProject {
+    profiles: Vec<Profile>,
+    profile: usize,
+    notes: Vec<Annotation>,
+    selected_note: Option<usize>,
+    pages: HashMap<String, Entity<page::Page>>,
+}
+
 struct Download {
     key: usize,
     path: PathBuf,
@@ -343,6 +356,8 @@ impl Browser {
             sounding: vec![],
             save_queue,
             save_snapshot: Default::default(),
+            saved_projects: HashMap::new(),
+            project_lru: Vec::new(),
             focus: cx.focus_handle(),
             _timer: timer,
             _events: events,
@@ -359,11 +374,32 @@ impl Browser {
         self.automation_generation += 1;
         self.chromium_starting = false;
         self.sending.clear();
-        self.cwd = cwd;
+        // Stash the outgoing project's live state (webviews included) so
+        // switching back restores it instead of rebuilding from disk.
+        let previous_cwd = std::mem::replace(&mut self.cwd, cwd.clone());
+        let previous = SavedProject {
+            profiles: std::mem::take(&mut self.profiles),
+            profile: self.profile,
+            notes: std::mem::take(&mut self.notes),
+            selected_note: self.selected_note.take(),
+            pages: std::mem::take(&mut self.pages),
+        };
+        self.saved_projects.insert(previous_cwd.clone(), previous);
+        self.project_lru.retain(|p| p != &previous_cwd);
+        self.project_lru.push(previous_cwd);
+        // Cap retained projects: evicted pages are destroyed, but their
+        // profiles already persisted via save() above.
+        while self.saved_projects.len() > 3 {
+            let Some(oldest) = self.project_lru.first().cloned() else {
+                break;
+            };
+            if oldest == cwd {
+                break;
+            }
+            self.project_lru.remove(0);
+            self.saved_projects.remove(&oldest);
+        }
         self.directory = browser::project_directory(&self.root, &self.cwd);
-        self.pages.clear();
-        self.profiles = vec![Profile::default()];
-        self.profile = 0;
         if let Some(page) = self.remote_page.take() {
             page.read(cx).stop_remote();
         }
@@ -372,13 +408,41 @@ impl Browser {
         self.chromium_targets.clear();
         self.chromium_selected = None;
         self.subscriptions.clear();
-        self.notes.clear();
-        self.selected_note = None;
         self.downloads.clear();
         self.bridge_task = None;
         self.bridge = None;
         self.lease = None;
-        self.load_project(cx);
+        if let Some(saved) = self.saved_projects.remove(&cwd) {
+            // Restore live state: profiles/notes/pages come back as they
+            // were; page event subscriptions are re-registered because
+            // set_project clears them above.
+            self.profiles = saved.profiles;
+            self.profile = saved.profile.min(self.profiles.len().saturating_sub(1));
+            self.notes = saved.notes;
+            self.selected_note = saved.selected_note;
+            self.pages = saved.pages;
+            let page_ids: Vec<String> = self.pages.keys().cloned().collect();
+            for id in page_ids {
+                let Some(page) = self.pages.get(&id).cloned() else {
+                    continue;
+                };
+                let event_id = id.clone();
+                let events = cx.subscribe(&page, move |this, _, event: &page::Event, cx| {
+                    this.page_event(&event_id, event, cx)
+                });
+                self.subscriptions.push(events);
+            }
+            self.loading = false;
+            self.load_failed = false;
+            self.pending_open.clear();
+            self.revision += 1;
+            self.ensure_page(cx);
+            self.sync_address(cx);
+        } else {
+            self.profiles = vec![Profile::default()];
+            self.profile = 0;
+            self.load_project(cx);
+        }
     }
     /// Keep transports and the owned engine live while a minimized pane hides
     /// its native host. Presentation never revokes an automation grant.
@@ -3057,6 +3121,46 @@ mod tests {
             .unwrap();
             crate::ui_test::capture(&mut cx, view.into(), name);
         }
+    }
+
+    #[gpui::test]
+    fn switching_projects_retains_browser_tabs(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-browser-retention-{}",
+            monocode_core::mono::new_id()
+        ));
+        let browser = cx.new(|cx| Browser::new("/fixture/project-a".into(), root.clone(), cx));
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| {
+            browser.new_tab("https://example.com/retained", cx);
+            assert_eq!(browser.profiles[browser.profile].tabs.len(), 2);
+            browser.set_project("/fixture/project-b".into(), cx);
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| {
+            assert_eq!(browser.cwd, "/fixture/project-b");
+            browser.set_project("/fixture/project-c".into(), cx);
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| {
+            browser.set_project("/fixture/project-d".into(), cx);
+        });
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| {
+            // A is still retained (cap is 3 saved projects): its tab
+            // comes back from memory, not just disk.
+            browser.set_project("/fixture/project-a".into(), cx);
+            let urls: Vec<&str> = browser.profiles[browser.profile]
+                .tabs
+                .iter()
+                .map(|t| t.url.as_str())
+                .collect();
+            assert!(
+                urls.iter().any(|u| u.contains("example.com/retained")),
+                "retained tabs: {urls:?}"
+            );
+            assert!(browser.saved_projects.contains_key("/fixture/project-b"));
+        });
     }
 
     #[gpui::test]
