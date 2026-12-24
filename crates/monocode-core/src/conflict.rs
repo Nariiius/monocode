@@ -9,7 +9,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Fingerprint {
     pub mtime_ms: i64,
@@ -17,16 +17,6 @@ pub struct Fingerprint {
     /// sha256 of head (first 64KiB) + tail (last 64KiB) + len.
     pub digest: String,
 }
-impl Default for Fingerprint {
-    fn default() -> Self {
-        Self {
-            mtime_ms: 0,
-            len: 0,
-            digest: String::new(),
-        }
-    }
-}
-
 const HEAD_TAIL: usize = 64 * 1024;
 const MAX_LOCATE_FILES: usize = 4_000;
 const MAX_LOCATE_DEPTH: usize = 5;
@@ -51,11 +41,9 @@ pub fn fingerprint_path(path: &Path) -> Option<Fingerprint> {
     let mut buf = vec![0u8; HEAD_TAIL];
     let head_len = file.read(&mut buf).unwrap_or(0);
     hasher.update(&buf[..head_len]);
-    if len > HEAD_TAIL as u64 {
-        if file.seek(SeekFrom::End(-(HEAD_TAIL as i64))).is_ok() {
-            let tail_len = file.read(&mut buf).unwrap_or(0);
-            hasher.update(&buf[..tail_len]);
-        }
+    if len > HEAD_TAIL as u64 && file.seek(SeekFrom::End(-(HEAD_TAIL as i64))).is_ok() {
+        let tail_len = file.read(&mut buf).unwrap_or(0);
+        hasher.update(&buf[..tail_len]);
     }
     Some(Fingerprint {
         mtime_ms,

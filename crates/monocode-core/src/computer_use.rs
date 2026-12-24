@@ -472,18 +472,16 @@ fn load_audit_chain(root: &Path) -> Vec<AuditEntry> {
             }
         }
     }
-    if broken_at.is_none() {
-        if verify_chain(&entries).is_err() {
-            broken_at = Some(
-                entries
-                    .iter()
-                    .position(|e| {
-                        let idx = entries.iter().position(|x| x.seq == e.seq).unwrap_or(0);
-                        verify_chain(&entries[..=idx]).is_err()
-                    })
-                    .unwrap_or(0),
-            );
-        }
+    if broken_at.is_none() && verify_chain(&entries).is_err() {
+        broken_at = Some(
+            entries
+                .iter()
+                .position(|e| {
+                    let idx = entries.iter().position(|x| x.seq == e.seq).unwrap_or(0);
+                    verify_chain(&entries[..=idx]).is_err()
+                })
+                .unwrap_or(0),
+        );
     }
     match broken_at {
         None => entries,
@@ -807,7 +805,6 @@ impl Controller {
             s.history.push("Stopped; automation grant revoked".into());
             drop(s);
             self.record_audit(&actor, "stop", "automation stopped; grant revoked", "ok");
-            return;
         }
     }
     pub fn enabled(&self) -> bool {

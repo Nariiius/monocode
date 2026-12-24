@@ -151,7 +151,7 @@ pub fn apply(root: &Path) -> Result<Vec<String>, String> {
                 let mut next = String::new();
                 next.push_str(&text[..start]);
                 next.push_str(&block);
-                next.push_str(&text[end..].trim_start_matches('\n'));
+                next.push_str(text[end..].trim_start_matches('\n'));
                 let _ = inner_start;
                 std::fs::write(&path, next).map_err(|e| e.to_string())?;
                 written.push(target.path.clone());
