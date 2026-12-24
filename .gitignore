@@ -58,3 +58,10 @@ Desktop.ini
 
 # Local document preview mockup
 /work/mono-document-preview.html
+
+# Local runtime state from dev runs (browser profiles, task boards, usage DBs)
+/browser/
+session-tasks/
+usage-history.sqlite
+usage-history.sqlite-*
+__pycache__/
