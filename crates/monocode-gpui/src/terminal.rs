@@ -95,6 +95,14 @@ impl Dimensions for GridSize {
 pub(crate) enum TerminalEvent {
     /// Title, foreground process or running state changed.
     Changed,
+    /// A lens-overlay file target was clicked: open `path` (relative to
+    /// `cwd` unless absolute) at `line`/`column` when known.
+    LensTarget {
+        cwd: String,
+        path: String,
+        line: Option<usize>,
+        column: Option<usize>,
+    },
 }
 
 /// Where the grid was painted, for mapping the pointer to cells.
@@ -540,8 +548,10 @@ impl Terminal {
                         })),
                 ),
         );
-        for entry in report.entries.iter().take(6) {
+        let cwd = self.cwd.clone();
+        for (index, entry) in report.entries.iter().take(6).enumerate() {
             let mut line = format!("[{}] {}", entry.kind.label(), entry.text);
+            let mut click: Option<(String, Option<usize>, Option<usize>)> = None;
             if let Some(target) = &entry.target {
                 if !matches!(
                     entry.kind,
@@ -549,8 +559,43 @@ impl Terminal {
                 ) {
                     line.push_str(&format!(" @ {target}"));
                 }
+                if entry.kind != monocode_core::lenses::LensKind::Url {
+                    let (path, location) = split_lens_target(target);
+                    if looks_like_file_path(&path) {
+                        let (line_no, column_no) = location
+                            .map(|(line, column)| (Some(line), Some(column)))
+                            .unwrap_or((None, None));
+                        click = Some((path, line_no, column_no));
+                    }
+                }
             }
-            column = column.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(line));
+            let row = div()
+                .text_size(px(11.))
+                .text_color(if click.is_some() {
+                    rgb(ACCENT)
+                } else {
+                    rgb(MUTED)
+                })
+                .child(line);
+            let row: gpui::AnyElement = match click {
+                Some((path, line_no, column_no)) => {
+                    let cwd = cwd.clone();
+                    row.id(format!("terminal-lens-entry-{index}"))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.lens_report = None;
+                            cx.emit(TerminalEvent::LensTarget {
+                                cwd: cwd.clone(),
+                                path: path.clone(),
+                                line: line_no,
+                                column: column_no,
+                            });
+                        }))
+                        .into_any_element()
+                }
+                None => row.into_any_element(),
+            };
+            column = column.child(row);
         }
         if report.entries.len() > 6 {
             column = column.child(
@@ -804,6 +849,36 @@ impl Drop for Terminal {
             }
         }
     }
+}
+
+/// Split a lens target like `src/main.rs:10:5` into path + (line, column).
+fn split_lens_target(target: &str) -> (String, Option<(usize, usize)>) {
+    let mut rest = target;
+    let mut segments: Vec<usize> = Vec::new();
+    while let Some((head, tail)) = rest.rsplit_once(':') {
+        if !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Ok(number) = tail.parse::<usize>() {
+                segments.push(number);
+                rest = head;
+                continue;
+            }
+        }
+        break;
+    }
+    segments.reverse();
+    let location = match segments.len() {
+        1 => Some((segments[0], 1)),
+        2 => Some((segments[0], segments[1])),
+        _ => None,
+    };
+    (rest.to_string(), location)
+}
+
+fn looks_like_file_path(path: &str) -> bool {
+    const EXTS: [&str; 10] = [
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".md", ".toml", ".json",
+    ];
+    !path.contains("://") && (path.contains('/') || EXTS.iter().any(|ext| path.ends_with(ext)))
 }
 
 impl Render for Terminal {
@@ -1588,6 +1663,25 @@ mod tests {
     }
     fn bytes(spec: &str) -> Option<Vec<u8>> {
         key_bytes(&key(spec), TermMode::empty())
+    }
+
+    #[test]
+    fn lens_target_splitting_extracts_path_line_column() {
+        assert_eq!(
+            split_lens_target("src/main.rs:10:5"),
+            ("src/main.rs".to_string(), Some((10, 5)))
+        );
+        assert_eq!(
+            split_lens_target("src/main.rs:10"),
+            ("src/main.rs".to_string(), Some((10, 1)))
+        );
+        assert_eq!(
+            split_lens_target("src/main.rs"),
+            ("src/main.rs".to_string(), None)
+        );
+        assert!(looks_like_file_path("src/main.rs"));
+        assert!(looks_like_file_path("notes.md"));
+        assert!(!looks_like_file_path("http://localhost:4173/"));
     }
 
     #[gpui::test]

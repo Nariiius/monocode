@@ -1627,9 +1627,90 @@ impl Store {
             .progress_handler(2000, Some(move || flag.load(Ordering::Acquire))))?;
         let result = (|| {
             let summaries = self.shared_sessions()?;
+            // Session prefilter: a true hit's first tokens must appear in
+            // the session's stored JSON (blocks_json for legacy sessions,
+            // mono_blocks for indexed ones), so sessions without them can
+            // skip the full load/project (the no-hit case previously
+            // scanned every transcript: ~2.1s on 426 sessions). Indexed
+            // sessions are always candidates (their blocks_json may be
+            // stale). Tokens JSON may escape (non-ASCII, quotes) disable
+            // the gate entirely, falling back to the full scan.
+            let raw_tokens: Vec<&str> = query.split_whitespace().take(2).collect();
+            let gate_tokens: Vec<String> = raw_tokens
+                .iter()
+                .filter(|token| {
+                    token.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+                })
+                .map(|token| {
+                    token
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_")
+                })
+                .collect();
+            let gateable = !gate_tokens.is_empty() && gate_tokens.len() == raw_tokens.len();
+            let mut legacy_matches: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            if gateable {
+                for escaped in &gate_tokens {
+                    let mut stmt = sql(self.conn.prepare(
+                        "SELECT id FROM sessions \
+                         WHERE blocks_json LIKE '%' || ?1 || '%' ESCAPE '\\'",
+                    ))?;
+                    let rows = sql(stmt.query_map([escaped], |row| row.get::<_, String>(0)))?;
+                    for row in rows {
+                        legacy_matches.insert(sql(row)?);
+                    }
+                }
+            }
+            let indexed_table = has_table(&self.conn, "mono_transcripts")?;
+            let mut indexed_stmt = if indexed_table {
+                Some(sql(self.conn.prepare(
+                    "SELECT EXISTS(SELECT 1 FROM mono_transcripts WHERE session_id=?1)",
+                ))?)
+            } else {
+                None
+            };
+            let candidates: std::collections::BTreeSet<i64> = if !gateable {
+                summaries.iter().map(|summary| summary.id).collect()
+            } else {
+                let mut set = std::collections::BTreeSet::new();
+                let ids = self
+                    .shared
+                    .as_ref()
+                    .map(|shared| shared.ids.borrow().clone());
+                for summary in &summaries {
+                    if summary.id < 0 {
+                        set.insert(summary.id);
+                        continue;
+                    }
+                    let original = ids.as_ref().and_then(|map| map.get(&summary.id).cloned());
+                    let Some(original) = original else {
+                        // Unmapped id: never exclude on a guess.
+                        set.insert(summary.id);
+                        continue;
+                    };
+                    if legacy_matches.contains(&original) {
+                        set.insert(summary.id);
+                        continue;
+                    }
+                    if let Some(stmt) = indexed_stmt.as_mut() {
+                        let indexed: bool = sql(stmt.query_row([&original], |row| row.get(0)))?;
+                        if indexed {
+                            set.insert(summary.id);
+                        }
+                    }
+                }
+                set
+            };
             let mut hits = Vec::new();
             let mut truncated = false;
-            'sessions: for summary in summaries.iter().filter(|s| !s.archived && s.has_messages) {
+            'sessions: for summary in summaries
+                .iter()
+                .filter(|s| !s.archived && s.has_messages && candidates.contains(&s.id))
+            {
                 if cancel.load(Ordering::Acquire) {
                     return Ok((Vec::new(), false));
                 }

@@ -901,6 +901,9 @@ pub(crate) struct Shell {
     viewport_width: f32,
     viewport_height: f32,
     observations: Vec<Subscription>,
+    /// A lens file target clicked in a terminal, opened on next render
+    /// (open_file_link needs the window, subscribe does not have one).
+    pending_lens_open: Option<(String, String, Option<(usize, usize)>)>,
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
     pub(crate) render_passes: usize,
@@ -1293,6 +1296,7 @@ impl Shell {
             live_mark: None,
             viewport_width: 1200.,
             viewport_height: 800.,
+            pending_lens_open: None,
             observations: vec![
                 git_observation,
                 git_changes,
@@ -3554,8 +3558,24 @@ impl Shell {
     }
     fn spawn_terminal(&mut self, cwd: String, cx: &mut Context<Self>) -> Entity<Terminal> {
         let terminal = cx.new(|cx| Terminal::new(cwd, cx));
-        self.observations
-            .push(cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify()));
+        self.observations.push(
+            cx.subscribe(&terminal, |this, _, event: &TerminalEvent, cx| {
+                if let TerminalEvent::LensTarget {
+                    cwd,
+                    path,
+                    line,
+                    column,
+                } = event
+                {
+                    this.pending_lens_open = Some((
+                        cwd.clone(),
+                        path.clone(),
+                        line.map(|line| (line, column.unwrap_or(1))),
+                    ));
+                }
+                cx.notify();
+            }),
+        );
         terminal
     }
     /// A restored dock reopens its tabs as fresh shells once it is shown.
@@ -9376,6 +9396,9 @@ impl Render for Shell {
         }
         if let Some(id) = self.pending_agent_session.take() {
             self.activate_session(id, window, cx);
+        }
+        if let Some((cwd, path, location)) = self.pending_lens_open.take() {
+            self.open_file_link(cwd, path, location, window, cx);
         }
         if self.workspace.active.is_some()
             && let Some(view) = self.pending_tool_open.take()
