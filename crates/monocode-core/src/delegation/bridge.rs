@@ -43,6 +43,7 @@ fn wait_for(action: &str) -> Duration {
     match action {
         // Editing workers may legitimately run for many minutes.
         "delegate_task" => Duration::from_secs(1800),
+        "steer_task" => Duration::from_secs(30),
         _ => Duration::from_secs(600),
     }
 }
@@ -144,7 +145,8 @@ impl Server {
     }
 }
 
-pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?}  (model is pinned; never silently changed)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)\nNever print the inherited delegation credentials.\n";
+pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?}  (model is pinned; never silently changed)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)
+steer_task {call_id?,text}  (send a follow-up message to a running delegate worker; call_id from its delegate_task result context, or omit when exactly one is running)\nNever print the inherited delegation credentials.\n";
 
 fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
     let endpoint = std::env::var("MONOCODE_DELEGATE_ENDPOINT")
@@ -362,6 +364,15 @@ pub fn mcp_stdio() -> Result<(), String> {
                         "timeout_secs":{"type":"integer","minimum":10,"maximum":1800},
                     }),
                     &["provider", "model", "request"],
+                ),
+                tool(
+                    "steer_task",
+                    "Send a follow-up message to a running delegated worker (it is applied at the worker's next step; text-only workers may only see it afterwards). Use the call_id returned with the delegation, or omit it when exactly one delegation is running.",
+                    json!({
+                        "call_id":{"type":"string","description":"The running delegate_task call id to steer"},
+                        "text":{"type":"string","description":"Follow-up instructions for the worker"},
+                    }),
+                    &["text"],
                 ),
                 tool(
                     "verify_changes",

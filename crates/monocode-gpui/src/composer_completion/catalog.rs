@@ -292,6 +292,11 @@ fn complete_commands(
             "Visualize",
             "Create an inline visual of this topic or a specific request",
         ),
+        (
+            "export",
+            "Export conversation",
+            "Save a redacted Markdown + JSON copy under .monocode/exports/",
+        ),
     ]
     .into_iter()
     .enumerate()

@@ -4,13 +4,13 @@ pub(crate) mod catalog;
 use crate::{
     conversation::git_actions::GitAction,
     input,
-    popover::{Anchor, AnchorSlot, Side, popover},
+    popover::{popover, Anchor, AnchorSlot, Side},
     theme::*,
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, Focusable, KeyBinding, ListSizingBehavior, MouseButton,
-    Role, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions,
-    div, prelude::*, px, uniform_list,
+    actions, div, prelude::*, px, uniform_list, App, Context, Entity, EventEmitter, Focusable,
+    KeyBinding, ListSizingBehavior, MouseButton, Role, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window,
 };
 use monocode_core::{
     composer::{self, Token, Trigger},
@@ -19,8 +19,8 @@ use monocode_core::{
 };
 use std::{
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -156,6 +156,7 @@ impl Completion {
                 "/stage",
                 "/commit",
                 "/visualize",
+                "/export",
             ]
             .map(str::to_owned)
             .into_iter()
@@ -234,6 +235,7 @@ impl Completion {
             "/stage",
             "/commit",
             "/visualize",
+            "/export",
         ]
         .map(str::to_owned)
         .into_iter()
@@ -613,6 +615,7 @@ impl Completion {
                     "/stage",
                     "/commit",
                     "/visualize",
+                    "/export",
                 ]
                 .map(str::to_owned)
                 .into_iter()
@@ -1028,8 +1031,8 @@ impl Render for Completion {
 mod tests {
     use super::*;
     use gpui::{
-        ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext, WindowHandle,
-        point,
+        point, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext,
+        WindowHandle,
     };
     fn window(cx: &mut TestAppContext) -> WindowHandle<Completion> {
         let window = cx.update(|cx| {
@@ -1163,6 +1166,7 @@ mod tests {
                         "/stage",
                         "/commit",
                         "/visualize",
+                        "/export",
                         "/alpha",
                         "/zebra",
                     ]
@@ -1316,10 +1320,9 @@ mod tests {
                 view.open_mcp(cx);
                 view.pick(0, window, cx);
                 assert_eq!(view.input.read(cx).content, "@mcp/docs ");
-                assert!(
-                    view.prepare_prompt("Use @mcp/docs.")
-                        .starts_with("MCP context: Use the configured server ")
-                );
+                assert!(view
+                    .prepare_prompt("Use @mcp/docs.")
+                    .starts_with("MCP context: Use the configured server "));
                 assert_eq!(
                     view.prepare_prompt("Use @mcp/docs-extra"),
                     "Use @mcp/docs-extra"

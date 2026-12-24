@@ -13,6 +13,7 @@ pub(super) enum LocalCommand<'a> {
     Btw(&'a str),
     Compact,
     Retry,
+    Export,
 }
 
 impl Conversation {
@@ -49,6 +50,9 @@ impl Conversation {
         }
         if let Some(question) = monocode_core::composer::consume_command(text, "btw") {
             return Some(LocalCommand::Btw(question));
+        }
+        if text.eq_ignore_ascii_case("/export") {
+            return Some(LocalCommand::Export);
         }
         text.eq_ignore_ascii_case("/compact")
             .then_some(LocalCommand::Compact)
@@ -100,6 +104,7 @@ impl Conversation {
             }
             LocalCommand::Retry => self.retry_last_turn(cx),
             LocalCommand::Compact => self.compact_context(cx),
+            LocalCommand::Export => self.export_conversation(cx),
         }
         true
     }
@@ -422,14 +427,12 @@ mod tests {
                 view.handle_local_command(cx);
                 assert!(!view.busy);
                 assert_eq!(view.input.read(cx).content, "/retry");
-                assert!(
-                    !view
-                        .transcript
-                        .read(cx)
-                        .source_rows()
-                        .iter()
-                        .any(|row| row.text.starts_with("Continue the last user request"))
-                );
+                assert!(!view
+                    .transcript
+                    .read(cx)
+                    .source_rows()
+                    .iter()
+                    .any(|row| row.text.starts_with("Continue the last user request")));
             })
             .unwrap();
     }

@@ -25,6 +25,8 @@ pub(super) struct State {
     sides: HashMap<String, Arc<AtomicBool>>,
     pub(super) delegate_server: Option<monocode_core::delegation::bridge::Server>,
     pub(super) delegates: HashMap<String, Arc<AtomicBool>>,
+    pub(super) delegate_controls:
+        HashMap<String, std::sync::mpsc::Sender<monocode_core::agent::Control>>,
     pub(super) file_claims: monocode_core::delegation::Claims,
 }
 

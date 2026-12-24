@@ -50,23 +50,21 @@ impl Conversation {
             match delegation::bridge::Server::start() {
                 Ok((server, calls)) => {
                     self.room.delegate_server = Some(server);
-                    cx.spawn(async move |this, cx| {
-                        loop {
-                            while let Ok(call) = calls.try_recv() {
-                                if this
-                                    .update(cx, |this, cx| this.delegate_call(call, cx))
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                    cx.spawn(async move |this, cx| loop {
+                        while let Ok(call) = calls.try_recv() {
+                            if this
+                                .update(cx, |this, cx| this.delegate_call(call, cx))
+                                .is_err()
+                            {
+                                return;
                             }
-                            if this.update(cx, |_, _| ()).is_err() {
-                                break;
-                            }
-                            cx.background_executor()
-                                .timer(Duration::from_millis(100))
-                                .await;
                         }
+                        if this.update(cx, |_, _| ()).is_err() {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
                     })
                     .detach();
                 }
@@ -171,6 +169,7 @@ impl Conversation {
             return;
         }
         match call.action.as_str() {
+            "steer_task" => self.delegate_steer(call, cx),
             "verify_changes" => self.delegate_verify(call, cx),
             "delegate_task" => self.delegate_run(call, false, cx),
             "review_changes" => self.delegate_run(call, true, cx),
@@ -180,6 +179,67 @@ impl Conversation {
                     .send(Err("Unknown delegation action; run delegate help".into()));
             }
         }
+    }
+
+    fn delegate_steer(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
+        let result: Result<String, String> = (|| {
+            let text = call.input["text"]
+                .as_str()
+                .filter(|t| !t.trim().is_empty())
+                .ok_or("steer_task requires text")?
+                .to_string();
+            let requested = call.input["call_id"].as_str().map(str::to_string);
+            let target = match requested {
+                Some(id) => Some(id),
+                None if self.room.delegate_controls.len() == 1 => {
+                    self.room.delegate_controls.keys().next().cloned()
+                }
+                None => None,
+            };
+            let target = target.ok_or_else(|| {
+                format!(
+                    "No unique running delegation to steer (running: {}); pass call_id",
+                    self.room
+                        .delegate_controls
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            let sender = self
+                .room
+                .delegate_controls
+                .get(&target)
+                .ok_or_else(|| format!("Delegation {target} is not running"))?;
+            let message = monocode_core::follow_up::Message {
+                id: monocode_core::mono::new_id(),
+                text,
+                steer: true,
+                ..Default::default()
+            };
+            sender
+                .send(monocode_core::agent::Control {
+                    id: message.id.clone(),
+                    decision: monocode_core::agent::Decision::Steer(message),
+                })
+                .map_err(|_| format!("Delegation {target} stopped before the steer arrived"))?;
+            Ok(target)
+        })();
+        match result {
+            Ok(target) => {
+                self.status = format!("Steered delegation {target}");
+                let _ = call.reply.send(Ok(json!({
+                    "outcome": "steered",
+                    "call_id": target,
+                    "delivery": "control channel; the worker applies it at its next step (text-only workers may only see it afterwards)",
+                })));
+            }
+            Err(error) => {
+                let _ = call.reply.send(Err(error));
+            }
+        }
+        cx.notify();
     }
 
     fn delegate_verify(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
@@ -310,6 +370,8 @@ impl Conversation {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.room.delegates.insert(id.clone(), cancel.clone());
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        self.room.delegate_controls.insert(id.clone(), control_tx);
         self.status = format!(
             "{} {} ({})…",
             if review {
@@ -324,7 +386,8 @@ impl Conversation {
         let v = validated.clone();
         cx.background_executor()
             .spawn(async move {
-                let result = run_delegation(&v, review, request, cwd, cancel, &call);
+                let result =
+                    run_delegation(&v, review, request, cwd, cancel, Some(control_rx), &call);
                 let (status, _) = match &result {
                     Ok(value) => (
                         format!(
@@ -374,6 +437,7 @@ impl Conversation {
                     let DelegateUpdate::Done { id, owner, status } = update;
                     {
                         this.room.delegates.remove(&id);
+                        this.room.delegate_controls.remove(&id);
                         this.room.file_claims.release_owner(&owner);
                         this.status = status;
                     }
@@ -450,6 +514,60 @@ impl Conversation {
         out
     }
 
+    /// `/export`: write a redacted Markdown + JSON copy of this conversation
+    /// under `<cwd>/.monocode/exports/` and report the path in the status line.
+    pub(super) fn export_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            return;
+        }
+        let rows = self.transcript.read(cx).source_rows().to_vec();
+        if rows.is_empty() {
+            self.status = "Nothing to export yet.".into();
+            cx.notify();
+            return;
+        }
+        let title = self.summary.title.clone();
+        let provider = self.summary.provider.clone();
+        let model = self.model.clone();
+        let session_id = self.summary.id;
+        let cwd = self.execution_cwd().to_owned();
+        let work = cx.background_executor().spawn(async move {
+            let dir = std::path::Path::new(&cwd).join(".monocode").join("exports");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let stamp = monocode_core::time::now_ms();
+            let stem = format!("conversation-{session_id}-{stamp}");
+            let markdown =
+                monocode_core::export::session_markdown(&title, &provider, model.as_deref(), &rows);
+            let bundle = monocode_core::export::session_bundle(
+                &title,
+                &provider,
+                model.as_deref(),
+                Some(session_id),
+                &rows,
+            );
+            let md_path = dir.join(format!("{stem}.md"));
+            let json_path = dir.join(format!("{stem}.json"));
+            std::fs::write(&md_path, &markdown).map_err(|e| e.to_string())?;
+            std::fs::write(
+                &json_path,
+                serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>((md_path, json_path))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = match result {
+                    Ok((md, _json)) => format!("Exported to {}", md.display()),
+                    Err(error) => format!("Export failed: {error}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn cancel_delegates(&mut self) {
         for cancel in self.room.delegates.values() {
             cancel.store(true, Ordering::Relaxed);
@@ -466,6 +584,7 @@ fn run_delegation(
     request: Option<provider::Request>,
     cwd: std::path::PathBuf,
     cancel: Arc<AtomicBool>,
+    controls: Option<std::sync::mpsc::Receiver<monocode_core::agent::Control>>,
     call: &delegation::bridge::Call,
 ) -> Result<serde_json::Value, String> {
     let mut run_cwd = cwd.clone();
@@ -526,7 +645,7 @@ fn run_delegation(
 
     let mut answer = String::new();
     let mut tools_seen = 0u64;
-    let result = provider::run(request, cancel.clone(), |events| {
+    let result = provider::run_with_controls(request, cancel.clone(), controls, |events| {
         for event in events {
             match event {
                 Event::Text(text) => {
