@@ -389,6 +389,12 @@ impl AuditEntry {
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// On-disk audit rotation: past this many entries the file is rewritten
+/// as a checkpoint entry plus the retained tail (re-chained), bounding
+/// startup verification cost. In-memory retention stays at 1000.
+const AUDIT_FILE_MAX_ENTRIES: usize = 10_000;
+const AUDIT_RETAIN_ENTRIES: usize = 1_000;
+
 fn sha2_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(text.as_bytes()))
@@ -434,8 +440,21 @@ fn append_audit_line(path: &Path, entry: &AuditEntry) {
 }
 
 fn verify_chain(entries: &[AuditEntry]) -> Result<(), String> {
+    verify_chain_mode(entries, false)
+}
+
+/// Windowed verify for the in-memory tail: the first retained entry's
+/// prev_hash anchors the window (older entries were rotated/trimmed).
+fn verify_chain_window(entries: &[AuditEntry]) -> Result<(), String> {
+    verify_chain_mode(entries, true)
+}
+
+fn verify_chain_mode(entries: &[AuditEntry], anchor_first: bool) -> Result<(), String> {
     let mut prev = GENESIS_HASH.to_string();
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
+        if index == 0 && (anchor_first || entry.action == "checkpoint") {
+            prev = entry.prev_hash.clone();
+        }
         if entry.prev_hash != prev {
             return Err(format!(
                 "audit chain broken at seq {}: prev_hash mismatch",
@@ -450,6 +469,83 @@ fn verify_chain(entries: &[AuditEntry]) -> Result<(), String> {
         }
         prev = entry.hash.clone();
     }
+    Ok(())
+}
+
+/// Rewrite an oversized audit file as [checkpoint] + re-chained retained
+/// tail. The checkpoint records the dropped count and anchors prev_hash
+/// to the dropped tail's last hash; retained entries keep their seq and
+/// content with linkage recomputed from the checkpoint forward.
+fn rotate_audit_if_needed(path: &Path, entries: Vec<AuditEntry>) -> Vec<AuditEntry> {
+    if entries.len() <= AUDIT_FILE_MAX_ENTRIES {
+        return entries;
+    }
+    let Some(tail) = entries.last() else {
+        return entries;
+    };
+    let tail_hash = tail.hash.clone();
+    let tail_seq = tail.seq;
+    let retained_from = entries.len() - AUDIT_RETAIN_ENTRIES;
+    let first_retained_seq = entries[retained_from].seq;
+    let mut checkpoint = AuditEntry {
+        seq: first_retained_seq.saturating_sub(1),
+        at_ms: crate::time::now_ms() as i64,
+        actor: "system".into(),
+        action: "checkpoint".into(),
+        summary: format!(
+            "rotation checkpoint: dropped {} entries up to seq {tail_seq}; tail hash anchored",
+            entries.len() - AUDIT_RETAIN_ENTRIES
+        ),
+        outcome: "rotated".into(),
+        prev_hash: tail_hash,
+        hash: String::new(),
+    };
+    checkpoint.hash = checkpoint.computed_hash();
+    let mut rotated: Vec<AuditEntry> = Vec::with_capacity(AUDIT_RETAIN_ENTRIES + 1);
+    let mut prev = checkpoint.hash.clone();
+    for mut entry in entries.into_iter().skip(retained_from) {
+        entry.prev_hash = prev;
+        entry.hash = entry.computed_hash();
+        prev = entry.hash.clone();
+        rotated.push(entry);
+    }
+    let mut full: Vec<AuditEntry> = Vec::with_capacity(rotated.len() + 1);
+    full.push(checkpoint);
+    full.append(&mut rotated);
+    if write_audit_file(path, &full).is_err() {
+        return full;
+    }
+    full
+}
+
+fn write_audit_file(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut tmp = path.to_path_buf();
+    tmp.set_extension("jsonl.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+        for entry in entries {
+            let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+            writeln!(file, "{line}").map_err(|e| e.to_string())?;
+        }
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -484,7 +580,7 @@ fn load_audit_chain(root: &Path) -> Vec<AuditEntry> {
         );
     }
     match broken_at {
-        None => entries,
+        None => rotate_audit_if_needed(&path, entries),
         Some(valid) => {
             let stamp = crate::time::now_ms();
             let quarantined = path.with_extension(format!("jsonl.broken-{stamp}"));
@@ -612,6 +708,14 @@ impl Controller {
         Ok(stdout)
     }
     pub fn new(root: PathBuf) -> Arc<Self> {
+        // An empty/`.` root (e.g. an in-memory store's data dir) would
+        // scatter audit/workflow files into the process cwd; use an
+        // ephemeral temp root instead.
+        let root = if root.as_os_str().is_empty() || root == Path::new(".") {
+            std::env::temp_dir().join("monocode-computer-use-ephemeral")
+        } else {
+            root
+        };
         let audit = load_audit_chain(&root);
         Arc::new(Self {
             root,
@@ -680,7 +784,7 @@ impl Controller {
     /// Walk the in-memory chain recomputing hashes; Ok(count) when intact.
     pub fn verify_audit(&self) -> Result<usize, String> {
         let entries = self.audit_entries();
-        verify_chain(&entries).map(|()| entries.len())
+        verify_chain_window(&entries).map(|()| entries.len())
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -2127,6 +2231,66 @@ mod tests {
         assert!(replay_window(&target, &[unrelated]).is_err());
         assert!(replay_window(&target, &[restarted.clone(), restarted]).is_err());
     }
+    #[test]
+    fn audit_rotation_bounds_file_and_preserves_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = audit_file(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut prev = GENESIS_HASH.to_string();
+        let mut text = String::new();
+        for seq in 1..=(AUDIT_FILE_MAX_ENTRIES as u64 + 5) {
+            let mut entry = AuditEntry {
+                seq,
+                at_ms: seq as i64,
+                actor: "tester".into(),
+                action: "act".into(),
+                summary: format!("s{seq}"),
+                outcome: "ok".into(),
+                prev_hash: prev.clone(),
+                hash: String::new(),
+            };
+            entry.hash = entry.computed_hash();
+            prev = entry.hash.clone();
+            text.push_str(&serde_json::to_string(&entry).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        let controller = Controller::new(dir.path().to_path_buf());
+        let entries = controller.audit_entries();
+        assert_eq!(entries.len(), AUDIT_RETAIN_ENTRIES + 1);
+        assert_eq!(entries[0].action, "checkpoint");
+        assert!(
+            controller.verify_audit().is_ok(),
+            "{:?}",
+            controller.verify_audit()
+        );
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(file_text.lines().count(), AUDIT_RETAIN_ENTRIES + 1);
+        let before = entries.last().unwrap().seq;
+        controller.stop();
+        let after = controller.audit_entries();
+        assert_eq!(after.last().unwrap().seq, before + 1);
+        assert!(controller.verify_audit().is_ok());
+    }
+
+    #[test]
+    fn verify_audit_survives_in_memory_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::new(dir.path().to_path_buf());
+        for _ in 0..1005 {
+            controller.record_audit("tester", "act", "s", "ok");
+        }
+        assert_eq!(controller.audit_entries().len(), 1000);
+        assert_eq!(controller.verify_audit().unwrap(), 1000);
+    }
+
+    #[test]
+    fn empty_root_uses_ephemeral_temp_dir() {
+        let controller = Controller::new(PathBuf::from("."));
+        assert_ne!(controller.root(), Path::new("."));
+        assert!(controller.root().starts_with(std::env::temp_dir()));
+    }
+
     #[test]
     fn audit_chain_records_grants_actions_and_verifies() {
         let dir = tempfile::tempdir().unwrap();
