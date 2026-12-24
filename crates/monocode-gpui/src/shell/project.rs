@@ -4,8 +4,8 @@
 //! plan marks safe_to_remove (clean + fully merged), one explicit click
 //! each. Dev servers spawn only from an explicit Run click.
 use gpui::{
-    div, px, App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled,
+    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, div, px,
 };
 use monocode_core::{devserver::Recipe, worktree_cleanup::WorktreeReport};
 use std::{path::PathBuf, process::Child, time::Duration};

@@ -4,13 +4,13 @@ pub(crate) mod catalog;
 use crate::{
     conversation::git_actions::GitAction,
     input,
-    popover::{popover, Anchor, AnchorSlot, Side},
+    popover::{Anchor, AnchorSlot, Side, popover},
     theme::*,
 };
 use gpui::{
-    actions, div, prelude::*, px, uniform_list, App, Context, Entity, EventEmitter, Focusable,
-    KeyBinding, ListSizingBehavior, MouseButton, Role, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window,
+    App, Context, Entity, EventEmitter, Focusable, KeyBinding, ListSizingBehavior, MouseButton,
+    Role, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions,
+    div, prelude::*, px, uniform_list,
 };
 use monocode_core::{
     composer::{self, Token, Trigger},
@@ -19,8 +19,8 @@ use monocode_core::{
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1031,8 +1031,8 @@ impl Render for Completion {
 mod tests {
     use super::*;
     use gpui::{
-        point, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext,
-        WindowHandle,
+        ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext, WindowHandle,
+        point,
     };
     fn window(cx: &mut TestAppContext) -> WindowHandle<Completion> {
         let window = cx.update(|cx| {
@@ -1320,9 +1320,10 @@ mod tests {
                 view.open_mcp(cx);
                 view.pick(0, window, cx);
                 assert_eq!(view.input.read(cx).content, "@mcp/docs ");
-                assert!(view
-                    .prepare_prompt("Use @mcp/docs.")
-                    .starts_with("MCP context: Use the configured server "));
+                assert!(
+                    view.prepare_prompt("Use @mcp/docs.")
+                        .starts_with("MCP context: Use the configured server ")
+                );
                 assert_eq!(
                     view.prepare_prompt("Use @mcp/docs-extra"),
                     "Use @mcp/docs-extra"

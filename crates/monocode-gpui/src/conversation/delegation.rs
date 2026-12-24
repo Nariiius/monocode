@@ -50,21 +50,23 @@ impl Conversation {
             match delegation::bridge::Server::start() {
                 Ok((server, calls)) => {
                     self.room.delegate_server = Some(server);
-                    cx.spawn(async move |this, cx| loop {
-                        while let Ok(call) = calls.try_recv() {
-                            if this
-                                .update(cx, |this, cx| this.delegate_call(call, cx))
-                                .is_err()
-                            {
-                                return;
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            while let Ok(call) = calls.try_recv() {
+                                if this
+                                    .update(cx, |this, cx| this.delegate_call(call, cx))
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
+                            if this.update(cx, |_, _| ()).is_err() {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(100))
+                                .await;
                         }
-                        if this.update(cx, |_, _| ()).is_err() {
-                            break;
-                        }
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await;
                     })
                     .detach();
                 }

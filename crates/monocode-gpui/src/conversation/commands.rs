@@ -427,12 +427,14 @@ mod tests {
                 view.handle_local_command(cx);
                 assert!(!view.busy);
                 assert_eq!(view.input.read(cx).content, "/retry");
-                assert!(!view
-                    .transcript
-                    .read(cx)
-                    .source_rows()
-                    .iter()
-                    .any(|row| row.text.starts_with("Continue the last user request")));
+                assert!(
+                    !view
+                        .transcript
+                        .read(cx)
+                        .source_rows()
+                        .iter()
+                        .any(|row| row.text.starts_with("Continue the last user request"))
+                );
             })
             .unwrap();
     }
