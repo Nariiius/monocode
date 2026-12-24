@@ -33,6 +33,7 @@ enum State {
         reports: Vec<WorktreeReport>,
         recipes: Vec<Recipe>,
         presets: Vec<monocode_core::presets::Preset>,
+        memory: Vec<(String, String, String)>,
         server: Option<ServerState>,
         notice: Option<String>,
     },
@@ -112,6 +113,30 @@ impl ProjectView {
             self.save_backlog(cx);
         }
         cx.notify();
+    }
+
+    fn sync_memory(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { monocode_core::memory_sync::apply(&PathBuf::from(&root)) });
+        let root_again = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let State::Ready { notice, .. } = &mut this.state {
+                    *notice = Some(match result {
+                        Ok(written) if written.is_empty() => {
+                            "Memory already in sync (or conflicts).".into()
+                        }
+                        Ok(written) => format!("Memory synced: {}", written.join(", ")),
+                        Err(error) => error,
+                    });
+                }
+                this.refresh(root_again, None, cx);
+            });
+        })
+        .detach();
     }
 
     fn run_next_backlog(&mut self, cx: &mut Context<Self>) {
@@ -242,7 +267,13 @@ impl ProjectView {
             let backlog_path = path.join(".monocode").join("backlog.json");
             let backlog = BacklogQueue::load(&backlog_path, 1);
             let presets = monocode_core::presets::load(&path);
-            Ok::<_, String>((reports, recipes, backlog, presets))
+            let memory_plan = monocode_core::memory_sync::plan(&path);
+            let memory = memory_plan
+                .targets
+                .iter()
+                .map(|t| (t.path.clone(), t.label.clone(), t.action.id().to_string()))
+                .collect::<Vec<_>>();
+            Ok::<_, String>((reports, recipes, backlog, presets, memory))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -251,12 +282,13 @@ impl ProjectView {
                     return;
                 }
                 this.state = match result {
-                    Ok((reports, recipes, backlog, presets)) => {
+                    Ok((reports, recipes, backlog, presets, memory)) => {
                         this.backlog = backlog;
                         State::Ready {
                             reports,
                             recipes,
                             presets,
+                            memory,
                             server: None,
                             notice: None,
                         }
@@ -438,6 +470,7 @@ impl Render for ProjectView {
                 reports,
                 recipes,
                 presets,
+                memory,
                 server,
                 notice,
             } => {
@@ -535,6 +568,22 @@ impl Render for ProjectView {
                     ));
                     list = list.child(row);
                 }
+                list = list.child(section("Project memory (.monocode/memory.md)"));
+                for (path, label, action) in memory {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .child(format!("{path} — {action} · {label}")),
+                    );
+                }
+                list = list.child(action_button(
+                    "project-memory-sync".into(),
+                    "Sync memory files",
+                    cx,
+                    move |this, cx| this.sync_memory(cx),
+                ));
                 list = list.child(section("Delegation presets"));
                 for preset in presets {
                     list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(

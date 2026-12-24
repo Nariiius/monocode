@@ -67,6 +67,7 @@ pub mod search;
 
 pub mod cli;
 pub mod mcp;
+pub mod memory_sync;
 
 pub mod worktree_cleanup;
 pub mod worktree_management;
