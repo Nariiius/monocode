@@ -690,6 +690,7 @@ fn chrome_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(move || id.to_string())
         .role(Role::Button)
         .aria_label(label)
         .group("chrome-button")

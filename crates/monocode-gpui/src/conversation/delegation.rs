@@ -1112,7 +1112,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn delegate_args_parse_provider_model_task_and_presets() {
         let v = parse_delegate_args("codex gpt-6-luna reply exactly DELEGATE_OK", false).unwrap();
         assert_eq!(v["provider"], "codex");

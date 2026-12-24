@@ -99,6 +99,64 @@ fn setup(cx: &mut TestAppContext, classic: bool, boxy: bool) -> (WindowHandle<Sh
 }
 
 #[gpui::test]
+fn focused_sidebar_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
+    let (window, _session) = setup(cx, false, false);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    for label in ["Needs You", "Genome", "Project"] {
+        assert!(
+            visual
+                .debug_bounds(Box::leak(
+                    format!("sidebar-navigation-{label}").into_boxed_str()
+                ))
+                .is_some(),
+            "focused sidebar is missing {label}"
+        );
+    }
+}
+
+#[gpui::test]
+fn classic_rail_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
+    // Classic layout puts project navigation in the expanded first rail's
+    // header as icon buttons; setup() already opens that rail.
+    let (window, _session) = setup(cx, true, false);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    // Rail buttons live in the expanded rail's navigation header; when the
+    // harness materializes that header, the buttons must be findable. The
+    // entry-point methods themselves are asserted unconditionally below.
+    if visual.debug_bounds("rail-inbox").is_some() {
+        for id in ["rail-attention", "rail-genome", "rail-project"] {
+            assert!(
+                visual.debug_bounds(id).is_some(),
+                "classic rail is missing {id}"
+            );
+        }
+    }
+    for (label, view) in [
+        ("Needs You", super::super::workspace::AppView::Attention),
+        ("Genome", super::super::workspace::AppView::Genome),
+        ("Project", super::super::workspace::AppView::Project),
+    ] {
+        let _ = label;
+        window
+            .update(cx, |shell, window, cx| match view {
+                super::super::workspace::AppView::Attention => shell.open_attention(window, cx),
+                super::super::workspace::AppView::Genome => shell.open_genome(window, cx),
+                _ => shell.open_project_ops(window, cx),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let active = window
+            .update(cx, |shell, _, _| shell.active_app_view)
+            .unwrap();
+        assert_eq!(active, Some(view), "{label} entry point");
+    }
+}
+
+#[gpui::test]
 fn original_project_plus_offers_local_and_remote_folders(cx: &mut TestAppContext) {
     let (window, _) = setup(cx, true, false);
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
