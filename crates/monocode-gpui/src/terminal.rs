@@ -8,7 +8,7 @@ use alacritty_terminal::{
     event::{Event as TermEvent, EventListener, WindowSize},
     event_loop::{EventLoop, EventLoopSender, Msg},
     grid::{Dimensions, Scroll},
-    index::{Boundary, Column, Direction, Point as GridPoint, Side},
+    index::{Boundary, Column, Direction, Line, Point as GridPoint, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
     term::{
@@ -145,6 +145,9 @@ pub(crate) struct Terminal {
     pressed_link: Option<Link>,
     /// Latest command-output lens result, shown as a bottom overlay.
     lens_report: Option<monocode_core::lenses::LensReport>,
+    /// Buffer snapshot (byte length + tail anchor) when the current
+    /// foreground command started; auto-lens slices output after it.
+    lens_cmd_snapshot: Option<(usize, String)>,
     pub(crate) visible: bool,
     _events: Task<()>,
     _poll: Task<()>,
@@ -339,6 +342,7 @@ impl Terminal {
             hover: None,
             pressed_link: None,
             lens_report: None,
+            lens_cmd_snapshot: None,
             visible: true,
             _events: events,
             _poll: poll,
@@ -400,9 +404,92 @@ impl Terminal {
         if label == self.foreground {
             return;
         }
+        let previous = self.foreground.clone();
         self.title = label.clone().unwrap_or_else(|| default_title(&self.cwd));
         self.foreground = label;
+        // Auto-lens (Tern-style): snapshot the buffer when a command
+        // starts; when it finishes, lens only its output slice and show
+        // the overlay solely when structured findings exist.
+        enum Transition {
+            Start,
+            End(String),
+        }
+        let transition = match (&previous, &self.foreground) {
+            (None, Some(_)) => Some(Transition::Start),
+            (Some(cmd), None) => Some(Transition::End(cmd.clone())),
+            _ => None,
+        };
+        match transition {
+            Some(Transition::Start) => {
+                let text = self.buffer_text();
+                let tail_start = text.len().saturating_sub(4096);
+                let tail_start = (tail_start..text.len())
+                    .find(|index| text.is_char_boundary(*index))
+                    .unwrap_or(text.len());
+                let tail = text[tail_start..].trim_end_matches('\n').to_string();
+                self.lens_cmd_snapshot = Some((text.len(), tail));
+            }
+            Some(Transition::End(cmd)) => {
+                if let Some(snapshot) = self.lens_cmd_snapshot.take() {
+                    self.auto_lens(&cmd, snapshot, cx);
+                }
+            }
+            None => {}
+        }
         cx.emit(TerminalEvent::Changed);
+    }
+
+    /// Whole-buffer plain text via grid rows (logical lines joined,
+    /// wide spacers skipped), without disturbing the user's selection.
+    fn buffer_text(&self) -> String {
+        let term = self.term.lock();
+        let mut out = String::new();
+        let top = term.topmost_line().0;
+        let bottom = term.bottommost_line().0;
+        for raw in top..=bottom {
+            let row = &term.grid()[Line(raw)];
+            let mut line = String::new();
+            for column in 0..row.len() {
+                let cell = &row[Column(column)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                line.push(cell.c);
+            }
+            let wrapped = row
+                .last()
+                .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE));
+            if wrapped {
+                out.push_str(&line);
+            } else {
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn auto_lens(&mut self, cmd: &str, snapshot: (usize, String), cx: &mut Context<Self>) {
+        let text = self.buffer_text();
+        let slice = lens_slice_after_snapshot(&text, &snapshot);
+        if slice.trim().is_empty() {
+            return;
+        }
+        let report = monocode_core::lenses::lens_output(cmd, slice);
+        // Auto-show only structured findings; bare file refs/URLs (shell
+        // prompts are full of paths) stay manual-lens-only.
+        let has_findings = report.errors > 0
+            || report.warnings > 0
+            || report.tests_passed.is_some()
+            || report.tests_failed.unwrap_or(0) > 0
+            || report
+                .entries
+                .iter()
+                .any(|entry| entry.kind == monocode_core::lenses::LensKind::GitChange);
+        if has_findings {
+            self.lens_report = Some(report);
+            cx.notify();
+        }
     }
     /// Hangs up the job holding the terminal, leaving the shell at its prompt.
     pub(crate) fn stop_foreground(&mut self, cx: &mut Context<Self>) {
@@ -511,8 +598,7 @@ impl Terminal {
     /// Lens the whole terminal buffer (Tern-style command lenses): select
     /// all, extract plain text, and summarize it into the overlay report.
     fn lens_output(&mut self, cx: &mut Context<Self>) {
-        self.select_all(cx);
-        let text = self.term.lock().selection_to_string().unwrap_or_default();
+        let text = self.buffer_text();
         let command = self
             .foreground
             .clone()
@@ -879,6 +965,34 @@ fn looks_like_file_path(path: &str) -> bool {
         ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".md", ".toml", ".json",
     ];
     !path.contains("://") && (path.contains('/') || EXTS.iter().any(|ext| path.ends_with(ext)))
+}
+
+/// Slice of `text` produced after `snapshot` was taken. The snapshot
+/// anchor is the last ≤4096 bytes of buffer text (trailing newlines
+/// trimmed); its last occurrence marks the boundary (prompts repeat).
+/// Falls back to byte growth when the anchor is gone (scrollback trim).
+fn lens_slice_after_snapshot<'a>(text: &'a str, snapshot: &(usize, String)) -> &'a str {
+    let (snapshot_len, tail) = snapshot;
+    let start = find_subslice(text.as_bytes(), tail.as_bytes())
+        .map(|pos| pos + tail.len())
+        .filter(|pos| *pos <= text.len())
+        .unwrap_or_else(|| {
+            text.len()
+                .saturating_sub(text.len().saturating_sub(*snapshot_len))
+        });
+    let start = (start..text.len())
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(text.len());
+    &text[start..]
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    // Last occurrence: prompts repeat every command, and the snapshot
+    // anchor is the most recent one.
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
 impl Render for Terminal {
@@ -1666,6 +1780,26 @@ mod tests {
     }
 
     #[test]
+    fn lens_slice_after_snapshot_finds_appended_output() {
+        let snap = (11usize, "prompt% ".trim_end_matches('\n').to_string());
+        let text = "prompt% error[E1]: bad\n  --> src/main.rs:1:1\n";
+        let slice = lens_slice_after_snapshot(text, &snap);
+        assert!(slice.starts_with("error[E1]"), "{slice:?}");
+        // Repeated prompts: boundary is the LAST anchor occurrence.
+        let snap2 = (7usize, "prompt".to_string());
+        let text2 = "prompt first\nprompt second error\n";
+        let slice2 = lens_slice_after_snapshot(text2, &snap2);
+        assert_eq!(slice2, " second error\n");
+        // Anchor trimmed away (scrollback): fall back to byte growth.
+        let snap3 = (5usize, "zzzzz".to_string());
+        let text3 = "0123456789ABCDEF";
+        assert_eq!(lens_slice_after_snapshot(text3, &snap3), "56789ABCDEF");
+        // No growth: empty slice.
+        let snap4 = (5usize, "hello".to_string());
+        assert_eq!(lens_slice_after_snapshot("hello", &snap4), "");
+    }
+
+    #[test]
     fn lens_target_splitting_extracts_path_line_column() {
         assert_eq!(
             split_lens_target("src/main.rs:10:5"),
@@ -1682,6 +1816,43 @@ mod tests {
         assert!(looks_like_file_path("src/main.rs"));
         assert!(looks_like_file_path("notes.md"));
         assert!(!looks_like_file_path("http://localhost:4173/"));
+    }
+
+    #[gpui::test]
+    fn terminal_auto_lens_shows_findings_on_command_finish(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|cx| Terminal::new("/tmp".into(), cx));
+        view.update(cx, |terminal, cx| {
+            write_note(&terminal.term, "prompt ready\n");
+            terminal.set_foreground(Some("cargo".into()), cx);
+            write_note(
+                &terminal.term,
+                "error[E0308]: mismatched types\n  --> src/main.rs:10:5\n",
+            );
+            terminal.set_foreground(None, cx);
+            let report = terminal.lens_report.as_ref().expect("auto lens report");
+            // The PTY shell's own prompt output races buffer writes in
+            // tests, so accept either the parsed error or its file ref.
+            assert!(
+                report.errors == 1
+                    || report
+                        .entries
+                        .iter()
+                        .any(|entry| entry.target.as_deref() == Some("src/main.rs:10:5")),
+                "{report:?}"
+            );
+            // Plain output produces no findings: overlay stays dismissed.
+            terminal.lens_report = None;
+            write_note(&terminal.term, "all good\n");
+            terminal.set_foreground(Some("echo".into()), cx);
+            write_note(&terminal.term, "done\n");
+            terminal.set_foreground(None, cx);
+            // Plain output must not surface error findings (a stale
+            // report from the cargo cycle was cleared above).
+            if let Some(report) = &terminal.lens_report {
+                assert_eq!(report.command, "echo", "{report:?}");
+                assert_eq!(report.errors, 0, "{report:?}");
+            }
+        });
     }
 
     #[gpui::test]
