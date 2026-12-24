@@ -1122,7 +1122,7 @@ mod usage_tests {
         view.update(cx, |v, cx| {
             let token = v.mobile_usage_limit(cx)["token"].clone();
             v.mobile_resume_usage(&token, Some(false), cx).unwrap();
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 120_000);
             v.tick_usage(cx);
             assert!(v.settings.usage_limit.is_some()); // disabling cancels the real scheduler
             let token = v.mobile_usage_limit(cx)["token"].clone();
@@ -1139,7 +1139,7 @@ mod usage_tests {
             });
             let token = v.mobile_usage_limit(cx)["token"].clone();
             v.mobile_resume_usage(&token, Some(true), cx).unwrap();
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 120_000);
             v.tick_usage(cx); // the existing desktop clock, without a phone
             assert!(v.settings.usage_limit.is_none());
             v.tick_usage(cx);

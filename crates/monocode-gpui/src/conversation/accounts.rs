@@ -883,7 +883,7 @@ mod tests {
             .detach();
         });
         view.update(cx, |v, cx| {
-            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 31_000);
+            v.settings.usage_limit.as_mut().unwrap().resets_at = Some(usage::now_ms() - 120_000);
             v.tick_usage(cx);
             assert!(v.settings.usage_limit.is_some());
             v.settings.usage_limit.as_mut().unwrap().resume_at_reset = true;

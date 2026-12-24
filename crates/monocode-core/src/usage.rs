@@ -173,12 +173,15 @@ impl Limit {
                 resume_at_reset: false,
             })
     }
+    /// Wake uses the resilience planner's deterministic jitter (15-60s past
+    /// the reported reset, seeded by the reset itself) instead of a fixed
+    /// offset, so a fleet of threads cannot stampede a provider at reset.
+    pub fn resume_wake_at(&self) -> Option<i64> {
+        self.resets_at
+            .map(|at| crate::resilience::wake_at_ms(at, &format!("limit:{at}")))
+    }
     pub fn resume_due(&self, now: i64, busy: bool) -> bool {
-        !busy
-            && self.resume_at_reset
-            && self
-                .resets_at
-                .is_some_and(|at| now >= at.saturating_add(30_000))
+        !busy && self.resume_at_reset && self.resume_wake_at().is_some_and(|wake| now >= wake)
     }
 }
 #[derive(Clone, Debug)]
@@ -664,11 +667,13 @@ mod tests {
             resets_at: Some(200_000),
             resume_at_reset: false,
         };
-        assert!(!limit.resume_due(230_000, false));
+        assert!(!limit.resume_due(300_000, false));
         limit.resume_at_reset = true;
-        assert!(!limit.resume_due(229_999, false));
-        assert!(!limit.resume_due(230_000, true));
-        assert!(limit.resume_due(230_000, false));
+        let wake = limit.resume_wake_at().unwrap();
+        assert!((215_000..260_000).contains(&wake), "jittered wake {wake}");
+        assert!(!limit.resume_due(wake - 1, false));
+        assert!(!limit.resume_due(wake, true));
+        assert!(limit.resume_due(wake, false));
         assert!(Limit::from_error("usage_limit_reached").is_some());
         assert!(Limit::from_error("insufficient_quota").is_some());
         assert!(Limit::from_error("rate_limit").is_some());
