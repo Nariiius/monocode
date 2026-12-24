@@ -112,7 +112,7 @@ fn collect(root: &Path, opts: &ScanOptions, out: &mut Vec<PathBuf>, truncated: &
             }
         }
         // Breadth-first-ish: process queued dirs after current for determinism.
-        dirs.sort();
+        // (Dirs were pushed in sorted-name order, so no re-sort needed.)
         stack.extend(dirs.drain(..).rev());
     }
 }
@@ -234,11 +234,16 @@ fn scan_file_streaming(path: &Path) -> (usize, Vec<String>) {
     let Ok(file) = std::fs::File::open(path) else {
         return (0, Vec::new());
     };
-    let reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut lines = 0usize;
     let mut acc = String::new();
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         lines += 1;
         if relevant(&line) {
             acc.push_str(&line);
@@ -374,6 +379,76 @@ fn co_changes(root: &Path, commits: usize) -> Vec<CoChange> {
     pairs
 }
 
+fn scan_one(path: &Path, rel_path: &str, file_set: &BTreeSet<String>) -> Option<FileNode> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (lines, imports) = if meta.len() <= MAX_FILE_BYTES {
+        scan_file_streaming(path)
+    } else {
+        (0, Vec::new())
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let resolved: Vec<String> = imports
+        .iter()
+        .filter_map(|spec| resolve_one(rel_path, spec, ext, file_set))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Some(FileNode {
+        path: rel_path.to_string(),
+        lines,
+        imports,
+        resolved,
+        importers: 0,
+    })
+}
+
+/// Scan all files, using scoped worker threads for large trees. Results
+/// merge back in index order, so output is identical to sequential scan.
+fn scan_files_parallel(
+    paths: &[PathBuf],
+    rel_paths: &[String],
+    file_set: &BTreeSet<String>,
+) -> Vec<FileNode> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    if paths.len() < 64 || workers <= 1 {
+        return paths
+            .iter()
+            .zip(rel_paths.iter())
+            .filter_map(|(path, rel_path)| scan_one(path, rel_path, file_set))
+            .collect();
+    }
+    let chunk = paths.len().div_ceil(workers);
+    let mut indexed: Vec<(usize, FileNode)> = Vec::with_capacity(paths.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (index, (path_chunk, rel_chunk)) in
+            paths.chunks(chunk).zip(rel_paths.chunks(chunk)).enumerate()
+        {
+            let start = index * chunk;
+            handles.push(scope.spawn(move || {
+                path_chunk
+                    .iter()
+                    .zip(rel_chunk.iter())
+                    .enumerate()
+                    .filter_map(|(offset, (path, rel_path))| {
+                        scan_one(path, rel_path, file_set).map(|node| (start + offset, node))
+                    })
+                    .collect::<Vec<(usize, FileNode)>>()
+            }));
+        }
+        for handle in handles {
+            if let Ok(mut part) = handle.join() {
+                indexed.append(&mut part);
+            }
+        }
+    });
+    indexed.sort_by_key(|(index, _)| *index);
+    indexed.into_iter().map(|(_, node)| node).collect()
+}
+
 /// Scan `root` into a genome map. Read-only; bounded by `opts`.
 pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Genome, String> {
     if !root.is_dir() {
@@ -388,31 +463,7 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Genome, String> {
     paths.sort();
     let rel_paths: Vec<String> = paths.iter().map(|p| rel(root, p)).collect();
     let file_set: BTreeSet<String> = rel_paths.iter().cloned().collect();
-    let mut files: Vec<FileNode> = Vec::with_capacity(paths.len());
-    for (path, rel_path) in paths.iter().zip(rel_paths.iter()) {
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        let (lines, imports) = if meta.len() <= MAX_FILE_BYTES {
-            scan_file_streaming(path)
-        } else {
-            (0, Vec::new())
-        };
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let resolved: Vec<String> = imports
-            .iter()
-            .filter_map(|spec| resolve_one(rel_path, spec, ext, &file_set))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        files.push(FileNode {
-            path: rel_path.clone(),
-            lines,
-            imports,
-            resolved,
-            importers: 0,
-        });
-    }
+    let mut files: Vec<FileNode> = scan_files_parallel(&paths, &rel_paths, &file_set);
     let mut importer_counts: HashMap<String, usize> = HashMap::new();
     for f in &files {
         for target in &f.resolved {
@@ -646,6 +697,48 @@ mod tests {
         assert_eq!(util.importers, 2);
         let hubs = g.hubs(5);
         assert_eq!(hubs[0].path, "src/util.rs");
+    }
+
+    #[test]
+    fn parallel_scan_matches_sequential_results() {
+        // >= 64 files exercises the scoped-thread path; results must be
+        // complete, path-ordered, and resolve cross-imports correctly.
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(root.path().join("src")).expect("src dir");
+        for i in 0..80 {
+            let body = if i + 1 < 80 {
+                format!("use crate::module_{};\n", i + 1)
+            } else {
+                String::new()
+            };
+            std::fs::write(root.path().join("src").join(format!("module_{i}.rs")), body)
+                .expect("write fixture");
+        }
+        let genome = scan(
+            root.path(),
+            &ScanOptions {
+                max_files: 500,
+                git_history_commits: 0,
+            },
+        )
+        .expect("scan");
+        assert_eq!(genome.files.len(), 80);
+        let paths: Vec<&str> = genome.files.iter().map(|f| f.path.as_str()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted, "parallel results merge back in path order");
+        let first = genome
+            .files
+            .iter()
+            .find(|f| f.path == "src/module_0.rs")
+            .expect("module_0");
+        assert_eq!(first.resolved, ["src/module_1.rs"]);
+        let hub = genome
+            .files
+            .iter()
+            .find(|f| f.path == "src/module_79.rs")
+            .expect("module_79");
+        assert_eq!(hub.importers, 1);
     }
 
     #[test]
