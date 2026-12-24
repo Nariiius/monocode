@@ -5,7 +5,7 @@ use crate::resilience::{FailureClass, ResumePlan};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BacklogTask {
     pub id: String,
@@ -16,17 +16,6 @@ pub struct BacklogTask {
     pub model: Option<String>,
     /// Higher runs sooner; ties keep enqueue order.
     pub priority: i32,
-}
-impl Default for BacklogTask {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            title: String::new(),
-            provider: String::new(),
-            model: None,
-            priority: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

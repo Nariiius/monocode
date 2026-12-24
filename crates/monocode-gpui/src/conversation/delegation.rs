@@ -719,6 +719,7 @@ impl Conversation {
 /// Background worker: runs the provider, collects its answer, attaches the
 /// deterministic receipt, and (for reviews) folds the verdict. Runs entirely
 /// off the UI thread; `call.reply` unblocks the lead's MCP tool call.
+#[allow(clippy::too_many_arguments)]
 fn run_delegation(
     v: &delegation::Validated,
     review: bool,
