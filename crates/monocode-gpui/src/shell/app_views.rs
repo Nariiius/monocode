@@ -955,7 +955,7 @@ impl Shell {
         let items: Vec<monocode_core::resilience::AttentionItem> = self
             .sessions
             .values()
-            .flat_map(|conv| conv.read(cx).attention_items())
+            .flat_map(|conv| conv.read(cx).attention_items(cx))
             .collect();
         if let Some(view) = &self.attention {
             view.update(cx, |view, cx| view.refresh(items, cx));

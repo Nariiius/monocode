@@ -16,6 +16,7 @@ use serde_json::json;
 use std::{collections::HashMap, time::Duration};
 
 enum DelegateUpdate {
+    Progress(String),
     Done {
         id: String,
         owner: String,
@@ -390,8 +391,16 @@ impl Conversation {
         let v = validated.clone();
         cx.background_executor()
             .spawn(async move {
-                let result =
-                    run_delegation(&v, review, request, cwd, cancel, Some(control_rx), &call);
+                let result = run_delegation(
+                    &v,
+                    review,
+                    request,
+                    cwd,
+                    cancel,
+                    Some(control_rx),
+                    Some(send.clone()),
+                    &call,
+                );
                 let (status, _) = match &result {
                     Ok(value) => (
                         format!(
@@ -440,36 +449,40 @@ impl Conversation {
             while let Ok(update) = receive.recv().await {
                 let done = matches!(update, DelegateUpdate::Done { .. });
                 let _ = this.update(cx, |this, cx| {
-                    let DelegateUpdate::Done {
-                        id,
-                        owner,
-                        status,
-                        failed,
-                    } = update;
-                    {
-                        this.room.delegates.remove(&id);
-                        this.room.delegate_controls.remove(&id);
-                        this.room.file_claims.release_owner(&owner);
-                        this.room.delegate_outcomes.push_back(
-                            monocode_core::resilience::AttentionItem {
-                                id: format!("delegate:{id}"),
-                                kind: if failed {
-                                    monocode_core::resilience::AttentionKind::Failed
-                                } else {
-                                    monocode_core::resilience::AttentionKind::Finished
-                                },
-                                session_id: this.summary.id,
-                                provider: this.summary.provider.clone(),
-                                title: status.clone(),
-                                detail: format!("delegate {id}"),
-                                created_ms: monocode_core::time::now_ms() as i64,
-                                read: false,
-                            },
-                        );
-                        while this.room.delegate_outcomes.len() > 20 {
-                            this.room.delegate_outcomes.pop_front();
+                    match update {
+                        DelegateUpdate::Progress(text) => {
+                            this.status = text;
                         }
-                        this.status = status;
+                        DelegateUpdate::Done {
+                            id,
+                            owner,
+                            status,
+                            failed,
+                        } => {
+                            this.room.delegates.remove(&id);
+                            this.room.delegate_controls.remove(&id);
+                            this.room.file_claims.release_owner(&owner);
+                            this.room.delegate_outcomes.push_back(
+                                monocode_core::resilience::AttentionItem {
+                                    id: format!("delegate:{id}"),
+                                    kind: if failed {
+                                        monocode_core::resilience::AttentionKind::Failed
+                                    } else {
+                                        monocode_core::resilience::AttentionKind::Finished
+                                    },
+                                    session_id: this.summary.id,
+                                    provider: this.summary.provider.clone(),
+                                    title: status.clone(),
+                                    detail: format!("delegate {id}"),
+                                    created_ms: monocode_core::time::now_ms() as i64,
+                                    read: false,
+                                },
+                            );
+                            while this.room.delegate_outcomes.len() > 20 {
+                                this.room.delegate_outcomes.pop_front();
+                            }
+                            this.status = status;
+                        }
                     }
                     cx.notify();
                 });
@@ -498,10 +511,16 @@ impl Conversation {
             .collect()
     }
 
-    pub(crate) fn attention_items(&self) -> Vec<monocode_core::resilience::AttentionItem> {
+    pub(crate) fn attention_items(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<monocode_core::resilience::AttentionItem> {
         use monocode_core::resilience::{AttentionItem, AttentionKind};
         let mut out = Vec::new();
         let now = monocode_core::time::now_ms() as i64;
+        fn snippet(text: &str) -> String {
+            text.chars().take(140).collect()
+        }
         let base = |id: String, kind: AttentionKind, title: String, detail: String| AttentionItem {
             id,
             kind,
@@ -542,6 +561,55 @@ impl Conversation {
             ));
         }
         out.extend(self.room.delegate_outcomes.iter().cloned());
+        // Failed last turn, classified (FR-030/031): hard stops are labelled
+        // as never-auto-retry, rate limits point at their reset wake.
+        if !self.busy && self.has_interrupted_turn(cx) {
+            let rows = self.transcript.read(cx).source_rows();
+            let start = rows
+                .iter()
+                .rposition(|row| row.first && row.is_prompt())
+                .unwrap_or(0);
+            if let Some((index, row)) = rows
+                .iter()
+                .enumerate()
+                .skip(start)
+                .find(|(_, row)| row.role == "error")
+            {
+                let class = monocode_core::resilience::classify_failure(&row.text);
+                let detail = match &class {
+                    monocode_core::resilience::FailureClass::HardStop { message, .. } => {
+                        format!(
+                            "Will not auto-retry (restriction/auth): {}",
+                            snippet(message)
+                        )
+                    }
+                    monocode_core::resilience::FailureClass::RateLimited { .. } => {
+                        let plan = monocode_core::resilience::plan_resume(
+                            &class,
+                            self.summary.id,
+                            &self.summary.provider,
+                            1,
+                            now,
+                        );
+                        match plan.wake_at_ms {
+                            Some(wake) => {
+                                format!("Rate-limited; resume-at-reset wake at {wake} if armed.")
+                            }
+                            None => "Rate-limited.".to_string(),
+                        }
+                    }
+                    other => {
+                        format!("Transient/unknown failure: {}", snippet(other.message()))
+                    }
+                };
+                out.push(base(
+                    format!("failed:{}:{index}", self.summary.id),
+                    AttentionKind::Failed,
+                    "Last turn failed".into(),
+                    detail,
+                ));
+            }
+        }
         out
     }
 
@@ -616,6 +684,7 @@ fn run_delegation(
     cwd: std::path::PathBuf,
     cancel: Arc<AtomicBool>,
     controls: Option<std::sync::mpsc::Receiver<monocode_core::agent::Control>>,
+    progress: Option<async_channel::Sender<DelegateUpdate>>,
     call: &delegation::bridge::Call,
 ) -> Result<serde_json::Value, String> {
     let mut run_cwd = cwd.clone();
@@ -684,6 +753,22 @@ fn run_delegation(
                         return Err("Delegated worker reply exceeded its size limit".into());
                     }
                     answer.push_str(&text);
+                    if let Some(progress) = &progress {
+                        let tail: String = answer
+                            .chars()
+                            .rev()
+                            .take(100)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        let _ = progress.try_send(DelegateUpdate::Progress(format!(
+                            "{} ({})… {}",
+                            v.kind.label(),
+                            v.model,
+                            tail.replace('\n', " ")
+                        )));
+                    }
                 }
                 Event::Tool(_) => {
                     tools_seen += 1;
