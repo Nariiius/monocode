@@ -75,7 +75,15 @@ fn parse(output: &str) -> Result<Snapshot, FetchError> {
         )
         .to_lowercase();
         return Err(
-            if [
+            if text.contains("eligibility check failed")
+                || text.contains("not eligible for antigravity")
+            {
+                FetchError::unavailable(if text.contains("verify your account") {
+                    "Google requires account verification. Run agy in Terminal and follow its verification prompt, then refresh Limits."
+                } else {
+                    "Google’s eligibility check blocked this account. Run agy in Terminal to review the account prompt, then refresh Limits."
+                })
+            } else if [
                 "not logged in",
                 "log in",
                 "sign in",
@@ -87,7 +95,7 @@ fn parse(output: &str) -> Result<Snapshot, FetchError> {
                 FetchError::unavailable("Sign in with agy, then refresh usage.")
             } else {
                 FetchError::failed(
-                    "This Antigravity CLI did not report usage limits. Update agy and refresh.",
+                    "Antigravity did not return live quota. Run /usage in agy to check this account.",
                 )
             },
         );
@@ -239,6 +247,28 @@ mod tests {
         assert!(!old.unavailable);
         assert!(parse("not json").is_err());
         assert!(parse(r#"{"command":{"data":{"groups":[]}}}"#).is_err());
+    }
+
+    #[test]
+    fn eligibility_error_explains_verification_without_exposing_the_cli_output() {
+        let output = json!({
+            "status": "ERROR",
+            "response": "",
+            "error": "Eligibility check failed: Your current account is not eligible for Antigravity. Try signing in with another personal Google account. Please verify your account in the browser to continue: https://example.test/private-verification",
+        });
+        let error = parse(&output.to_string()).unwrap_err();
+        assert!(error.unavailable);
+        assert_eq!(
+            error.message,
+            "Google requires account verification. Run agy in Terminal and follow its verification prompt, then refresh Limits."
+        );
+
+        let rejected = parse(
+            r#"{"status":"ERROR","error":"Your current account is not eligible for Antigravity."}"#,
+        )
+        .unwrap_err();
+        assert!(rejected.unavailable);
+        assert!(rejected.message.contains("eligibility check"));
     }
 
     #[test]

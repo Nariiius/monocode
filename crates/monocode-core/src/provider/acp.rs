@@ -4,23 +4,27 @@
 use super::*;
 use std::collections::VecDeque;
 
-/// A dropped transport during a prompt is worth replaying, but only a few
-/// times and only while the turn has produced nothing the user can see.
-const PROMPT_RETRIES: u32 = 3;
+/// A dropped transport during a prompt is worth replaying. Mobile paths often
+/// stay down longer than a couple of seconds, so the budget covers that flap
+/// without turning a dead network into an instant failure.
+pub(super) const PROMPT_RETRIES: u32 = 4;
 /// Each attempt replays the whole history and can take tens of seconds to
 /// reach the first byte, so retries spread out instead of hammering the same
 /// degraded path at a fixed interval.
-const PROMPT_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
-const PROMPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(20);
+const PROMPT_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
+const PROMPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
-fn prompt_retry_delay(retries: u32) -> Duration {
+pub(super) fn prompt_retry_delay(retries: u32) -> Duration {
     let doublings = retries.saturating_sub(1).min(8);
     (PROMPT_RETRY_BASE_DELAY * 2u32.pow(doublings)).min(PROMPT_RETRY_MAX_DELAY)
 }
 
-/// Wording ACP providers use for a transport that went away. Auth, quota and
-/// model errors must keep reaching the user unchanged.
-fn transient_connection(detail: &str) -> bool {
+/// Wording providers use for a transport that went away. Auth, quota, model
+/// and certificate errors must keep reaching the user unchanged.
+pub(in crate::provider) fn transient_connection(detail: &str) -> bool {
+    if certificate_failure(detail) {
+        return false;
+    }
     let detail = detail.to_lowercase();
     [
         "interrupted",
@@ -29,6 +33,9 @@ fn transient_connection(detail: &str) -> bool {
         "reconnect",
         "econnreset",
         "econnrefused",
+        "econnaborted",
+        "etimedout",
+        "eproto",
         "network",
         "socket",
         "broken pipe",
@@ -36,9 +43,89 @@ fn transient_connection(detail: &str) -> bool {
         "timeout",
         "stream closed",
         "unexpected end",
+        "handshake",
+        "tls",
+        "error sending request",
+        "incomplete response",
+        "incomplete message",
+        "try again in a moment",
     ]
     .iter()
     .any(|marker| detail.contains(marker))
+}
+
+pub(super) fn certificate_failure(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    [
+        "certificate verify failed",
+        "certificate has expired",
+        "certificate is not yet valid",
+        "invalid peer certificate",
+        "unknownissuer",
+        "self-signed certificate",
+        "unable to verify the first certificate",
+        "unable to get local issuer certificate",
+        "err_tls_cert_",
+        "cert_has_expired",
+        "unable_to_verify_leaf_signature",
+        "unable_to_get_issuer_cert",
+        "self_signed_cert",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+}
+
+pub(super) fn cursor_certificate_error(detail: &str) -> String {
+    format!(
+        "Cursor: {detail}. Configure a trusted CA through NODE_EXTRA_CA_CERTS if your network uses TLS inspection."
+    )
+}
+
+fn cursor_transport_failure(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    !certificate_failure(&detail)
+        && [
+            "econnreset",
+            "econnrefused",
+            "etimedout",
+            "epipe",
+            "enotfound",
+            "eai_again",
+            "err_http2_",
+            "nghttp2_",
+            "err_tls_handshake_timeout",
+            "tls handshake timeout",
+            "socket hang up",
+            "socket closed",
+            "stream closed",
+            "stream disconnected",
+            "connection lost",
+            "connection reset",
+            "eproto",
+            "tls handshake",
+            "error sending request",
+            "network connection was lost",
+            "unexpected eof",
+            "before secure tls connection was established",
+        ]
+        .iter()
+        .any(|marker| detail.contains(marker))
+}
+
+/// Cursor ACP sends failures as a standalone assistant delta and then replies
+/// with end_turn. Match its framed error, preserving ordinary assistant prose.
+fn cursor_stream_failure(text: &str) -> Option<&str> {
+    let detail = text.strip_prefix("\n\nError: ")?.trim_end();
+    let framed = [
+        "RetriableError:",
+        "NonRetriableError:",
+        "ConnectError:",
+        "Error:",
+        "TypeError:",
+    ]
+    .iter()
+    .any(|prefix| detail.starts_with(prefix));
+    (framed && (cursor_transport_failure(detail) || certificate_failure(detail))).then_some(detail)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -87,11 +174,13 @@ pub(super) struct State {
     retries: u32,
     retry_at: Option<Instant>,
     /// Whether this turn already streamed text, reasoning or a tool call.
-    turn_output: bool,
+    pub(super) turn_output: bool,
     agy_usage: serde_json::Map<String, Value>,
     /// The pending retry continues a turn that already showed output, so it
     /// sends a short follow-up instead of replaying the original prompt.
     continue_turn: bool,
+    cursor_stream_error: Option<String>,
+    pub(super) cursor_reconnect: bool,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
@@ -99,6 +188,14 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
     match request.kind {
         Kind::Kiro => {
             command.args(["acp", "--agent-engine=v3", "--auth-method=cli"]);
+            // Kiro's AWS client gives up after a few attempts. A mobile path
+            // needs a longer adaptive budget before the turn is reported dead.
+            if std::env::var_os("AWS_RETRY_MODE").is_none() {
+                command.env("AWS_RETRY_MODE", "adaptive");
+            }
+            if std::env::var_os("AWS_MAX_ATTEMPTS").is_none() {
+                command.env("AWS_MAX_ATTEMPTS", "10");
+            }
         }
         Kind::Antigravity => {
             if super::is_agy_cli(&request.binary) {
@@ -164,6 +261,12 @@ impl Protocol {
         ) {
             list.push(room);
         }
+        if let (Some(list), Some(delegate)) = (
+            servers.as_array_mut(),
+            crate::delegation::bridge::acp_server(&settings.environment),
+        ) {
+            list.push(delegate);
+        }
         servers
     }
     pub(super) fn acp_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -215,11 +318,12 @@ impl Protocol {
         {
             self.acp.deadline = None;
             let method = self.acp.pending_method;
-            self.acp_failure(
-                &json!({"message":format!("{method} timed out")}),
-                true,
-                stdin,
-            )?;
+            let detail = self
+                .acp
+                .cursor_stream_error
+                .take()
+                .unwrap_or_else(|| format!("{method} timed out"));
+            self.acp_failure(&json!({"message":detail}), true, stdin)?;
         }
         if self.acp.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.acp.retry_at = None;
@@ -249,6 +353,14 @@ impl Protocol {
         .then_some(self.acp.session.as_str())
     }
 
+    pub(super) fn cursor_interrupted_session(&self) -> Option<&str> {
+        (!self.acp.session.is_empty()).then_some(self.acp.session.as_str())
+    }
+
+    pub(super) fn cursor_pending_stream_error(&self) -> Option<&str> {
+        self.acp.cursor_stream_error.as_deref()
+    }
+
     fn acp_send(
         &mut self,
         stage: Stage,
@@ -270,7 +382,11 @@ impl Protocol {
             }
         } else {
             match (self.request.kind, stage) {
-                (Kind::Cursor, _) => None,
+                (Kind::Cursor, Stage::Initialize) => Some(15),
+                (Kind::Cursor, Stage::Authenticate) => Some(120),
+                (Kind::Cursor, Stage::Configure) => Some(20),
+                // Cursor's tool and approval flow can legitimately be quiet.
+                (Kind::Cursor, Stage::Prompt) => None,
                 (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Initialize) => Some(12),
                 (Kind::Hermes | Kind::Devin, Stage::Initialize) => Some(20),
                 (Kind::Grok, Stage::Authenticate) => Some(15),
@@ -305,6 +421,8 @@ impl Protocol {
         self.acp.turn_output = false;
         self.acp.agy_usage.clear();
         self.acp.continue_turn = false;
+        self.acp.cursor_stream_error = None;
+        self.acp.cursor_reconnect = false;
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
@@ -426,6 +544,15 @@ impl Protocol {
                     "default"
                 } else {
                     match settings.access {
+                        AccessMode::Auto
+                            if agy
+                                && setup["modes"]["availableModes"].as_array().is_some_and(
+                                    |modes| modes.iter().any(|m| m["id"] == "auto"),
+                                ) =>
+                        {
+                            "auto"
+                        }
+                        AccessMode::Auto if agy => "accept-edits",
                         AccessMode::FullAccess if agy => "accept-edits",
                         AccessMode::FullAccess => "yolo",
                         AccessMode::AutoAcceptEdits if agy => "accept-edits",
@@ -494,6 +621,40 @@ impl Protocol {
                 let (model, spent) = super::devin::model_value(setup, model, settings);
                 self.acp.spent_effort = spent;
                 model
+            } else if kind == Kind::Antigravity {
+                let (base, legacy_effort) = crate::catalog::gemini_effort_variant(model)
+                    .map(|(base, effort)| (base, Some(effort)))
+                    .unwrap_or((model.as_str(), None));
+                let effort = settings.effort.as_deref().or(legacy_effort);
+                let mut ids = Vec::new();
+                fn collect(value: &Value, ids: &mut Vec<String>) {
+                    if let Some(rows) = value.as_array() {
+                        for row in rows {
+                            if let Some(id) = row
+                                .as_str()
+                                .or_else(|| row["modelId"].as_str())
+                                .or_else(|| row["value"].as_str())
+                            {
+                                ids.push(id.into());
+                            }
+                            collect(&row["options"], ids);
+                        }
+                    }
+                }
+                collect(&setup["models"]["availableModels"], &mut ids);
+                for option in &config {
+                    if option["id"] == "model" || option["category"] == "model" {
+                        collect(&option["options"], &mut ids);
+                    }
+                }
+                let variant = effort.map(|effort| format!("{base}-{effort}"));
+                if ids.iter().any(|id| id == base) {
+                    base.into()
+                } else if let Some(variant) = variant.filter(|v| ids.contains(v)) {
+                    variant
+                } else {
+                    model.clone()
+                }
             } else {
                 model.clone()
             }
@@ -539,7 +700,7 @@ impl Protocol {
                     "session/set_config_option",
                     json!({"sessionId":self.acp.session,"configId":"model","value":model}),
                 ));
-            } else if matches!(kind, Kind::Antigravity | Kind::Devin) {
+            } else if kind == Kind::Devin {
                 // These servers only accept config options they advertised.
             } else {
                 self.acp.options.push_back((
@@ -565,10 +726,17 @@ impl Protocol {
                 .into(),
             );
         }
-        if let Some(effort) = &settings.effort {
+        let effort = settings.effort.as_deref().or_else(|| {
+            (kind == Kind::Antigravity)
+                .then_some(self.request.model.as_deref())
+                .flatten()
+                .and_then(crate::catalog::gemini_effort_variant)
+                .map(|(_, effort)| effort)
+        });
+        if let Some(effort) = effort {
             selected
                 .entry("effort".into())
-                .or_insert_with(|| effort.clone());
+                .or_insert_with(|| effort.to_owned());
         }
         selected
             .entry("fast".into())
@@ -617,13 +785,11 @@ impl Protocol {
                             json!({"sessionId":self.acp.session,"configId":"thought_level","value":value}),
                         ));
                     }
-                } else if kind == Kind::Kiro && id == "thinking" {
-                    if resolved.insert("thinking") {
-                        self.acp.options.push_back((
-                            "session/set_config_option",
-                            json!({"sessionId":self.acp.session,"configId":"thinking","value":value == "true"}),
-                        ));
-                    }
+                } else if kind == Kind::Kiro && id == "thinking" && resolved.insert("thinking") {
+                    self.acp.options.push_back((
+                        "session/set_config_option",
+                        json!({"sessionId":self.acp.session,"configId":"thinking","value":value == "true"}),
+                    ));
                 }
                 continue;
             };
@@ -670,6 +836,22 @@ impl Protocol {
         if self.acp.cancelling {
             self.done = true;
             return Ok(());
+        }
+        if kind == Kind::Cursor {
+            let data = &error["data"];
+            let nested = data["message"].as_str().or_else(|| data.as_str());
+            let detail = nested
+                .filter(|value| cursor_transport_failure(value) || certificate_failure(value))
+                .unwrap_or(detail);
+            if certificate_failure(detail) {
+                return Err(cursor_certificate_error(detail));
+            }
+            if cursor_transport_failure(detail)
+                || timed_out && self.acp.stage != Stage::Authenticate
+            {
+                self.acp.cursor_reconnect = !self.probe && !self.command_probe;
+                return Err(format!("Cursor: {detail}"));
+            }
         }
         match self.acp.stage {
             Stage::DeleteProbe => {
@@ -861,6 +1043,7 @@ impl Protocol {
                         )?;
                         return Ok(events);
                     }
+                    self.acp.turn_output = true;
                     if planning || auto {
                         self.respond(
                             Control {
@@ -905,7 +1088,22 @@ impl Protocol {
                     return Ok(events);
                 }
                 let params = v["params"].get("notification").unwrap_or(&v["params"]);
-                self.acp_update(params.get("update").unwrap_or(params), &mut events);
+                let update = params.get("update").unwrap_or(params);
+                let cursor_error = update["content"]["text"]
+                    .as_str()
+                    .filter(|_| {
+                        self.request.kind == Kind::Cursor
+                            && update["sessionUpdate"] == "agent_message_chunk"
+                    })
+                    .and_then(cursor_stream_failure);
+                if let Some(detail) = cursor_error {
+                    // Wait for the prompt response so the CLI can finish
+                    // persisting the conversation before we reload it.
+                    self.acp.cursor_stream_error = Some(detail.into());
+                    self.acp.deadline = Some(Instant::now() + Duration::from_secs(15));
+                } else {
+                    self.acp_update(update, &mut events);
+                }
             }
             return Ok(events);
         }
@@ -916,6 +1114,10 @@ impl Protocol {
         if self.acp.cancelling {
             self.done = true;
             return Ok(vec![Event::Done]);
+        }
+        if let Some(detail) = self.acp.cursor_stream_error.take() {
+            self.acp_failure(&json!({"message":detail}), false, stdin)?;
+            return Ok(events);
         }
         if let Some(error) = v.get("error").filter(|error| !error.is_null()) {
             self.acp_failure(error, false, stdin)?;
@@ -1052,11 +1254,14 @@ impl Protocol {
                 if self.request.kind == Kind::Antigravity {
                     self.acp_agy_usage(result, &mut events);
                 }
-                if self.request.kind == Kind::Kiro
+                if matches!(self.request.kind, Kind::Cursor | Kind::Kiro)
                     && result["stopReason"] == "cancelled"
                     && !self.acp.cancelling
                 {
-                    return Err("Kiro cancelled the turn; pending messages remain queued".into());
+                    return Err(format!(
+                        "{} cancelled the turn; pending messages remain queued",
+                        self.request.kind.label()
+                    ));
                 }
                 if matches!(
                     self.request.kind,
@@ -1167,6 +1372,7 @@ impl Protocol {
                     | "agent_thought"
                     | "tool_call"
                     | "tool_call_update"
+                    | "tool_call_content_chunk"
             )
         {
             self.acp.turn_output = true;
@@ -1256,6 +1462,14 @@ impl Protocol {
                 events.push(Event::Tool(call.clone()));
                 if is_new {
                     self.acp.message += 1;
+                }
+            }
+            "session_info_update" if self.request.kind == Kind::Kiro => {
+                if let Some(credits) = kiro_turn_credits(update) {
+                    events.push(Event::Metrics(TurnMetrics {
+                        kiro_credits: Some(credits),
+                        ..Default::default()
+                    }));
                 }
             }
             "usage_update" => {
@@ -1536,6 +1750,14 @@ fn background_finished(dispatch: &BackgroundDispatch) -> bool {
         })
 }
 
+fn kiro_turn_credits(update: &Value) -> Option<f64> {
+    let metadata = &update["_meta"]["kiro"];
+    if metadata["kind"] != "turn_completion" || metadata["replay"] == true {
+        return None;
+    }
+    crate::usage::kiro_credit_total(&metadata["promptTurnSummaries"])
+}
+
 fn usage_events(update: &Value, events: &mut Vec<Event>) {
     let usage = update
         .get("usage")
@@ -1580,6 +1802,7 @@ fn usage_events(update: &Value, events: &mut Vec<Event>) {
             output_tokens: output.unwrap_or(0),
             cache_read_tokens: read.unwrap_or(0),
             cache_write_tokens: write.unwrap_or(0),
+            kiro_credits: None,
             cache_hit_percent: ((read.is_some() || write.is_some()) && total > 0)
                 .then(|| read.unwrap_or(0) as f64 / total as f64 * 100.),
         }));
@@ -1666,6 +1889,99 @@ pub(super) fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captured_agy_setup_sends_base_model_and_separate_effort() {
+        let setup: Value =
+            serde_json::from_str(include_str!("fixtures/agy-session-new.json")).unwrap();
+        for selected in ["gemini-3.8-flash", "gemini-3.8-flash-low"] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.binary = "/b/agy".into();
+            p.request.model = Some(selected.into());
+            p.request.settings.effort = Some("medium".into());
+            p.acp_options(&setup).unwrap();
+            p.acp_settings(&setup);
+            assert!(p
+                .acp
+                .options
+                .iter()
+                .any(|(_, params)| params["configId"] == "model"
+                    && params["value"] == "gemini-3.8-flash"));
+            assert!(p
+                .acp
+                .options
+                .iter()
+                .any(|(_, params)| params["configId"] == "thought_level"
+                    && params["value"] == "medium"));
+        }
+    }
+
+    #[test]
+    fn legacy_agy_suffix_restores_effort_without_a_separate_saved_setting() {
+        let setup: Value =
+            serde_json::from_str(include_str!("fixtures/agy-session-new.json")).unwrap();
+        let mut p = protocol(Kind::Antigravity);
+        p.request.model = Some("gemini-3.8-flash-low".into());
+        p.acp_options(&setup).unwrap();
+        p.acp_settings(&setup);
+        assert!(p
+            .acp
+            .options
+            .iter()
+            .any(|(_, params)| params["configId"] == "thought_level" && params["value"] == "low"));
+    }
+
+    #[test]
+    fn agy_grouped_model_resolves_to_an_advertised_variant() {
+        for thought in [false, true] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.binary = "/b/agy".into();
+            p.request.model = Some("gemini-4-hydrogen".into());
+            p.request.settings.effort = Some("high".into());
+            let mut setup = json!({"models":{"availableModels":[
+                {"modelId":"gemini-4-hydrogen-low"},
+                {"modelId":"gemini-4-hydrogen-high"}]}});
+            if thought {
+                setup["configOptions"] = json!([{"id":"thought_level","category":"thought_level",
+                    "options":[{"value":"low"},{"value":"high"}]}]);
+            }
+            p.acp_options(&setup).unwrap();
+            assert!(p
+                .acp
+                .options
+                .iter()
+                .any(|(_, params)| params["modelId"] == "gemini-4-hydrogen-high"));
+            p.acp_settings(&setup);
+            assert_eq!(
+                p.acp
+                    .options
+                    .iter()
+                    .any(|(_, params)| params["configId"] == "thought_level"
+                        && params["value"] == "high"),
+                thought
+            );
+        }
+    }
+
+    #[test]
+    fn agy_auto_mode_is_only_sent_when_advertised() {
+        for advertised in [false, true] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.binary = "/b/agy".into();
+            p.request.settings.access = AccessMode::Auto;
+            let modes = if advertised {
+                json!([{"id":"auto"},{"id":"accept-edits"}])
+            } else {
+                json!([{"id":"accept-edits"}])
+            };
+            p.acp_options(&json!({"modes":{"availableModes":modes}}))
+                .unwrap();
+            assert_eq!(
+                p.acp.mode,
+                Some(if advertised { "auto" } else { "accept-edits" })
+            );
+        }
+    }
+
     fn protocol(kind: Kind) -> Protocol {
         Protocol::new(Request {
             kind,
@@ -1707,6 +2023,20 @@ mod tests {
             used: Some(149),
             window: Some(200000)
         }));
+    }
+
+    #[test]
+    fn kiro_turn_metering_reads_fractional_credits_and_ignores_replay() {
+        let mut update = json!({"sessionUpdate":"session_info_update","_meta":{"kiro":{
+            "kind":"turn_completion","promptTurnSummaries":[
+                {"unit":"credit","usage":0.125},
+                {"unit":"credit","usage":0.25},
+                {"unit":"token","usage":300}
+            ]
+        }}});
+        assert_eq!(kiro_turn_credits(&update), Some(0.375));
+        update["_meta"]["kiro"]["replay"] = json!(true);
+        assert_eq!(kiro_turn_credits(&update), None);
     }
 
     #[test]
@@ -2183,6 +2513,43 @@ mod tests {
         }
     }
     #[test]
+    fn cursor_distinguishes_tls_transport_errors_from_certificate_errors() {
+        let mut p = protocol(Kind::Cursor);
+        p.acp.session = "saved".into();
+        let mut out = Vec::new();
+        p.acp_prompt(&mut out).unwrap();
+        let id = p.acp.sequence;
+        let error = p
+            .frame(
+                json!({"id":id,"error":{"message":"Internal error","data":{
+                    "message":"Client network socket disconnected before secure TLS connection was established"
+                }}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(error.contains("before secure TLS"));
+        assert!(p.acp.cursor_reconnect);
+
+        p.acp.cursor_reconnect = false;
+        assert!(p
+            .frame(json!({"method":"session/update","params":{"sessionId":"saved","update":{
+                "sessionUpdate":"agent_message_chunk","content":{"type":"text",
+                    "text":"\n\nError: ConnectError: [unavailable] self-signed certificate in certificate chain"}
+            }}}), &mut out)
+            .unwrap()
+            .is_empty());
+        let error = p
+            .frame(
+                json!({"id":id,"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(error.contains("NODE_EXTRA_CA_CERTS"));
+        assert!(!p.acp.cursor_reconnect);
+        assert!(!p.done);
+        assert!(cursor_stream_failure("\n\nError: ECONNRESET is a TCP reset.").is_none());
+    }
+    #[test]
     fn a_dropped_connection_replays_a_prompt_that_produced_nothing() {
         let mut p = protocol(Kind::Kiro);
         p.acp.stage = Stage::Prompt;
@@ -2203,17 +2570,43 @@ mod tests {
         p.acp.retry_at = Some(Instant::now());
         let events = p.acp_tick(&mut out).unwrap();
         assert!(events.iter().any(
-            |event| matches!(event, Event::Status(text) if text.contains("retrying in 2s (1/3)"))
+            |event| matches!(event, Event::Status(text) if text.contains("retrying in 5s (1/4)"))
         ));
         assert_eq!(last(&mut out)["method"], "session/prompt");
     }
     #[test]
     fn prompt_retries_back_off_and_stay_capped() {
-        assert_eq!(prompt_retry_delay(1), Duration::from_secs(2));
-        assert_eq!(prompt_retry_delay(2), Duration::from_secs(4));
-        assert_eq!(prompt_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(prompt_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(prompt_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(prompt_retry_delay(3), Duration::from_secs(20));
+        assert_eq!(prompt_retry_delay(4), Duration::from_secs(30));
         assert_eq!(prompt_retry_delay(9), PROMPT_RETRY_MAX_DELAY);
-        assert_eq!(prompt_retry_delay(0), Duration::from_secs(2));
+        assert_eq!(prompt_retry_delay(0), Duration::from_secs(5));
+    }
+    #[test]
+    fn tls_handshake_failures_retry_and_certificate_errors_do_not() {
+        assert!(transient_connection(
+            "EPROTO: The TLS handshake failed. Does the server speak TLS on this port?"
+        ));
+        assert!(transient_connection(
+            "stream disconnected before completion: error sending request"
+        ));
+        assert!(!transient_connection(
+            "invalid peer certificate: UnknownIssuer"
+        ));
+        assert!(!transient_connection("Not logged in"));
+        let mut p = protocol(Kind::Kiro);
+        p.acp.stage = Stage::Prompt;
+        p.acp.pending_method = "session/prompt";
+        let mut out = Vec::new();
+        assert!(p
+            .acp_failure(
+                &json!({"message":"EPROTO: The TLS handshake failed. Does the server speak TLS on this port?"}),
+                false,
+                &mut out
+            )
+            .is_ok());
+        assert_eq!(p.acp.retries, 1);
     }
     #[test]
     fn a_prompt_that_already_streamed_output_continues_instead_of_replaying() {
@@ -2241,7 +2634,7 @@ mod tests {
         p.acp.retry_at = Some(Instant::now());
         let events = p.acp_tick(&mut out).unwrap();
         assert!(events.iter().any(
-            |event| matches!(event, Event::Status(text) if text.contains("continuing in 2s (1/3)"))
+            |event| matches!(event, Event::Status(text) if text.contains("continuing in 5s (1/4)"))
         ));
         let sent = last(&mut out);
         assert_eq!(sent["method"], "session/prompt");

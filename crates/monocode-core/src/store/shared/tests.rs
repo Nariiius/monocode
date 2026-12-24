@@ -1279,3 +1279,67 @@ fn context_estimate_provenance_survives_shared_storage() {
     store.save_context_usage(id, &usage).unwrap();
     assert_eq!(store.context_usage(id).unwrap(), Some(usage));
 }
+
+#[test]
+fn moving_shared_sessions_updates_cwd_clears_worktree_and_unhides_operator_children() {
+    let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let parent = store.create("claude", "/project-a").unwrap();
+    let parent_raw = store.persisted_session_id(parent.id).unwrap();
+    let child = store
+        .shared_create_named("claude", "/project-a", &format!("app-{parent_raw}-req1"))
+        .unwrap()
+        .0;
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET has_user_message=1,blocks_json=?2 WHERE id=?1",
+            params![parent_raw, r#"[{"id":"u1","role":"user","text":"hello"}]"#],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET provider_session_id='claude-sess-1',branch='feat',worktree_cwd='/project-a-wt',worktree_removed=1,sidebar_hidden=1,has_user_message=1,context_used=400,context_window=8000,blocks_json=?2 WHERE id=?1",
+            params![store.persisted_session_id(child.id).unwrap(), r#"[{"id":"u2","role":"user","text":"sub"}]"#],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO in_flight_sessions(session_id,cwd,sort_index) VALUES(?1,'/project-a',0)",
+            [store.persisted_session_id(child.id).unwrap()],
+        )
+        .unwrap();
+    let mut groups = crate::session_groups::Groups::default();
+    groups.create_folder(&[child.id], "g1".into());
+    store.save_groups("/project-a", &groups).unwrap();
+
+    let moved = store
+        .move_sessions_to_project(&[child.id], "/project-b")
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].session.cwd, "/project-b");
+    assert_eq!(moved[0].session.provider_id, None);
+    assert_eq!(moved[0].settings.worktree_cwd, None);
+    assert!(!moved[0].settings.worktree_removed);
+
+    let reloaded = store
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == child.id)
+        .unwrap();
+    assert_eq!(reloaded.cwd, "/project-b");
+    assert_eq!(reloaded.provider_id, None);
+    assert!(store.context_usage(child.id).unwrap().is_none());
+    let in_flight_cwd: String = store
+        .conn
+        .query_row(
+            "SELECT cwd FROM in_flight_sessions WHERE session_id=?1",
+            [store.persisted_session_id(child.id).unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(in_flight_cwd, "/project-b");
+    assert!(store.groups("/project-a").unwrap().folders.is_empty());
+}

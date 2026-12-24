@@ -2,7 +2,6 @@
 mod claude;
 mod disk;
 pub use disk::init_persistent_cache;
-pub(crate) mod freebuff;
 pub mod insights;
 pub mod online;
 pub mod probe;
@@ -410,8 +409,6 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
         // The CLI already returned the complete catalog. Starting an ACP
         // session here used to delay every cold model list a second time.
         serde_json::from_str::<Value>(&raw).map_err(|_| "Kiro model list was not valid JSON")?
-    } else if kind == Kind::Freebuff {
-        Value::Null
     } else if kind == Kind::Fx {
         cli_json(kind, &["models", "--json"])?
     } else if kind.is_acp() || kind.is_pi() {
@@ -424,14 +421,14 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
     } else {
         &value["response"]["response"]["models"]
     };
-    let mut models: Vec<_> = if kind == Kind::Freebuff {
-        freebuff::models().or_else(|error| cached_models_for(kind, account).ok_or(error))?
-    } else if kind == Kind::Fx {
+    let mut models: Vec<_> = if kind == Kind::Fx {
         fx_models(&value)
     } else if kind == Kind::Devin {
         provider::devin::catalog_models(&value)
     } else if kind == Kind::Kiro {
         kiro_models(&value)
+    } else if kind == Kind::Antigravity {
+        antigravity_models(&value)
     } else if kind.is_acp() {
         acp_models(&value)
     } else if kind.is_pi() {
@@ -670,6 +667,70 @@ fn kiro_models(value: &Value) -> Vec<Model> {
     }
     models
 }
+/// Only Gemini ACP effort variants are aliases; dated and legacy IDs stay intact.
+pub(crate) fn gemini_effort_variant(id: &str) -> Option<(&str, &str)> {
+    let (base, effort) = id.rsplit_once('-')?;
+    (base.starts_with("gemini-") && matches!(effort, "low" | "medium" | "high" | "xhigh"))
+        .then_some((base, effort))
+}
+
+fn antigravity_models(value: &Value) -> Vec<Model> {
+    let mut models: Vec<Model> = Vec::new();
+    for mut model in acp_models(value) {
+        if let Some((base, effort)) = gemini_effort_variant(&model.id) {
+            let base = base.to_owned();
+            let effort = effort.to_owned();
+            let default = model.default;
+            if let Some(existing) = models.iter_mut().find(|m| m.id == base) {
+                if !existing.efforts.contains(&effort) {
+                    existing.efforts.push(effort.clone());
+                }
+                if default {
+                    existing.default = true;
+                    existing.default_effort = Some(effort);
+                }
+                continue;
+            }
+            model.id = base;
+            model.name = model
+                .name
+                .split(" (")
+                .next()
+                .unwrap_or(&model.name)
+                .to_owned();
+            model.efforts = vec![effort.clone()];
+            model.default_effort = default.then_some(effort);
+        }
+        models.push(model);
+    }
+    // Combine base config values with the concrete IDs' per-model effort range.
+    for model in &mut models {
+        let variants: Vec<_> = value["models"]["availableModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["modelId"].as_str())
+            .filter_map(gemini_effort_variant)
+            .filter(|(base, _)| *base == model.id)
+            .map(|(_, effort)| effort.to_owned())
+            .collect();
+        if !variants.is_empty() {
+            model.efforts = ["low", "medium", "high", "xhigh"]
+                .into_iter()
+                .filter(|effort| variants.iter().any(|v| v == effort))
+                .map(str::to_owned)
+                .collect();
+            model.default_effort = model
+                .default_effort
+                .take()
+                .filter(|effort| model.efforts.contains(effort))
+                .or_else(|| model.efforts.iter().find(|e| *e == "high").cloned())
+                .or_else(|| model.efforts.first().cloned());
+        }
+    }
+    models
+}
+
 fn acp_models(value: &Value) -> Vec<Model> {
     let configs: Vec<_> = value["configOptions"]
         .as_array()
@@ -1318,6 +1379,40 @@ mod tests {
         assert!(!rows[0].controls.iter().any(|c| c.id == "autopilot"));
     }
     #[test]
+    fn captured_agy_catalog_combines_base_configs_and_wire_variants() {
+        let setup: Value =
+            serde_json::from_str(include_str!("provider/fixtures/agy-session-new.json")).unwrap();
+        let models = antigravity_models(&setup);
+        assert_eq!(models.len(), 5);
+        assert_eq!(
+            models
+                .iter()
+                .find(|m| m.id == "gemini-4-hydrogen")
+                .unwrap()
+                .efforts,
+            ["low", "medium", "high", "xhigh"]
+        );
+        let flash = models.iter().find(|m| m.id == "gemini-3.8-flash").unwrap();
+        assert_eq!(flash.efforts, ["low", "medium", "high"]);
+        assert_eq!(flash.default_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn agy_catalog_groups_efforts_and_preserves_legacy_ids() {
+        let rows = antigravity_models(&json!({"models":{
+            "currentModelId":"gemini-4-hydrogen-high", "availableModels":[
+                {"modelId":"gemini-4-hydrogen-low"}, {"modelId":"gemini-4-hydrogen-high"},
+                {"modelId":"gemini-3.8-flash-medium"}, {"modelId":"gemini-legacy-preview"},
+                {"modelId":"claude-sonnet-4.6"}]}}));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].id, "gemini-4-hydrogen");
+        assert_eq!(rows[0].efforts, ["low", "high"]);
+        assert_eq!(rows[0].default_effort.as_deref(), Some("high"));
+        assert!(rows[0].default);
+        assert_eq!(rows[2].id, "gemini-legacy-preview");
+    }
+
+    #[test]
     fn kiro_default_catalog_keeps_controls_and_prefers_advertised_models() {
         let rows = kiro_models(&json!({"configOptions":[
             {"id":"autopilot","name":"Autopilot","currentValue":"off",
@@ -1338,7 +1433,10 @@ mod tests {
             {"model_id":"auto","model_name":"Auto"}
         ]}));
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(
+            rows[0].efforts,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
         assert!(rows[0].thinking);
 
         // Advertised thought_level options from ACP config are preserved

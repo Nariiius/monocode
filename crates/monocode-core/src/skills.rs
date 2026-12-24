@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::scm::shell::dirs_home;
 fn expand_home(path: &str) -> PathBuf {
@@ -11,6 +11,7 @@ fn expand_home(path: &str) -> PathBuf {
 
 const MAX_SKILLS: usize = 5_000;
 const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
+const LIBRARY_AVAILABILITY_FILE: &str = ".monocode-availability.json";
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +21,89 @@ pub struct DiscoveredSkill {
     pub path: String,
     pub scope: String,
     pub source: String,
+}
+
+pub const GLOBAL_SCOPE: &str = "global";
+
+/// Monocode's allowlists for one installed file. An absent list permits every
+/// project or provider. A present list permits only its members.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Availability {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<String>>,
+}
+
+impl Availability {
+    pub fn valid(&self) -> bool {
+        self.projects.as_ref().is_none_or(|paths| !paths.is_empty())
+            && self.providers.as_ref().is_none_or(|ids| !ids.is_empty())
+    }
+
+    fn allows(&self, project: &str, provider: Option<crate::provider::Kind>) -> bool {
+        self.projects.as_ref().is_none_or(|projects| {
+            !project.is_empty()
+                && project != "~"
+                && projects
+                    .iter()
+                    .any(|path| crate::files::is_equal_or_inside(project, path))
+        }) && self.providers.as_ref().is_none_or(|providers| {
+            provider.is_some_and(|kind| providers.iter().any(|id| id == kind.id()))
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Catalog {
+    pub global_root: Option<PathBuf>,
+    pub disabled_paths: Vec<String>,
+    pub availability: HashMap<String, Availability>,
+    /// The project associated with a conversation, even when its execution
+    /// directory is a linked worktree outside the project.
+    pub project: Option<String>,
+}
+
+impl Catalog {
+    pub fn list_for(
+        &self,
+        cwd: &str,
+        provider: Option<crate::provider::Kind>,
+    ) -> Vec<DiscoveredSkill> {
+        self.resolve(cwd, provider).0
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        cwd: &str,
+        provider: Option<crate::provider::Kind>,
+    ) -> (Vec<DiscoveredSkill>, HashSet<String>) {
+        let project = self.project.as_deref().unwrap_or(cwd);
+        let mut excluded = self.disabled_paths.clone();
+        excluded.extend(
+            self.availability
+                .iter()
+                .filter(|(_, rule)| !rule.allows(project, provider))
+                .map(|(path, _)| path.clone()),
+        );
+        let restricted_names: HashSet<_> = self
+            .global_root
+            .as_deref()
+            .into_iter()
+            .flat_map(|root| scan_root(root, GLOBAL_SCOPE, "monocode"))
+            .filter(|skill| {
+                !library_availability(Path::new(&skill.path))
+                    .is_ok_and(|rule| rule.allows(project, provider))
+            })
+            .map(|skill| skill.name)
+            .collect();
+        let mut skills = discover_skills(cwd, Some(&excluded), false, self.global_root.as_deref());
+        // A project or provider copy with the same slash name cannot bypass a
+        // restriction on the library entry that normally owns that invocation.
+        skills.retain(|skill| !restricted_names.contains(&skill.name));
+        (skills, restricted_names)
+    }
 }
 
 struct DisabledFilter {
@@ -88,15 +172,71 @@ pub fn list_skills(
     cwd: String,
     disabled_paths: Option<Vec<String>>,
 ) -> Result<Vec<DiscoveredSkill>, String> {
-    let project = expand_home(&cwd);
+    Ok(discover_skills(
+        &cwd,
+        disabled_paths.as_deref(),
+        false,
+        None,
+    ))
+}
+
+pub fn list_managed_skills(
+    cwd: &str,
+    codex: &crate::accounts::Profile,
+    claude: &crate::accounts::Profile,
+    global_root: &Path,
+) -> Vec<DiscoveredSkill> {
+    use crate::provider::Kind;
+    let mut skills = discover_skills(cwd, None, true, Some(global_root));
+    let mut paths: HashSet<_> = skills.iter().map(|skill| skill.path.clone()).collect();
+    for (kind, profile) in [(Kind::Codex, codex), (Kind::Claude, claude)] {
+        if let Ok(home) = profile.home(kind) {
+            for skill in scan_root(&home.join("skills"), "user", kind.id()) {
+                if skills.len() >= MAX_SKILLS {
+                    break;
+                }
+                if paths.insert(skill.path.clone()) {
+                    skills.push(skill);
+                }
+            }
+        }
+    }
+    skills.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+    skills
+}
+
+fn skill_key(skill: &DiscoveredSkill, all_files: bool) -> String {
+    if all_files {
+        skill.path.clone()
+    } else {
+        skill.name.clone()
+    }
+}
+
+fn discover_skills(
+    cwd: &str,
+    disabled_paths: Option<&[String]>,
+    all_files: bool,
+    global_root: Option<&Path>,
+) -> Vec<DiscoveredSkill> {
+    let project = expand_home(cwd);
     let home = dirs_home().map(PathBuf::from);
-    let mut skills = list_skills_from(&project, home.as_deref(), disabled_paths.as_deref());
-    let disabled = DisabledFilter::new(disabled_paths.as_deref());
+    let mut skills = scan_skill_sources(
+        &project,
+        home.as_deref(),
+        disabled_paths,
+        all_files,
+        global_root,
+    );
+    let disabled = DisabledFilter::new(disabled_paths);
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| home.map(|home| home.join(".codex")));
     if let Some(codex_home) = codex_home {
-        let mut seen: HashSet<_> = skills.iter().map(|s| s.name.clone()).collect();
+        let mut seen: HashSet<_> = skills
+            .iter()
+            .map(|skill| skill_key(skill, all_files))
+            .collect();
         for root in [codex_home.join("skills"), codex_home.join("skills/.system")] {
             for skill in scan_root(&root, "user", "codex") {
                 if skills.len() >= MAX_SKILLS {
@@ -105,7 +245,7 @@ pub fn list_skills(
                 if !disabled
                     .as_ref()
                     .is_some_and(|f| f.is_disabled(&skill.path))
-                    && seen.insert(skill.name.clone())
+                    && seen.insert(skill_key(&skill, all_files))
                 {
                     skills.push(skill);
                 }
@@ -113,13 +253,23 @@ pub fn list_skills(
         }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    Ok(skills)
+    skills
 }
 
 pub(crate) fn list_skills_from(
     project: &Path,
     home: Option<&Path>,
     disabled_paths: Option<&[String]>,
+) -> Vec<DiscoveredSkill> {
+    scan_skill_sources(project, home, disabled_paths, false, None)
+}
+
+fn scan_skill_sources(
+    project: &Path,
+    home: Option<&Path>,
+    disabled_paths: Option<&[String]>,
+    all_files: bool,
+    global_root: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
     let disabled_filter = DisabledFilter::new(disabled_paths);
     let mut by_name: HashMap<String, DiscoveredSkill> = HashMap::new();
@@ -143,11 +293,14 @@ pub(crate) fn list_skills_from(
             if by_name.len() >= MAX_SKILLS {
                 break;
             }
-            by_name.entry(skill.name.clone()).or_insert(skill);
+            by_name.entry(skill_key(&skill, all_files)).or_insert(skill);
         }
     };
 
     // Highest priority first so later roots cannot replace a name.
+    if let Some(root) = global_root {
+        add_root(root.to_path_buf(), GLOBAL_SCOPE, "monocode");
+    }
     add_root(project.join(".agents/skills"), "project", "agents");
     if let Some(home) = home {
         add_root(home.join(".agents/skills"), "user", "agents");
@@ -163,33 +316,31 @@ pub(crate) fn list_skills_from(
         (".fx/skills", "fx"),
         (".grok/skills", "grok"),
         (".hermes/skills", "hermes"),
+        (".kiro/skills", "kiro"),
     ] {
         add_root(project.join(dir), "project", source);
         if let Some(home) = home {
             add_root(home.join(dir), "user", source);
         }
     }
+    add_root(project.join(".devin/skills"), "project", "devin");
     if let Some(home) = home {
-        add_root(home.join(".pi/agent/skills"), "user", "pi");
-        add_root(home.join(".omp/agent/skills"), "user", "omp");
+        add_root(home.join(".config/opencode/skills"), "user", "opencode");
+        add_root(home.join(".gemini/config/skills"), "user", "antigravity");
+        for provider in ["pi", "omp"] {
+            let root = pi_agent_home(home, provider)
+                .unwrap_or_else(|| home.join(format!(".{provider}/agent")));
+            add_root(root.join("skills"), "user", provider);
+        }
+        add_root(hermes_home(home).join("skills"), "user", "hermes");
+        add_root(kiro_home(home).join("skills"), "user", "kiro");
         // New-provider roots come after every pre-existing root so an
         // identically named skill can never shadow an established provider.
         let root = home.join(".gemini/antigravity/skills");
         if root.is_dir() {
             add_root(root, "user", "antigravity");
         }
-        add_root(home.join(".config/devin/skills"), "user", "devin");
-        // Windows keeps Devin's user config under %APPDATA% instead.
-        #[cfg(windows)]
-        add_root(
-            std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join("AppData/Roaming"))
-                .join("devin/skills"),
-            "user",
-            "devin",
-        );
-        add_root(project.join(".devin/skills"), "project", "devin");
+        add_root(devin_config_home(home).join("skills"), "user", "devin");
         for (root, scope, namespace) in claude_plugin_skill_roots(home, project) {
             add_namespaced_root(
                 &mut by_name,
@@ -198,12 +349,13 @@ pub(crate) fn list_skills_from(
                 "claude",
                 &namespace,
                 disabled_filter.as_ref(),
+                all_files,
             );
         }
     }
 
     let mut out: Vec<DiscoveredSkill> = by_name.into_values().collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
     out
 }
 
@@ -214,6 +366,7 @@ fn add_namespaced_root(
     source: &str,
     namespace: &str,
     disabled_filter: Option<&DisabledFilter>,
+    all_files: bool,
 ) {
     if by_name.len() >= MAX_SKILLS {
         return;
@@ -226,7 +379,7 @@ fn add_namespaced_root(
             break;
         }
         skill.name = format!("{namespace}:{}", skill.name);
-        by_name.entry(skill.name.clone()).or_insert(skill);
+        by_name.entry(skill_key(&skill, all_files)).or_insert(skill);
     }
 }
 
@@ -600,8 +753,165 @@ pub fn slug_name(raw: &str) -> String {
     out
 }
 
+pub const CREATE_PROVIDERS: &[(&str, &str)] = &[
+    ("agents", "Shared"),
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("cursor", "Cursor"),
+    ("grok", "Grok Build"),
+    ("opencode", "OpenCode"),
+    ("pi", "Pi"),
+    ("omp", "omp"),
+    ("fx", "fx"),
+    ("hermes", "Hermes Agent"),
+    ("antigravity", "Antigravity"),
+    ("devin", "Devin"),
+    ("kiro", "Kiro"),
+];
+
+pub(crate) fn devin_config_home(home: &Path) -> PathBuf {
+    let variable = if cfg!(windows) {
+        "APPDATA"
+    } else {
+        "XDG_CONFIG_HOME"
+    };
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| {
+            home.join(if cfg!(windows) {
+                "AppData/Roaming"
+            } else {
+                ".config"
+            })
+        })
+        .join("devin")
+}
+
+pub(crate) fn pi_agent_home(home: &Path, provider: &str) -> Option<PathBuf> {
+    if provider == "omp" {
+        let root = std::env::var_os("PI_CONFIG_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| home.join(".omp"));
+        if let Some(profile) =
+            std::env::var_os("OMP_PROFILE").or_else(|| std::env::var_os("PI_PROFILE"))
+        {
+            let profile = profile.to_str().unwrap_or("");
+            if !matches!(profile, "" | "default")
+                && profile
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Some(root.join("profiles").join(profile).join("agent"));
+            }
+        }
+        if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+        {
+            return Some(dir);
+        }
+        return Some(root.join("agent"));
+    }
+    std::env::var_os("PI_CODING_AGENT_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
+pub(crate) fn hermes_home(home: &Path) -> PathBuf {
+    std::env::var_os("HERMES_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".hermes"))
+}
+
+pub(crate) fn kiro_home(home: &Path) -> PathBuf {
+    std::env::var_os("KIRO_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && !home.starts_with(dir))
+        .unwrap_or_else(|| home.join(".kiro"))
+}
+
+pub fn skill_directory(provider: &str, personal: bool) -> Option<&'static str> {
+    Some(match (provider, personal) {
+        ("agents", _) | ("antigravity", false) => ".agents/skills",
+        ("claude", _) => ".claude/skills",
+        ("codex", _) => ".agents/skills",
+        ("cursor", _) => ".cursor/skills",
+        ("grok", _) => ".grok/skills",
+        ("opencode", false) => ".opencode/skills",
+        ("opencode", true) => ".config/opencode/skills",
+        ("pi", false) => ".pi/skills",
+        ("pi", true) => ".pi/agent/skills",
+        ("omp", false) => ".omp/skills",
+        ("omp", true) => ".omp/agent/skills",
+        ("fx", true) => ".fx/skills",
+        ("hermes", true) => ".hermes/skills",
+        ("antigravity", true) => ".gemini/config/skills",
+        ("devin", false) => ".devin/skills",
+        ("devin", true) => ".config/devin/skills",
+        ("kiro", _) => ".kiro/skills",
+        _ => return None,
+    })
+}
+
 /// Create the same starter SKILL.md as React. Existing skills are never overwritten.
 pub fn create_blank(cwd: &str, raw: &str, personal: bool) -> Result<PathBuf, String> {
+    create_for_provider(cwd, raw, personal, "agents", &Default::default())
+}
+
+pub fn skill_destination(
+    cwd: &str,
+    provider: &str,
+    personal: bool,
+    profile: &crate::accounts::Profile,
+) -> Result<PathBuf, String> {
+    use crate::provider::Kind;
+    let personal = personal || cwd.is_empty() || cwd == "~";
+    let relative = skill_directory(provider, personal)
+        .ok_or("This provider has no skill directory for that scope")?;
+    if !personal {
+        return Ok(expand_home(cwd).join(relative));
+    }
+    let home = PathBuf::from(dirs_home().ok_or("Home directory not found")?);
+    let path = match provider {
+        "claude" => Some(profile.home(Kind::Claude)?.join("skills")),
+        "codex" if profile.directory(Kind::Codex)?.is_some() => {
+            Some(profile.home(Kind::Codex)?.join("skills"))
+        }
+        "pi" | "omp" => pi_agent_home(&home, provider).map(|dir| dir.join("skills")),
+        "kiro" => Some(kiro_home(&home).join("skills")),
+        "hermes" => Some(hermes_home(&home).join("skills")),
+        "devin" => Some(devin_config_home(&home).join("skills")),
+        _ => None,
+    };
+    Ok(path.unwrap_or_else(|| home.join(relative)))
+}
+
+pub fn create_for_provider(
+    cwd: &str,
+    raw: &str,
+    personal: bool,
+    provider: &str,
+    profile: &crate::accounts::Profile,
+) -> Result<PathBuf, String> {
+    let dir = skill_destination(cwd, provider, personal, profile)?;
+    create_in(&dir, raw)
+}
+
+pub fn create_global(dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    create_library_skill(dir, raw, &Availability::default())
+}
+
+pub fn create_library_skill(dir: &Path, raw: &str, rule: &Availability) -> Result<PathBuf, String> {
+    let name = starter_name(raw)?;
+    publish_library_skill(dir, &name, rule, |_, entry| {
+        std::fs::write(entry, starter_body(&name))
+    })
+}
+
+fn starter_name(raw: &str) -> Result<String, String> {
     let name = slug_name(raw)
         .chars()
         .take(64)
@@ -611,14 +921,26 @@ pub fn create_blank(cwd: &str, raw: &str, personal: bool) -> Result<PathBuf, Str
     if !is_valid_skill_name(&name) {
         return Err("Use a lowercase name with letters, numbers, and hyphens.".into());
     }
-    let root = if personal || cwd.is_empty() || cwd == "~" {
-        PathBuf::from(dirs_home().ok_or("Home directory not found")?)
-    } else {
-        expand_home(cwd)
-    };
-    let folder = root.join(".agents/skills").join(&name);
+    Ok(name)
+}
+
+fn create_in(dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    let name = starter_name(raw)?;
+    let folder = dir.join(&name);
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let path = folder.join("SKILL.md");
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("Could not create skill: {e}"))?;
+    file.write_all(starter_body(&name).as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn starter_body(name: &str) -> String {
     let title = name
         .split('-')
         .map(|s| {
@@ -630,19 +952,209 @@ pub fn create_blank(cwd: &str, raw: &str, personal: bool) -> Result<PathBuf, Str
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let body = format!("---\nname: {name}\ndescription: {title}. Use when the user asks to {}.\n---\n\n# {title}\n\n## Instructions\n\n",name.replace('-'," "));
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("Could not create skill: {e}"))?;
-    file.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(path)
+    format!(
+        "---\nname: {name}\ndescription: {title}. Use when the user asks to {}.\n---\n\n# {title}\n\n## Instructions\n\n",
+        name.replace('-', " ")
+    )
+}
+
+/// Import a complete skill folder, publishing its entry point only after its
+/// resources have been copied. The source and any existing install stay intact.
+pub fn install_global(root: &Path, source: &Path) -> Result<PathBuf, String> {
+    import_library_skill(root, source, &Availability::default())
+}
+
+pub fn import_library_skill(
+    root: &Path,
+    source: &Path,
+    rule: &Availability,
+) -> Result<PathBuf, String> {
+    let source = source
+        .canonicalize()
+        .map_err(|e| format!("Could not open skill folder: {e}"))?;
+    let entry = skill_md_path(&source).ok_or("Choose a folder containing SKILL.md.")?;
+    let fallback = slug_name(
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default(),
+    );
+    let text = utf8_prefix(read_prefix(&entry, MAX_FRONTMATTER_BYTES).map_err(|e| e.to_string())?)
+        .ok_or("SKILL.md must be UTF-8 text.")?;
+    let (name, _) = parse_frontmatter(&text, &fallback);
+    if !is_valid_skill_name(&name) {
+        return Err("SKILL.md needs a lowercase name with letters, numbers, and hyphens.".into());
+    }
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    if root
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .starts_with(&source)
+    {
+        return Err("The skill folder contains the Monocode library.".into());
+    }
+    publish_library_skill(root, &name, rule, |dest, staged_entry| {
+        for item in std::fs::read_dir(&source)? {
+            let item = item?;
+            if !item.file_name().eq_ignore_ascii_case("SKILL.md")
+                && !item
+                    .file_name()
+                    .eq_ignore_ascii_case(LIBRARY_AVAILABILITY_FILE)
+            {
+                copy_skill_resource(&item.path(), &dest.join(item.file_name()))?;
+            }
+        }
+        copy_skill_resource(&entry, staged_entry)
+    })
+}
+
+pub fn library_availability(skill: &Path) -> std::io::Result<Availability> {
+    let parent = skill
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Missing skill folder"))?;
+    match read_prefix(&parent.join(LIBRARY_AVAILABILITY_FILE), 128 * 1024 + 1) {
+        Ok(bytes) if bytes.len() <= 128 * 1024 => Ok(serde_json::from_slice(&bytes)?),
+        Ok(_) => Err(std::io::Error::other("Skill availability is too large")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Availability::default()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn set_library_availability(
+    root: &Path,
+    skill: &Path,
+    rule: &Availability,
+) -> Result<(), String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let skill = skill.canonicalize().map_err(|e| e.to_string())?;
+    let folder = skill.parent().ok_or("Missing skill folder")?;
+    if folder.parent() != Some(root.as_path())
+        || !skill
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+    {
+        return Err("The skill file is outside the Monocode library.".into());
+    }
+    write_library_availability(folder, rule)
+        .map_err(|e| format!("Could not save availability: {e}"))
+}
+
+fn write_library_availability(folder: &Path, rule: &Availability) -> std::io::Result<()> {
+    if !rule.valid() {
+        return Err(std::io::Error::other(
+            "Choose at least one project or provider for each active limit.",
+        ));
+    }
+    let mut stage = tempfile::NamedTempFile::new_in(folder)?;
+    serde_json::to_writer(stage.as_file_mut(), rule)?;
+    stage.persist(folder.join(LIBRARY_AVAILABILITY_FILE))?;
+    Ok(())
+}
+
+fn publish_library_skill(
+    root: &Path,
+    name: &str,
+    rule: &Availability,
+    prepare: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let dest = root.join(name);
+    std::fs::create_dir(&dest).map_err(|e| format!("Could not install {name}: {e}"))?;
+    let result = (|| {
+        if rule != &Availability::default() {
+            write_library_availability(&dest, rule)?;
+        }
+        let stage = tempfile::NamedTempFile::new_in(&dest)?;
+        prepare(&dest, stage.path())?;
+        stage.persist_noclobber(dest.join("SKILL.md"))?;
+        Ok::<_, std::io::Error>(dest.join("SKILL.md"))
+    })();
+    result.map_err(|e| {
+        let _ = std::fs::remove_dir_all(&dest);
+        format!("Could not install {name}: {e}")
+    })
+}
+
+fn copy_skill_resource(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let kind = source.symlink_metadata()?.file_type();
+    if kind.is_file() {
+        std::fs::copy(source, dest)?;
+    } else if kind.is_dir() {
+        std::fs::create_dir(dest)?;
+        for item in std::fs::read_dir(source)? {
+            let item = item?;
+            copy_skill_resource(&item.path(), &dest.join(item.file_name()))?;
+        }
+    } else {
+        return Err(std::io::Error::other(format!(
+            "{} is a symbolic link or special file",
+            source.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn global_install_copies_resources_and_preserves_existing_skills() {
+        use std::fs;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir_all(source.join("references")).unwrap();
+        let body = "---\nname: demo-skill\ndescription: Demo\n---\nInstructions";
+        fs::write(source.join("SKILL.md"), body).unwrap();
+        fs::write(source.join("references/guide.md"), "A reference").unwrap();
+        let root = directory.path().join("global");
+        let installed = super::install_global(&root, &source).unwrap();
+        assert_eq!(installed, root.join("demo-skill/SKILL.md"));
+        assert_eq!(fs::read_to_string(&installed).unwrap(), body);
+        assert_eq!(
+            fs::read_to_string(root.join("demo-skill/references/guide.md")).unwrap(),
+            "A reference"
+        );
+        fs::write(source.join("SKILL.md"), format!("{body} changed")).unwrap();
+        assert!(super::install_global(&root, &source).is_err());
+        assert_eq!(fs::read_to_string(installed).unwrap(), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_global_install_leaves_the_name_available_to_retry() {
+        use std::{fs, os::unix::fs::symlink};
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("demo-skill");
+        let root = directory.path().join("global");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "Instructions").unwrap();
+        let link = source.join("unsupported-link");
+        symlink(&source, &link).unwrap();
+        assert!(super::install_global(&root, &source).is_err());
+        assert!(!root.join("demo-skill").exists());
+        fs::remove_file(link).unwrap();
+        assert!(super::install_global(&root, &source).is_ok());
+    }
+
+    #[test]
+    fn settings_shows_each_provider_file_when_skill_names_match() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().to_str().unwrap();
+        let profile = Default::default();
+        let claude = super::create_for_provider(cwd, "repeat", false, "claude", &profile).unwrap();
+        let kiro = super::create_for_provider(cwd, "repeat", false, "kiro", &profile).unwrap();
+        assert!(kiro.ends_with(".kiro/skills/repeat/SKILL.md"));
+        let picker = super::scan_skill_sources(directory.path(), None, None, false, None);
+        assert_eq!(picker.len(), 1);
+        let managed = super::scan_skill_sources(directory.path(), None, None, true, None);
+        assert_eq!(managed.len(), 2);
+        assert!(managed
+            .iter()
+            .any(|skill| std::path::Path::new(&skill.path) == claude));
+        assert!(managed
+            .iter()
+            .any(|skill| std::path::Path::new(&skill.path) == kiro));
+    }
+
     #[test]
     fn starter_skills_validate_and_never_replace_existing_content() {
         let dir = tempfile::tempdir().unwrap();

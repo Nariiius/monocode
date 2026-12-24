@@ -13,6 +13,8 @@ pub struct Message {
     /// Snapshot transport context without exposing it as the editable message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepared_prompt: Option<String>,
+    #[serde(skip)]
+    pub skill_catalog: Option<crate::skills::Catalog>,
     /// Exact recipient captured at Send; changing the picker must not reroute it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_actor: Option<String>,

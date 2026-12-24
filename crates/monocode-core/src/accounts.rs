@@ -32,10 +32,9 @@ pub fn set_claude_entrypoint(on: bool) {
 pub fn claude_entrypoint() -> bool {
     CLAUDE_ENTRYPOINT.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub const PROVIDERS: [Kind; 6] = [
+pub const PROVIDERS: [Kind; 5] = [
     Kind::Claude,
     Kind::ClaudeWeb,
-    Kind::QwenWeb,
     Kind::Codex,
     Kind::Devin,
     Kind::Kiro,
@@ -190,7 +189,7 @@ pub fn home() -> Option<PathBuf> {
 pub fn supports_profiles(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Codex | Kind::Claude | Kind::ClaudeWeb | Kind::QwenWeb
+        Kind::Codex | Kind::Claude | Kind::ClaudeWeb
     )
 }
 pub fn supports_accounts(kind: Kind) -> bool {

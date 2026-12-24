@@ -63,7 +63,7 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
 }
 fn help_matches(kind: Kind, text: &str) -> bool {
     match kind {
-        Kind::ClaudeWeb | Kind::QwenWeb => false,
+        Kind::ClaudeWeb => false,
         Kind::Pi | Kind::Omp => text.contains("--mode") && text.contains("rpc"),
         Kind::Fx => {
             text.contains("acp") && (text.contains("fx.sh") || text.contains("coding agent"))

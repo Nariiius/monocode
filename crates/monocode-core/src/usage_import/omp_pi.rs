@@ -346,6 +346,7 @@ pub(crate) fn parse_omp_pi_incremental(
         let receipt_id = format!("{}:{}:{}", source.harness, effective_session, entry_id);
 
         let receipt = UsageReceipt {
+            kiro_credits: None,
             id: receipt_id.clone(),
             session_id: Some(effective_session.clone()),
             project: project.clone(),

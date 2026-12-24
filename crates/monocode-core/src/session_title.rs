@@ -86,9 +86,8 @@ impl TextModel {
 }
 
 pub fn supports(kind: Kind) -> bool {
-    // Browser transports cannot run an isolated background request. Freebuff
-    // reuses model-scoped native sessions; use the local milestone label there.
-    !kind.is_web() && kind != Kind::Freebuff
+    // Browser transports cannot run an isolated background request.
+    !kind.is_web()
 }
 pub fn prompt(message: &str) -> String {
     format!(

@@ -85,9 +85,29 @@ impl AccessMode {
         }
     }
 }
+/// Why the host is starting a turn. Generated recovery requests are never
+/// presented as text authored by the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnIntent {
+    #[default]
+    User,
+    Retry,
+    Continue,
+    Resume,
+}
+impl TurnIntent {
+    pub fn is_continuation(self) -> bool {
+        matches!(self, Self::Continue | Self::Resume)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Turn-local transport intent; never inherited by the next user message.
+    #[serde(skip)]
+    pub turn_intent: TurnIntent,
     /// Explicit per-session OMP prompt-cache warming mode. Never starts inference by itself.
     pub cache_warming: Option<String>,
     #[serde(skip)]
@@ -118,6 +138,10 @@ pub struct Settings {
     /// message remains the transcript and queue label.
     #[serde(skip)]
     pub prepared_prompt: Option<String>,
+    #[serde(skip)]
+    pub skill_catalog: crate::skills::Catalog,
+    #[serde(skip)]
+    pub prompt_has_context: bool,
     /// Immutable identity captured for this newly submitted turn.
     #[serde(skip)]
     pub turn_model: Option<TurnInfo>,
@@ -125,6 +149,8 @@ pub struct Settings {
     pub disable_claude_hooks: bool,
     #[serde(skip)]
     pub environment: std::collections::HashMap<String, String>,
+    #[serde(skip)]
+    pub provider_configuration_revision: Option<u64>,
     #[serde(skip)]
     pub mono: Option<MonoContext>,
     #[serde(skip)]
@@ -226,6 +252,8 @@ pub struct TurnMetrics {
     pub cache_write_tokens: u64,
     /// Reasoning or unclassified tokens reported outside the named categories.
     pub other_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiro_credits: Option<f64>,
     #[serde(alias = "cacheHitPercent")]
     pub cache_hit_percent: Option<f64>,
 }
@@ -237,6 +265,7 @@ impl TurnMetrics {
             || self.cache_write_tokens > 0
             || self.other_tokens > 0
             || self.cache_hit_percent.is_some()
+            || self.kiro_credits.is_some()
     }
 }
 #[derive(Clone, Debug, PartialEq)]

@@ -53,7 +53,7 @@ pub fn review_index(cwd: &Path, previous: Option<&DiffIndex>) -> Result<DiffInde
         ],
     )
     .ok_or_else(|| "Could not read Git status".to_string())?;
-    let prefix = git_stdout(&root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let prefix = repo_prefix(&root).unwrap_or_default();
     let previous: HashMap<_, _> = previous
         .into_iter()
         .flat_map(|i| &i.files)
@@ -216,10 +216,7 @@ pub fn file_diff(cwd: &Path, relative: &str, staged: bool) -> Result<FileDiff, S
     let root = expand_home(cwd);
     let relative = resolve_repo_path(&root, relative)?;
     let abs = root.join(&relative);
-    if !git_is_work_tree(&root) {
-        return Err("Not a git repository".into());
-    }
-    let prefix = git_stdout(&root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let prefix = repo_prefix(&root).ok_or("Not a git repository")?;
     let index_spec = format!(":{prefix}{relative}");
     let (original, current) = if staged {
         let head_spec = format!("HEAD:{prefix}{relative}");
@@ -266,9 +263,13 @@ pub fn commit_files(cwd: &Path, sha: &str) -> Result<Vec<ChangedFile>, String> {
                 "--no-commit-id",
                 "-r",
                 "--root",
+                "--diff-merges=first-parent",
                 "--no-renames",
+                "--relative",
                 kind,
                 &sha,
+                "--",
+                ".",
             ],
         )
     };
@@ -313,15 +314,13 @@ pub fn commit_file_diff(cwd: &Path, sha: &str, relative: &str) -> Result<FileDif
     }
     let root = expand_home(cwd);
     let relative = resolve_repo_path(&root, relative)?;
-    if !git_is_work_tree(&root) {
-        return Err("Not a git repository".into());
-    }
+    let prefix = repo_prefix(&root).ok_or("Not a git repository")?;
     let sha = peel_commit(&root, sha)?;
     let parent = git_stdout(&root, &["rev-parse", "--verify", &format!("{sha}^")]);
     let original = parent
-        .and_then(|parent| git_blob(&root, &format!("{parent}:{relative}")))
+        .and_then(|parent| git_blob(&root, &format!("{parent}:{prefix}{relative}")))
         .unwrap_or_default();
-    let current = git_blob(&root, &format!("{sha}:{relative}")).unwrap_or_default();
+    let current = git_blob(&root, &format!("{sha}:{prefix}{relative}")).unwrap_or_default();
     let status = if original.is_empty() && !current.is_empty() {
         "added"
     } else if !original.is_empty() && current.is_empty() {
@@ -353,6 +352,8 @@ pub fn stage_contents(cwd: &Path, relative: &str, contents: &[u8]) -> Result<(),
     if contents.len() as u64 > MAX_TEXT_FILE_BYTES {
         return Err("File too large".into());
     }
+    let prefix = repo_prefix(&root).ok_or("Not a git repository")?;
+    let index_path = format!("{prefix}{relative}");
     let hash = hash_object(&root, &relative, contents)?;
     let mode = index_mode(&root, &relative).unwrap_or_else(|| "100644".into());
     git_checked(
@@ -363,7 +364,7 @@ pub fn stage_contents(cwd: &Path, relative: &str, contents: &[u8]) -> Result<(),
             "--cacheinfo",
             &mode,
             &hash,
-            &relative,
+            &index_path,
         ],
     )
 }
@@ -411,7 +412,10 @@ fn peel_commit(root: &Path, spec: &str) -> Result<String, String> {
     .ok_or_else(|| "Unknown commit".into())
 }
 fn index_mode(root: &Path, relative: &str) -> Option<String> {
-    let out = git_run(root, &["ls-files", "--stage", "--", relative])?;
+    let out = git_run(
+        root,
+        &["--literal-pathspecs", "ls-files", "--stage", "--", relative],
+    )?;
     let mode = out.lines().next()?.split_whitespace().next()?;
     (mode.len() == 6 && mode.bytes().all(|b| b.is_ascii_digit())).then(|| mode.to_string())
 }

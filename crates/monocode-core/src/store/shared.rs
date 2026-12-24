@@ -1579,6 +1579,39 @@ impl Store {
         sql(tx.commit())?;
         Ok(out)
     }
+    pub(super) fn shared_apply_project_move(
+        &self,
+        planned: &[(super::MovedSession, bool)],
+    ) -> Result<(), String> {
+        let has_in_flight = has_table(&self.conn, "in_flight_sessions")?;
+        for (moved, clear_context) in planned {
+            let id = moved.session.id;
+            let mut fields = vec![
+                ("cwd", json!(moved.session.cwd)),
+                ("branch", Value::Null),
+                ("worktree_cwd", Value::Null),
+                ("worktree_removed", json!(0)),
+                ("sidebar_hidden", json!(0)),
+            ];
+            if *clear_context {
+                fields.push(("provider_session_id", Value::Null));
+                fields.push(("context_used", Value::Null));
+                fields.push(("context_window", Value::Null));
+            }
+            self.shared_patch(id, &fields)?;
+            if *clear_context {
+                self.shared_save_setting(&format!("context-estimated:{id}"), "false")?;
+            }
+            if has_in_flight {
+                sql(self.conn.execute(
+                    "UPDATE in_flight_sessions SET cwd=?2 WHERE session_id=?1",
+                    params![self.persisted_session_id(id)?, moved.session.cwd],
+                ))?;
+            }
+            self.shared_save_agent_preferences(id, &moved.settings)?;
+        }
+        Ok(())
+    }
     pub(super) fn shared_search(
         &self,
         query: &str,

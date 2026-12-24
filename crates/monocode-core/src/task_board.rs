@@ -177,6 +177,89 @@ fn save(path: &Path, board: &Board) -> Result<(), String> {
     file.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }
+fn board_path(root: &Path, session: i64) -> std::path::PathBuf {
+    root.join("session-tasks").join(format!("{session}.json"))
+}
+/// The board saved for a session, read straight from disk. A running provider
+/// may have updated it after the last transcript row, so the panel reads it too.
+pub fn load(root: &Path, session: i64) -> Option<(u64, TaskList)> {
+    let bytes = crate::documents::read(&board_path(root, session)).ok()?;
+    let board: Board = serde_json::from_slice(&bytes).ok()?;
+    (board.revision > 0 && !board.plan.items.is_empty()).then_some((board.revision, board.plan))
+}
+fn replace(root: &Path, session: i64, plan: TaskList) -> Result<(), String> {
+    let path = board_path(root, session);
+    let dir = path.parent().ok_or("Task directory missing")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let revision = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Board>(&bytes).ok())
+        .map_or(0, |board| board.revision);
+    save(
+        &path,
+        &Board {
+            revision: revision.saturating_add(1),
+            plan,
+        },
+    )
+}
+fn task(text: String, status: crate::tool::tasks::TaskStatus, phase: &str) -> crate::tool::tasks::Task {
+    crate::tool::tasks::Task {
+        id: None,
+        text,
+        status,
+        blocker: None,
+        details: None,
+        notes: Vec::new(),
+        phase: Some(phase.to_string()),
+    }
+}
+/// Starts the board for a new goal: the objective, then one task per done
+/// check. Call it only while no provider run owns the board.
+pub fn seed_goal(
+    root: &Path,
+    session: i64,
+    objective: &str,
+    checks: &[String],
+) -> Result<(), String> {
+    use crate::tool::tasks::TaskStatus::{InProgress, Pending};
+    let mut items = vec![task(objective.trim().to_string(), InProgress, "Goal")];
+    items.extend(
+        checks
+            .iter()
+            .map(|check| task(format!("Passes: {check}"), Pending, "Done checks")),
+    );
+    replace(
+        root,
+        session,
+        TaskList {
+            items,
+            explanation: "Created from the /goal objective".into(),
+            ..Default::default()
+        },
+    )
+}
+/// Records how a goal ended. `completed` marks every task done; otherwise the
+/// goal task takes `fallback` (for example Blocked or Cancelled).
+pub fn settle_goal(
+    root: &Path,
+    session: i64,
+    completed: bool,
+    fallback: crate::tool::tasks::TaskStatus,
+) -> Result<(), String> {
+    use crate::tool::tasks::TaskStatus::Completed;
+    let Some((_, mut plan)) = load(root, session) else {
+        return Ok(());
+    };
+    for item in plan.items.iter_mut() {
+        if completed {
+            item.status = Completed;
+        } else if item.phase.as_deref() == Some("Goal") {
+            item.status = fallback;
+        }
+    }
+    replace(root, session, plan)
+}
 pub fn cli(args: &[String]) -> Result<(), String> {
     let action = args.first().map(String::as_str).unwrap_or("help");
     if action == "help" || action == "--help" {
@@ -270,5 +353,24 @@ mod tests {
         assert_eq!(call(7, &s.token, plan)["ok"], true);
         assert!(matches!(s.drain()[0].panel, Some(Panel::Tasks(_))));
         assert!(dir.path().join("session-tasks/7.json").exists());
+    }
+    #[test]
+    fn goal_seed_and_settle_round_trip_through_the_saved_board() {
+        use crate::tool::tasks::TaskStatus;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(dir.path(), 3).is_none());
+        seed_goal(dir.path(), 3, "Fix parser", &["cargo test".into()]).unwrap();
+        let (revision, plan) = load(dir.path(), 3).unwrap();
+        assert_eq!(revision, 1);
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.items[0].status, TaskStatus::InProgress);
+        assert_eq!(plan.items[1].text, "Passes: cargo test");
+        // A provider run starts from the seeded board and keeps its revision.
+        let server = Server::start(dir.path(), 3).unwrap();
+        drop(server);
+        settle_goal(dir.path(), 3, true, TaskStatus::Blocked).unwrap();
+        let (revision, plan) = load(dir.path(), 3).unwrap();
+        assert_eq!(revision, 2);
+        assert!(plan.items.iter().all(|t| t.status == TaskStatus::Completed));
     }
 }

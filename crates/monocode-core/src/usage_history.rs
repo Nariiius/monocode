@@ -9,7 +9,7 @@ use crate::agent::TurnInfo;
 #[cfg(test)]
 use crate::agent::TurnMetrics;
 use chrono::{Local, TimeZone};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,7 +36,7 @@ const SOURCE_TURN_EXISTS_EXCLUDING: &str = "SELECT EXISTS(
 
 mod analytics;
 pub mod api_pricing;
-pub use analytics::{DailyUsage, UsageDashboard, MAX_TREND_DAYS};
+pub use analytics::{DailyUsage, MAX_TREND_DAYS, UsageDashboard};
 
 /// Errors encountered while operating the usage ledger.
 #[derive(Debug)]
@@ -127,6 +127,8 @@ pub struct UsageReceipt {
     /// Reported reasoning or otherwise unclassified tokens, separate from output.
     #[serde(default)]
     pub other_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_credits: Option<f64>,
     /// Explicit or pre-calculated USD cost, if known.
     pub cost_usd: Option<f64>,
 }
@@ -134,6 +136,14 @@ pub struct UsageReceipt {
 impl UsageReceipt {
     /// Validates receipt fields: rejects nonfinite/negative costs and invalid timing.
     pub fn validate(&self) -> Result<(), UsageError> {
+        if self
+            .kiro_credits
+            .is_some_and(|credits| !credits.is_finite() || credits < 0.0)
+        {
+            return Err(UsageError::InvalidReceipt(
+                "Invalid Kiro credit amount".into(),
+            ));
+        }
         let total = self
             .input_tokens
             .checked_add(self.output_tokens)
@@ -255,6 +265,7 @@ impl UsageReceipt {
             cache_read_tokens: m.cache_read_tokens,
             cache_write_tokens: m.cache_write_tokens,
             other_tokens: m.other_tokens,
+            kiro_credits: m.kiro_credits,
             cost_usd: explicit_cost,
         };
         receipt.validate()?;
@@ -393,6 +404,8 @@ pub struct UsageSummary {
     /// Reported reasoning or otherwise unclassified tokens, separate from output.
     #[serde(default)]
     pub other_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_credits: Option<f64>,
     /// Total tokens includes reasoning/other without changing named categories.
     pub total_tokens: u64,
     /// Sum of estimated cost in USD for turns where pricing was available.
@@ -472,6 +485,8 @@ pub struct ModelUsage {
     /// Reported reasoning or otherwise unclassified tokens, separate from output.
     #[serde(default)]
     pub other_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_credits: Option<f64>,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing: bool,
@@ -493,6 +508,8 @@ pub struct ProviderUsage {
     /// Reported reasoning or otherwise unclassified tokens, separate from output.
     #[serde(default)]
     pub other_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_credits: Option<f64>,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing_count: u64,
@@ -512,6 +529,8 @@ pub struct AccountUsage {
     /// Reported reasoning or otherwise unclassified tokens, separate from output.
     #[serde(default)]
     pub other_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_credits: Option<f64>,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing_count: u64,
@@ -530,6 +549,8 @@ pub struct ProjectUsage {
     /// Reported reasoning or otherwise unclassified tokens, separate from output.
     #[serde(default)]
     pub other_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_credits: Option<f64>,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
     pub unknown_pricing_count: u64,
@@ -711,6 +732,22 @@ pub struct UsageFilterOptions {
     pub projects: Vec<String>,
 }
 
+/// Collapses cosmetic differences in a model id: stray whitespace and a path
+/// segment repeated back to back (`openrouter/openrouter/free`).
+pub fn canonical_model(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return "unknown".into();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in trimmed.split('/') {
+        if parts.last() != Some(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join("/")
+}
+
 /// Helper to construct a canonical stable receipt key from session and turn identifiers.
 pub fn native_receipt_key(session_id: &str, turn_id: impl std::fmt::Display) -> String {
     format!("{session_id}:{turn_id}")
@@ -886,6 +923,17 @@ impl Ledger {
         if !has_other {
             conn.execute(
                 "ALTER TABLE usage_receipts ADD COLUMN other_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let has_credits: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_receipts') WHERE name='kiro_credits')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_credits {
+            conn.execute(
+                "ALTER TABLE usage_receipts ADD COLUMN kiro_credits REAL",
                 [],
             )?;
         }
@@ -1318,8 +1366,8 @@ impl Ledger {
                 id, session_id, project, provider, account_id,
                 model, model_id, started_at, completed_at, duration_ms,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens, kiro_credits
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO NOTHING",
             params![
                 receipt.id,
@@ -1341,6 +1389,7 @@ impl Ledger {
                 now as i64,
                 automatic_cost_usd,
                 receipt.other_tokens as i64,
+                receipt.kiro_credits,
             ],
         )?;
 
@@ -1390,8 +1439,8 @@ impl Ledger {
                     id, session_id, project, provider, account_id,
                     model, model_id, started_at, completed_at, duration_ms,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens, kiro_credits
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(id) DO NOTHING",
             )?;
 
@@ -1461,6 +1510,7 @@ impl Ledger {
                     now as i64,
                     automatic_cost_usd,
                     receipt.other_tokens as i64,
+                    receipt.kiro_credits,
                 ])?;
 
                 if rows > 0 {
@@ -1507,7 +1557,9 @@ impl Ledger {
     ) -> Result<usize, UsageError> {
         for (receipt, _) in items {
             receipt.validate()?;
-            if !receipt.id.starts_with("native:") {
+            if !(receipt.id.starts_with("native:")
+                || (receipt.provider == "kiro" && receipt.id.starts_with("live:")))
+            {
                 return Err(UsageError::InvalidReceipt(format!(
                     "Receipt id '{}' is not native (expected prefix 'native:')",
                     receipt.id
@@ -1567,8 +1619,8 @@ impl Ledger {
                     id, session_id, project, provider, account_id,
                     model, model_id, started_at, completed_at, duration_ms,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    cost_usd, cost_kind, created_at, automatic_cost_usd, other_tokens, kiro_credits
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(id) DO UPDATE SET
                     session_id = excluded.session_id,
                     project = excluded.project,
@@ -1584,6 +1636,7 @@ impl Ledger {
                     cache_read_tokens = excluded.cache_read_tokens,
                     cache_write_tokens = excluded.cache_write_tokens,
                     other_tokens = excluded.other_tokens,
+                    kiro_credits = excluded.kiro_credits,
                     cost_usd = excluded.cost_usd,
                     cost_kind = excluded.cost_kind,
                     automatic_cost_usd = excluded.automatic_cost_usd
@@ -1602,6 +1655,7 @@ impl Ledger {
                     usage_receipts.cache_read_tokens IS NOT excluded.cache_read_tokens OR
                     usage_receipts.cache_write_tokens IS NOT excluded.cache_write_tokens OR
                     usage_receipts.other_tokens IS NOT excluded.other_tokens OR
+                    usage_receipts.kiro_credits IS NOT excluded.kiro_credits OR
                     usage_receipts.cost_usd IS NOT excluded.cost_usd OR
                     usage_receipts.cost_kind IS NOT excluded.cost_kind OR
                     usage_receipts.automatic_cost_usd IS NOT excluded.automatic_cost_usd",
@@ -1632,6 +1686,15 @@ impl Ledger {
             let mut source_turn_stmt = tx.prepare(SOURCE_TURN_EXISTS_EXCLUDING)?;
 
             for (receipt, prov_opt) in items {
+                if receipt.provider == "kiro" && receipt.id.starts_with("live:") {
+                    refreshed += tx.execute(
+                        "UPDATE usage_receipts SET kiro_credits = ?1
+                         WHERE id = ?2 AND provider = 'kiro' AND kiro_credits IS NULL
+                           AND ?1 IS NOT NULL",
+                        params![receipt.kiro_credits, receipt.id],
+                    )?;
+                    continue;
+                }
                 if let Some(prov) = prov_opt {
                     if prov.is_copy {
                         continue;
@@ -1681,6 +1744,7 @@ impl Ledger {
                     now as i64,
                     automatic_cost_usd,
                     receipt.other_tokens as i64,
+                    receipt.kiro_credits,
                 ])?;
 
                 let mut prov_rows = 0;
@@ -1840,7 +1904,7 @@ impl Ledger {
                 COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0),
                 SUM(CASE WHEN cost_kind = 'recorded' THEN cost_usd ELSE NULL END),
-                SUM(cost_usd), COALESCE(SUM(other_tokens), 0)
+                SUM(cost_usd), COALESCE(SUM(other_tokens), 0), SUM(kiro_credits)
              FROM usage_receipts {where_clause}"
         );
 
@@ -1869,6 +1933,7 @@ impl Ledger {
                 input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(UsageSummary {
+                kiro_credits: row.get(12)?,
                 receipt_count: count.max(0) as u64,
                 duration_ms: duration.max(0) as u64,
                 input_tokens: input_u64,
@@ -1917,7 +1982,7 @@ impl Ledger {
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
                 COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0),
-                provider, COALESCE(SUM(other_tokens), 0)
+                provider, COALESCE(SUM(other_tokens), 0), SUM(kiro_credits)
              FROM usage_receipts {where_clause}
              GROUP BY provider, model
              ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, provider, model"
@@ -1943,6 +2008,7 @@ impl Ledger {
                 input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(ModelUsage {
+                kiro_credits: row.get(10)?,
                 provider: row.get(8)?,
                 model,
                 receipt_count: count.max(0) as u64,
@@ -1959,10 +2025,35 @@ impl Ledger {
             })
         })?;
 
-        let mut models = Vec::new();
+        let mut models: Vec<ModelUsage> = Vec::new();
         for r in model_rows {
-            models.push(r?);
+            let mut row = r?;
+            row.model = canonical_model(&row.model);
+            // Spellings of one model (for example a repeated provider prefix)
+            // arrive as separate groups. Merge them into one row.
+            if let Some(existing) = models
+                .iter_mut()
+                .find(|m| m.provider == row.provider && m.model == row.model)
+            {
+                existing.receipt_count += row.receipt_count;
+                existing.input_tokens += row.input_tokens;
+                existing.output_tokens += row.output_tokens;
+                existing.cache_read_tokens += row.cache_read_tokens;
+                existing.cache_write_tokens += row.cache_write_tokens;
+                existing.other_tokens += row.other_tokens;
+                existing.total_tokens += row.total_tokens;
+                existing.cost_usd = match (existing.cost_usd, row.cost_usd) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+                existing.known_pricing_count += row.known_pricing_count;
+                existing.unknown_pricing_count += row.unknown_pricing_count;
+                existing.unknown_pricing |= row.unknown_pricing;
+            } else {
+                models.push(row);
+            }
         }
+        models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
 
         // 2. Providers breakdown
         let sql_prov = format!(
@@ -1974,7 +2065,7 @@ impl Ledger {
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
-                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0)
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0), SUM(kiro_credits)
              FROM usage_receipts {where_clause}
              GROUP BY provider
              ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, provider"
@@ -2000,6 +2091,7 @@ impl Ledger {
                 input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(ProviderUsage {
+                kiro_credits: row.get(9)?,
                 provider,
                 receipt_count: count.max(0) as u64,
                 input_tokens: input_u64,
@@ -2030,7 +2122,7 @@ impl Ledger {
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
-                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0)
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0), SUM(kiro_credits)
              FROM usage_receipts {where_clause}
              GROUP BY provider, account_id
              ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, provider, account_id"
@@ -2057,6 +2149,7 @@ impl Ledger {
                 input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(AccountUsage {
+                kiro_credits: row.get(10)?,
                 provider,
                 account_id,
                 receipt_count: count.max(0) as u64,
@@ -2087,7 +2180,7 @@ impl Ledger {
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(cache_write_tokens), 0),
                 SUM(cost_usd),
-                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0)
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(other_tokens), 0), SUM(kiro_credits)
              FROM usage_receipts {where_clause}
              GROUP BY project
              ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + other_tokens) DESC, project"
@@ -2113,6 +2206,7 @@ impl Ledger {
                 input_u64 + output_u64 + cache_read_u64 + cache_write_u64 + other_tokens;
 
             Ok(ProjectUsage {
+                kiro_credits: row.get(9)?,
                 project,
                 receipt_count: count.max(0) as u64,
                 input_tokens: input_u64,
@@ -2274,7 +2368,7 @@ impl Ledger {
                 id, session_id, project, provider, account_id,
                 model, model_id, started_at, completed_at, duration_ms,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                cost_usd, other_tokens
+                cost_usd, other_tokens, kiro_credits
              FROM usage_receipts {where_clause} {limit_clause}"
         );
 
@@ -2315,6 +2409,7 @@ impl Ledger {
                 cache_read_tokens: cache_read_tokens.max(0) as u64,
                 cache_write_tokens: cache_write_tokens.max(0) as u64,
                 other_tokens: row.get::<_, i64>(15)?.max(0) as u64,
+                kiro_credits: row.get(16)?,
                 cost_usd,
             })
         })?;
@@ -2351,8 +2446,34 @@ impl Ledger {
 mod tests {
     use super::*;
 
+    #[test]
+    fn kiro_credits_follow_receipt_filters_without_changing_token_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path().join("usage.sqlite")).unwrap();
+        let mut receipt = test_receipt("kiro-credits", "kiro", "auto");
+        receipt.kiro_credits = Some(0.375);
+        receipt.project = Some("/project".into());
+        receipt.session_id = Some("session".into());
+        ledger.record(&receipt).unwrap();
+        assert!(!ledger.record(&receipt).unwrap());
+        let report = ledger
+            .query_report(&UsageFilter::new().session("session"))
+            .unwrap();
+        assert_eq!(report.summary.kiro_credits, Some(0.375));
+        assert_eq!(report.projects[0].kiro_credits, Some(0.375));
+        assert_eq!(report.summary.total_tokens, receipt.total_tokens());
+        assert_eq!(
+            ledger
+                .query(&UsageFilter::new().session("other"))
+                .unwrap()
+                .kiro_credits,
+            None
+        );
+    }
+
     pub(super) fn test_receipt(id: &str, provider: &str, model: &str) -> UsageReceipt {
         UsageReceipt {
+            kiro_credits: None,
             other_tokens: 0,
             id: id.into(),
             session_id: Some("session-1".into()),
@@ -2641,6 +2762,7 @@ mod tests {
                 output_tokens: 0,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
+                kiro_credits: None,
                 cache_hit_percent: None,
             }),
             ..Default::default()
@@ -2668,6 +2790,7 @@ mod tests {
             cache_read_tokens: 200,
             cache_write_tokens: 0,
             total_tokens: 1200,
+            kiro_credits: None,
             estimated_cost_usd: None,
             unknown_pricing_count: 0,
             known_pricing_count: 1,
@@ -2746,6 +2869,7 @@ mod tests {
                 output_tokens: 150,
                 cache_read_tokens: 50,
                 cache_write_tokens: 25,
+                kiro_credits: None,
                 cache_hit_percent: None,
             }),
         };
@@ -2962,9 +3086,11 @@ mod tests {
         assert_eq!(vip_summary.estimated_cost_usd, Some(6.00));
 
         // Reset account override: reverts to generic override or unpriced
-        assert!(ledger
-            .reset_price_override("anthropic", Some("vip-account"), "claude-custom")
-            .unwrap());
+        assert!(
+            ledger
+                .reset_price_override("anthropic", Some("vip-account"), "claude-custom")
+                .unwrap()
+        );
         let vip_reverted = ledger
             .query(&UsageFilter::new().account("vip-account"))
             .unwrap();
@@ -2996,9 +3122,11 @@ mod tests {
             cost_kind: Some(CostKind::Recorded),
             ..Default::default()
         };
-        assert!(ledger
-            .record_with_provenance(&r_recorded, Some(&prov))
-            .unwrap());
+        assert!(
+            ledger
+                .record_with_provenance(&r_recorded, Some(&prov))
+                .unwrap()
+        );
 
         // Set a price override for gpt-4o with different rates ($1/M and $2/M = $3 total)
         let override_pricing =
@@ -3302,9 +3430,11 @@ mod tests {
                 provider_turn_id: Some("same-turn-with-two-requests".into()),
                 ..Default::default()
             };
-            assert!(ledger
-                .record_with_provenance(&receipt, Some(&provenance))
-                .unwrap());
+            assert!(
+                ledger
+                    .record_with_provenance(&receipt, Some(&provenance))
+                    .unwrap()
+            );
         }
         assert_eq!(ledger.query(&UsageFilter::new()).unwrap().receipt_count, 2);
     }
@@ -3329,9 +3459,11 @@ mod tests {
             cost_kind: Some(CostKind::Estimated),
             ..Default::default()
         };
-        assert!(ledger
-            .record_with_provenance(&old_receipt, Some(&old_prov))
-            .unwrap());
+        assert!(
+            ledger
+                .record_with_provenance(&old_receipt, Some(&old_prov))
+                .unwrap()
+        );
 
         let initial_query = ledger.query(&UsageFilter::new()).unwrap();
         assert_eq!(initial_query.receipt_count, 1);
@@ -3389,9 +3521,11 @@ mod tests {
             cost_kind: Some(CostKind::Recorded),
             ..Default::default()
         };
-        assert!(ledger
-            .record_with_provenance(&live_receipt, Some(&live_prov))
-            .unwrap());
+        assert!(
+            ledger
+                .record_with_provenance(&live_receipt, Some(&live_prov))
+                .unwrap()
+        );
 
         // 2. Refresh batch must reject non-native receipt IDs
         let mut invalid_receipt =
@@ -3450,9 +3584,11 @@ mod tests {
             cost_kind: Some(CostKind::Estimated),
             ..Default::default()
         };
-        assert!(ledger
-            .record_with_provenance(&receipt, Some(&prov))
-            .unwrap());
+        assert!(
+            ledger
+                .record_with_provenance(&receipt, Some(&prov))
+                .unwrap()
+        );
 
         // 2. Set price override for openai / gpt-4o: $2/M input, $3/M output = $5 total
         let price =
@@ -3589,5 +3725,24 @@ mod tests {
 
         // Verify bill was NOT created
         assert_eq!(ledger.query(&UsageFilter::new()).unwrap().receipt_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod canonical_model_tests {
+    use super::canonical_model;
+
+    #[test]
+    fn repeated_path_segments_and_blanks_collapse() {
+        assert_eq!(
+            canonical_model("openrouter/openrouter/free"),
+            "openrouter/free"
+        );
+        assert_eq!(canonical_model("  openrouter/free "), "openrouter/free");
+        assert_eq!(
+            canonical_model("openai-codex/gpt-6-astra"),
+            "openai-codex/gpt-6-astra"
+        );
+        assert_eq!(canonical_model(""), "unknown");
     }
 }

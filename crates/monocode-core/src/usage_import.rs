@@ -1,11 +1,12 @@
 //! Historical token usage import across native provider histories.
 //!
-//! Imports recorded usage metrics from OMP, Pi, Claude, Codex, and OpenCode histories
-//! into the durable SQLite usage ledger without scraping transcripts or estimating tokens.
+//! Imports native usage into the durable SQLite ledger. For Kiro, saved credits
+//! are reported by the CLI and token counts are estimated from saved turn events.
 
 mod checkpoint;
 mod claude;
 mod codex;
+mod kiro;
 mod omp_pi;
 mod opencode;
 
@@ -98,6 +99,37 @@ pub struct SourceReport {
     pub receipts_ambiguous: usize,
     pub errors: Vec<String>,
     pub last_scan_ms: u64,
+    /// Expected behaviours of the source format. They explain how records were
+    /// counted but do not lower coverage.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// Parser remarks that describe how a format is counted. They are not data loss.
+const INFORMATIONAL_REASONS: [&str; 3] = [
+    "Native cumulative counters reset; counted the new counter epoch",
+    "Legacy Codex records use immutable event fingerprints, not native request IDs",
+    CURSOR_NOTE,
+];
+
+/// Cursor's local chat files hold no token counts or timestamps, so nothing
+/// is imported from them. New turns are estimated as they finish.
+const CURSOR_NOTE: &str =
+    "Cursor stores no token counts; its usage is estimated from turns as they finish";
+
+/// Splits a joined coverage reason into unique, ordered entries.
+pub fn split_reasons(joined: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    joined
+        .split("; ")
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty() && seen.insert(*reason))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_informational(reason: &str) -> bool {
+    INFORMATIONAL_REASONS.contains(&reason)
 }
 
 impl SourceReport {
@@ -326,6 +358,24 @@ fn now_ms() -> u64 {
 ///
 /// Incremental checkpoints are maintained beside the ledger to skip unchanged files.
 /// Incomplete trailing JSON, compressed files, and independent source failures are handled gracefully.
+/// Sources scanned by the usage dashboard and used to link live receipts.
+pub fn default_sources(store: &crate::store::Store) -> Result<Vec<Source>, String> {
+    let mut sources = crate::session_discovery::default_sources(store)?;
+    if let Some(root) = crate::accounts::home()
+        .as_deref()
+        .map(crate::skills::kiro_home)
+        .filter(|root| root.join("sessions").is_dir())
+    {
+        sources.push(Source {
+            harness: "kiro".into(),
+            account: crate::accounts::DEFAULT.into(),
+            label: "Kiro CLI".into(),
+            root,
+        });
+    }
+    Ok(sources)
+}
+
 pub fn refresh(ledger_path: &Path, sources: &[Source], cancel: &AtomicBool) -> ImportReport {
     refresh_with_progress(ledger_path, sources, cancel, |_| {})
 }
@@ -418,6 +468,7 @@ where
                         receipts_ambiguous: 0,
                         errors: vec![error.to_string()],
                         last_scan_ms: now,
+                        notes: Vec::new(),
                     })
                     .collect(),
                 total_scanned: 0,
@@ -465,6 +516,7 @@ where
             receipts_ambiguous: 0,
             errors: Vec::new(),
             last_scan_ms: now_ms(),
+            notes: Vec::new(),
         };
         on_progress(ImportProgress {
             phase: ImportPhase::Discovering,
@@ -545,6 +597,11 @@ where
                 "claude" => claude::parse_claude_file(source, &path, cancel),
                 "codex" => codex::parse_codex_file(source, &path, cancel),
                 "opencode" => opencode::parse_opencode_source(source, &path, cancel),
+                "kiro" => kiro::parse(source, &path, cancel),
+                "cursor" => Ok(ParseOutcome {
+                    items: Vec::new(),
+                    partial_reasons: vec![CURSOR_NOTE.into()],
+                }),
                 _ => {
                     source_partial_reasons
                         .push(format!("Unsupported history harness '{}'", source.harness));
@@ -680,6 +737,11 @@ where
         // Formulate final coverage status
         let mut seen_reasons = HashSet::new();
         source_partial_reasons.retain(|reason| seen_reasons.insert(reason.clone()));
+        let (notes, real): (Vec<_>, Vec<_>) = std::mem::take(&mut source_partial_reasons)
+            .into_iter()
+            .partition(|reason| is_informational(reason));
+        source_partial_reasons = real;
+        report.notes = notes;
         if report.receipts_ambiguous > 0 {
             report.coverage = SourceCoverage::Ambiguous {
                 reason: if amb_reasons.is_empty() {
@@ -705,15 +767,41 @@ where
         let namespace = source_namespace(source);
         if unchanged_files > 0 {
             if let Some(previous) = checkpoint_store.source_coverage.get(&namespace) {
+                // Earlier versions stored informational notes and repeated reasons
+                // inside the partial reason. Normalise before merging.
+                let previous = match previous {
+                    SourceCoverage::Partial { reason } => {
+                        let kept: Vec<_> = split_reasons(reason)
+                            .into_iter()
+                            .filter(|entry| !is_informational(entry))
+                            .collect();
+                        if kept.is_empty() {
+                            SourceCoverage::Full
+                        } else {
+                            SourceCoverage::Partial {
+                                reason: kept.join("; "),
+                            }
+                        }
+                    }
+                    other => other.clone(),
+                };
                 if !matches!(previous, SourceCoverage::Full) {
-                    report.coverage = match (&report.coverage, previous) {
+                    report.coverage = match (&report.coverage, &previous) {
                         (SourceCoverage::Full, _) => previous.clone(),
                         (
                             SourceCoverage::Partial { reason },
                             SourceCoverage::Partial { reason: old },
-                        ) if !reason.contains(old) => SourceCoverage::Partial {
-                            reason: format!("{old}; {reason}"),
-                        },
+                        ) => {
+                            let mut merged = split_reasons(old);
+                            for entry in split_reasons(reason) {
+                                if !merged.contains(&entry) {
+                                    merged.push(entry);
+                                }
+                            }
+                            SourceCoverage::Partial {
+                                reason: merged.join("; "),
+                            }
+                        }
                         (_, SourceCoverage::Ambiguous { .. }) => previous.clone(),
                         _ => report.coverage,
                     };
@@ -850,6 +938,27 @@ fn reconcile_with_live_receipts(
                 kept_items.push(duplicate);
                 continue;
             }
+            if item.receipt.provider == "kiro" {
+                let mut matches = existing_receipts.iter().filter(|live| {
+                    live.receipt_id.starts_with("live:")
+                        && match (live.started_at, live.completed_at, item.receipt.completed_at) {
+                            (Some(start), Some(end), Some(at)) => at >= start && at <= end,
+                            _ => false,
+                        }
+                });
+                if let Some(live) = matches.next() {
+                    if matches.next().is_some() {
+                        ambiguous_count += 1;
+                        reasons.push("Saved Kiro turn overlaps multiple live receipts".into());
+                    } else {
+                        // Preserve live token estimates and fill credits from the saved turn.
+                        let mut matched = item;
+                        matched.receipt.id = live.receipt_id.clone();
+                        kept_items.push(matched);
+                    }
+                    continue;
+                }
+            }
             if has_unlinked_live {
                 // If there are live receipts in this session whose identity cannot be linked
                 // and timestamps or token totals overlap, mark as ambiguous to avoid double counting
@@ -896,11 +1005,19 @@ fn query_existing_session_receipts(
     account: &str,
 ) -> Result<Vec<ExistingReceiptRow>, rusqlite::Error> {
     let mut stmt = conn.prepare(
+        // Two indexed lookups joined by UNION. One `OR` across both tables forced
+        // a scan of every receipt for each session, which took minutes on a
+        // large ledger.
         "SELECT r.id, r.started_at, r.completed_at, p.source_turn_id, p.provider_turn_id
+         FROM receipt_provenance p
+         JOIN usage_receipts r ON r.id = p.receipt_id
+         WHERE p.source_session_id = ?2
+         UNION
+         SELECT r.id, r.started_at, r.completed_at, p.source_turn_id, p.provider_turn_id
          FROM usage_receipts r
          LEFT JOIN receipt_provenance p ON r.id = p.receipt_id
-         WHERE p.source_session_id = ?2 OR (r.session_id = ?1 AND r.provider = ?3
-             AND COALESCE(r.account_id,'') = ?4 AND p.source_session_id IS NULL)",
+         WHERE r.session_id = ?1 AND r.provider = ?3
+             AND COALESCE(r.account_id,'') = ?4 AND p.source_session_id IS NULL",
     )?;
 
     let rows = stmt.query_map(

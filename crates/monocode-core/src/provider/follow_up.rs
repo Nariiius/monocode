@@ -52,11 +52,15 @@ impl Protocol {
         }
         let mut request = self.request.clone();
         request.settings.attachments = message.attachments.clone();
-        request.prompt = super::commands::prepare_prompt(
+        request.prompt = super::commands::prepare_prompt_with_catalog(
             request.kind,
             message.prepared_prompt.as_deref().unwrap_or(&message.text),
             &request.cwd.to_string_lossy(),
             &message.attachments,
+            message
+                .skill_catalog
+                .as_ref()
+                .unwrap_or(&request.settings.skill_catalog),
         )?;
         // A retained message can be retried after its acknowledgement deadline.
         // Never let a late reply from that attempt acknowledge the retry.

@@ -69,7 +69,7 @@ fn participant_switch_restores_its_own_model_account_and_session() {
 
 #[test]
 fn web_catch_up_attributes_all_public_prose_and_omits_private_rows() {
-    for provider in ["claude-web", "qwen-web"] {
+    for provider in ["claude-web"] {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let (_, mut state) = setup(&store, provider);
         let id = state.recipient.clone();
@@ -179,14 +179,14 @@ fn handoff_waits_durably_for_the_user_draft_then_returns_once() {
             )
             .unwrap();
         let next = store
-            .take_room_handoff(session.id, "lead result")
+            .take_room_handoff(session.id, "lead result", false)
             .unwrap()
             .unwrap();
         assert_eq!(next.to, other);
         // A draft can prevent dispatch. Reading the waiting handoff is harmless.
         assert_eq!(
             store
-                .take_room_handoff(session.id, "not the reviewer result")
+                .take_room_handoff(session.id, "not the reviewer result", false)
                 .unwrap()
                 .unwrap()
                 .to,
@@ -205,7 +205,7 @@ fn handoff_waits_durably_for_the_user_draft_then_returns_once() {
             .room_delivered(session.id, &other, None, 0, Some(0))
             .unwrap();
         let back = store
-            .take_room_handoff(session.id, "Found a duplicate retry")
+            .take_room_handoff(session.id, "Found a duplicate retry", false)
             .unwrap()
             .unwrap();
         assert!(back.returning);
@@ -218,7 +218,7 @@ fn handoff_waits_durably_for_the_user_draft_then_returns_once() {
             .room_delivered(session.id, "primary", None, 0, Some(0))
             .unwrap();
         assert!(store
-            .take_room_handoff(session.id, "done")
+            .take_room_handoff(session.id, "done", false)
             .unwrap()
             .is_none());
     }
@@ -235,7 +235,7 @@ fn user_message_and_restart_clear_automatic_handoffs() {
             .room_prompt(session.id, "primary", "New user direction", None)
             .unwrap();
         assert!(store
-            .take_room_handoff(session.id, "old answer")
+            .take_room_handoff(session.id, "old answer", false)
             .unwrap()
             .is_none());
         let (_, exchange) = store
@@ -262,7 +262,7 @@ fn user_message_and_restart_clear_automatic_handoffs() {
 
 #[test]
 fn side_settings_strip_capabilities_and_keep_the_selected_model() {
-    for provider in ["codex", "claude", "omp", "pi", "claude-web", "qwen-web"] {
+    for provider in ["codex", "claude", "omp", "pi", "claude-web"] {
         assert!(can_answer(provider));
     }
     assert!(!can_answer("unknown"));
@@ -325,7 +325,7 @@ fn an_answer_arriving_mid_turn_is_not_marked_as_already_delivered() {
 fn web_side_answers_use_the_explicit_chat_bridge_with_attributed_context() {
     use crate::provider::{self, Event, Kind};
     use std::sync::{atomic::AtomicBool, Arc};
-    for kind in [Kind::ClaudeWeb, Kind::QwenWeb] {
+    for kind in [Kind::ClaudeWeb] {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let (_, state) = setup(&store, kind.id());
         let actor = state.actor(&state.recipient).unwrap();
@@ -347,30 +347,6 @@ fn web_side_answers_use_the_explicit_chat_bridge_with_attributed_context() {
         let mut answer = String::new();
         if kind == Kind::ClaudeWeb {
             let receiver = provider::claude_web::connect();
-            let host = std::thread::spawn(move || {
-                let call = receiver.recv_blocking().unwrap();
-                assert!(call.request.prompt.contains("me: Remember plum"));
-                assert!(call
-                    .request
-                    .prompt
-                    .contains("independent reviewer (gpt-6-luna): Check the retry"));
-                assert!(call.uploads.is_empty());
-                call.events
-                    .send(Ok(vec![Event::Text("plum".into()), Event::Done]))
-                    .unwrap();
-            });
-            provider::run(request, flag, |events| {
-                for event in events {
-                    if let Event::Text(text) = event {
-                        answer.push_str(&text);
-                    }
-                }
-                Ok(())
-            })
-            .unwrap();
-            host.join().unwrap();
-        } else {
-            let receiver = provider::qwen_web::connect();
             let host = std::thread::spawn(move || {
                 let call = receiver.recv_blocking().unwrap();
                 assert!(call.request.prompt.contains("me: Remember plum"));
@@ -460,5 +436,87 @@ fn launching_a_queued_turn_does_not_change_the_composer_recipient() {
             .unwrap();
         assert_eq!(state.recipient, "primary");
         assert_ne!(state.working, "primary");
+    }
+}
+
+#[test]
+fn a_text_handoff_requires_an_entire_well_formed_message() {
+    let good = r#"MONOCODE_HANDOFF {"agent":"primary","message":"Check this"}"#;
+    assert_eq!(text_handoff(good).unwrap().agent, "primary");
+    for bad in [
+        format!("Here is an example: {good}"),
+        format!("> {good}"),
+        format!("```json\n{good}\n```"),
+        format!("{good}\nEnd"),
+        r#"MONOCODE_HANDOFF {"agent":"primary","message":" "}"#.into(),
+    ] {
+        assert!(text_handoff(&bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn nested_handoffs_return_in_order_and_preserve_read_only_mode() {
+    for store in stores() {
+        let (session, state) = setup(&store, "omp");
+        let reviewer = state.recipient;
+        let state = store
+            .add_room_actor(
+                &session,
+                settings("gpt-6-luna"),
+                "pi",
+                "Verifier",
+                settings("other"),
+            )
+            .unwrap();
+        let verifier = state.recipient;
+        store
+            .queue_room_handoff(session.id, "primary", &reviewer, "review", "review-request")
+            .unwrap();
+        let next = store
+            .take_room_handoff(session.id, "", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.to, reviewer);
+        assert!(next.read_only);
+        let (_, current, binding) = store
+            .activate_room_actor(session.id, &reviewer, settings("gpt-6-luna"), None)
+            .unwrap();
+        store
+            .room_delivered(session.id, &reviewer, None, 0, Some(0))
+            .unwrap();
+        store
+            .queue_room_handoff(session.id, &reviewer, &verifier, "verify", "verify-request")
+            .unwrap();
+        let next = store
+            .take_room_handoff(session.id, "", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.to, verifier);
+        assert!(next.read_only);
+        let (_, current, binding) = store
+            .activate_room_actor(session.id, &verifier, current, binding)
+            .unwrap();
+        store
+            .room_delivered(session.id, &verifier, None, 0, Some(0))
+            .unwrap();
+        let next = store
+            .take_room_handoff(session.id, "Verified", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.to, reviewer);
+        assert!(next.read_only);
+        assert!(next.message.contains("Verifier answered"));
+        store
+            .activate_room_actor(session.id, &reviewer, current, binding)
+            .unwrap();
+        store
+            .room_delivered(session.id, &reviewer, None, 0, Some(0))
+            .unwrap();
+        let next = store
+            .take_room_handoff(session.id, "Reviewed", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.to, "primary");
+        assert!(next.read_only);
     }
 }

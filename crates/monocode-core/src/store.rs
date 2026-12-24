@@ -58,6 +58,14 @@ pub struct Reminder {
     pub fired_at: Option<u64>,
 }
 
+/// Updated session summary and agent settings after moving between projects.
+#[derive(Clone, Debug)]
+pub struct MovedSession {
+    pub session: Session,
+    pub settings: crate::agent::Settings,
+    pub old_cwd: String,
+}
+
 pub struct Store {
     conn: Connection,
     path: std::path::PathBuf,
@@ -1163,6 +1171,174 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(changed)
     }
+    /// Moves one or more local sessions to `target_cwd`.
+    ///
+    /// Worktree bindings are cleared because git worktrees belong to the old
+    /// repository. Local CLI provider bindings (`provider_id`,
+    /// `external_session`) are cleared because provider histories are
+    /// directory-scoped; the next turn carries `<monocode_history>` in the
+    /// destination project. Claude Web keeps its account-scoped thread URL.
+    pub fn move_sessions_to_project(
+        &self,
+        ids: &[i64],
+        target_cwd: &str,
+    ) -> Result<Vec<MovedSession>, String> {
+        if target_cwd.trim().is_empty() || target_cwd.starts_with("remote://") {
+            return Err("Choose a local project folder".into());
+        }
+        let mut unique = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.shared.is_some() {
+            self.shared_writable()?;
+        }
+        let sessions: std::collections::HashMap<i64, Session> = self
+            .sessions()?
+            .into_iter()
+            .map(|session| (session.id, session))
+            .collect();
+        let accounts = self.provider_accounts().unwrap_or_default();
+        let watches = self.team_watches().unwrap_or_default();
+        let mono_roster = crate::mono::Roster::load(self).unwrap_or_default();
+        let target_key = crate::files::path_key(target_cwd);
+        let mut planned = Vec::new();
+        for id in unique {
+            if self.remote_session(id)?.is_some() || id < 0 {
+                return Err("Remote sessions cannot be moved between projects".into());
+            }
+            if mono_roster.of_session(id).is_some()
+                || mono_roster
+                    .monos
+                    .iter()
+                    .any(|m| m.habit_sessions.contains(&id))
+            {
+                return Err("Mono chats cannot be moved between projects".into());
+            }
+            let mut session = sessions
+                .get(&id)
+                .cloned()
+                .ok_or("Conversation no longer exists")?;
+            if session.cwd.starts_with("remote://") {
+                return Err("Remote sessions cannot be moved between projects".into());
+            }
+            self.edit_queue_empty(id)?;
+            if let Some(reason) = self.edit_recovery_reason(id)? {
+                return Err(reason);
+            }
+            if watches
+                .iter()
+                .any(|w| w.status == "waiting" && (w.caller == id || w.child == id))
+            {
+                return Err(
+                    "Wait for pending team agent results before moving this session".into(),
+                );
+            }
+            let mut settings = self.agent_settings(id)?.unwrap_or_default();
+            if settings.mono.is_some() {
+                return Err("Mono chats cannot be moved between projects".into());
+            }
+            if settings.pending_provider_switch.is_some() {
+                return Err("Finish the pending provider transition before moving".into());
+            }
+            if crate::files::path_key(&session.cwd) == target_key {
+                continue;
+            }
+            let old_cwd = session.cwd.clone();
+            session.cwd = target_cwd.to_owned();
+            settings.worktree_cwd = None;
+            settings.worktree_removed = false;
+            settings.new_worktree = false;
+            settings.worktree_base = None;
+            settings.revision += 1;
+            let kind = crate::provider::Kind::from_id(&session.provider);
+            let mut clear_context = false;
+            if kind != crate::provider::Kind::ClaudeWeb {
+                if session.provider_id.take().is_some() {
+                    clear_context = true;
+                }
+                settings.external_session = None;
+            }
+            if !session.has_messages && session.provider_id.is_none() {
+                let selected = accounts.selected(kind, target_cwd);
+                settings.account = if selected == crate::accounts::DEFAULT {
+                    Default::default()
+                } else {
+                    crate::accounts::Profile {
+                        id: selected,
+                        root: self.data_dir().map(Path::to_path_buf),
+                    }
+                };
+            }
+            planned.push((
+                MovedSession {
+                    session,
+                    settings,
+                    old_cwd,
+                },
+                clear_context,
+            ));
+        }
+        if planned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        if self.shared.is_some() {
+            self.shared_apply_project_move(&planned)?;
+        } else {
+            for (moved, clear_context) in &planned {
+                tx.execute(
+                    "UPDATE native_sessions SET cwd=?2,provider_id=?3 WHERE id=?1",
+                    params![
+                        moved.session.id,
+                        moved.session.cwd,
+                        moved.session.provider_id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT INTO native_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![
+                        format!("agent:{}", moved.session.id),
+                        serde_json::to_string(&moved.settings).map_err(|e| e.to_string())?
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                if *clear_context {
+                    tx.execute(
+                        "DELETE FROM native_settings WHERE key=?1",
+                        [format!("context:{}", moved.session.id)],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        let moved_ids: Vec<i64> = planned.iter().map(|(m, _)| m.session.id).collect();
+        let mut cleaned_cwds = Vec::new();
+        for (moved, _) in &planned {
+            if !cleaned_cwds.contains(&moved.old_cwd) {
+                cleaned_cwds.push(moved.old_cwd.clone());
+            }
+        }
+        for old_cwd in cleaned_cwds {
+            let mut groups = self.groups(&old_cwd)?;
+            let before = groups.clone();
+            groups.remove_sessions(&moved_ids);
+            if groups != before {
+                self.save_groups(&old_cwd, &groups)?;
+            }
+        }
+        Ok(planned.into_iter().map(|(moved, _)| moved).collect())
+    }
     pub fn reset_provider_id(&self, id: i64) -> Result<(), String> {
         if self.shared.is_some() {
             return self.shared_patch(id, &[("provider_session_id", serde_json::Value::Null)]);
@@ -1535,5 +1711,98 @@ mod tests {
             store.sessions().unwrap()[0].provider_id.as_deref(),
             Some("thread-1")
         );
+    }
+
+    #[test]
+    fn move_sessions_to_project_rehomes_history_clears_worktree_and_folders() {
+        let mut store = super::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut accounts = crate::accounts::Book::default();
+        let personal = accounts
+            .add(crate::provider::Kind::Codex, "Personal")
+            .unwrap();
+        accounts
+            .select(crate::provider::Kind::Codex, "/project-b", &personal.id)
+            .unwrap();
+        store.save_provider_accounts(&accounts).unwrap();
+
+        let started = store.create("codex", "/project-a").unwrap();
+        let blank = store.create("codex", "/project-a").unwrap();
+        let web = store.create("claude-web", "/project-a").unwrap();
+
+        let mut started_settings = crate::agent::Settings {
+            worktree_cwd: Some("/project-a-wt".into()),
+            worktree_removed: true,
+            ..Default::default()
+        };
+        store
+            .save_agent_settings(started.id, &started_settings)
+            .unwrap();
+        store.provider_id(started.id, "codex-thread-1").unwrap();
+        let mut rows = Transcript::default();
+        rows.begin("user");
+        rows.append("Investigate move");
+        rows.begin("assistant");
+        rows.append("Checked");
+        store.write_rows(started.id, 0, &rows.rows).unwrap();
+        store
+            .save_context_usage(
+                started.id,
+                &crate::context::Usage {
+                    used: 500,
+                    window: Some(10_000),
+                    estimated: false,
+                },
+            )
+            .unwrap();
+
+        let web_binding = r#"{"version":1,"account":"default","url":"https://claude.ai/chat/123"}"#;
+        store.provider_id(web.id, web_binding).unwrap();
+
+        let mut groups = crate::session_groups::Groups::default();
+        groups.create_folder(&[started.id, blank.id], "folder-1".into());
+        store.save_groups("/project-a", &groups).unwrap();
+
+        let moved = store
+            .move_sessions_to_project(&[started.id, blank.id, web.id], "/project-b")
+            .unwrap();
+        assert_eq!(moved.len(), 3);
+
+        let moved_started = moved.iter().find(|m| m.session.id == started.id).unwrap();
+        assert_eq!(moved_started.old_cwd, "/project-a");
+        assert_eq!(moved_started.session.cwd, "/project-b");
+        assert_eq!(moved_started.session.provider_id, None);
+        assert_eq!(moved_started.settings.worktree_cwd, None);
+        assert!(!moved_started.settings.worktree_removed);
+        assert!(store.context_usage(started.id).unwrap().is_none());
+        assert_eq!(store.load(started.id).unwrap().rows, rows.rows);
+
+        let moved_blank = moved.iter().find(|m| m.session.id == blank.id).unwrap();
+        assert_eq!(moved_blank.session.cwd, "/project-b");
+        assert_eq!(moved_blank.settings.account.id, personal.id);
+
+        let moved_web = moved.iter().find(|m| m.session.id == web.id).unwrap();
+        assert_eq!(moved_web.session.cwd, "/project-b");
+        assert_eq!(moved_web.session.provider_id.as_deref(), Some(web_binding));
+
+        assert!(store.groups("/project-a").unwrap().folders.is_empty());
+        started_settings = store.agent_settings(started.id).unwrap().unwrap();
+        assert_eq!(started_settings.worktree_cwd, None);
+    }
+
+    #[test]
+    fn move_sessions_to_project_rejects_remote_and_mono_sessions() {
+        let store = super::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mono_chat = store.create("codex", "/project-a").unwrap();
+        let mut roster = crate::mono::Roster::default();
+        roster.create(vec!["/project-a".into()]);
+        roster.monos[0].session_id = Some(mono_chat.id);
+        roster.save(&store).unwrap();
+        assert!(store
+            .move_sessions_to_project(&[mono_chat.id], "/project-b")
+            .is_err());
+        let ordinary = store.create("codex", "/project-a").unwrap();
+        assert!(store
+            .move_sessions_to_project(&[ordinary.id], "remote://host/repo")
+            .is_err());
     }
 }

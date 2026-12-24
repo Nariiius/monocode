@@ -291,6 +291,14 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         .find(|w| w[0] == "--profile")
         .map(|w| PathBuf::from(&w[1]))
         .ok_or("Provide --profile PATH for this Monocode data directory")?;
+    if args[0] == "request-access" {
+        return crate::access_request::cli(
+            &profile,
+            crate::access_request::COMPUTER_USE,
+            "",
+            args,
+        );
+    }
     let mut text = String::new();
     std::io::stdin()
         .take(128 * 1024 + 1)
@@ -313,7 +321,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 pub fn help() -> &'static str {
-    "computer-use ACTION --profile DATA_DIRECTORY < action.json\nOpen Computer Use with the top-right monitor button first. The user must select an app/window or device and enable Agent control, or choose Full computer for all desktop apps. Device grants stay separate; opening a transport does not grant control. Stop revokes access. Actions and JSON fields:\npermissions, windows, inspect{pid}, screenshot{window}, press{node}, set_text{node,text,secret}, key{pid,key,modifiers}, click{pid,x,y}, scroll{pid,lines}, move_window{node,x,y,width,height}, simulator_list, simulator{device,command}, android_list, android{serial,command}, wait{milliseconds}, stop.\nStart with permissions then windows and inspect the selected pid; node IDs are snapshot-scoped, so inspect again after navigation. Set secret=true for credentials; pass all action JSON via stdin, never credentials in argv. Simulator command.type: boot, shutdown, open_url{url}, install{path}, launch{bundle}, terminate{bundle}, screenshot, tap{x,y}, swipe{x1,y1,x2,y2,milliseconds}, text{text,secret}, button{button}, rotate{orientation}, tree. Touch/text/tree require optional idb+idb_companion. Android command.type: tap{x,y}, swipe{x1,y1,x2,y2,milliseconds}, text{text,secret}, key{code}, open_url{url}, install{path}, launch{component}, screenshot, tree, permission{operation:grant|revoke,package,permission}, logcat{lines,filters}. Use absolute app paths. Read screenshots with the model's image tool. Ask the user for missing OS permissions or a target grant; do not bypass them."
+    "computer-use ACTION --profile DATA_DIRECTORY < action.json\nIf permissions shows no transport or no grant, run `computer-use request-access --profile DATA_DIRECTORY --target \"App name\" --reason \"why\"` (use --target full for every desktop app). Monocode asks the user, who approves or rejects in the app; the command prints the answer. Ask once; if denied, do not ask again unless the user asks. Without request-access, the user can open Computer Use with the top-right monitor button, select an app/window or device and enable Agent control, or choose Full computer for all desktop apps. Device grants stay separate; opening a transport does not grant control. Stop revokes access. Actions and JSON fields:\npermissions, windows, inspect{pid}, screenshot{window}, press{node}, set_text{node,text,secret}, key{pid,key,modifiers}, click{pid,x,y}, scroll{pid,lines}, move_window{node,x,y,width,height}, simulator_list, simulator{device,command}, android_list, android{serial,command}, wait{milliseconds}, stop.\nStart with permissions then windows and inspect the selected pid; node IDs are snapshot-scoped, so inspect again after navigation. Set secret=true for credentials; pass all action JSON via stdin, never credentials in argv. Simulator command.type: boot, shutdown, open_url{url}, install{path}, launch{bundle}, terminate{bundle}, screenshot, tap{x,y}, swipe{x1,y1,x2,y2,milliseconds}, text{text,secret}, button{button}, rotate{orientation}, tree. Touch/text/tree require optional idb+idb_companion. Android command.type: tap{x,y}, swipe{x1,y1,x2,y2,milliseconds}, text{text,secret}, key{code}, open_url{url}, install{path}, launch{component}, screenshot, tree, permission{operation:grant|revoke,package,permission}, logcat{lines,filters}. Use absolute app paths. Read screenshots with the model's image tool. Ask the user for missing OS permissions or a target grant; do not bypass them."
 }
 
 #[cfg(test)]

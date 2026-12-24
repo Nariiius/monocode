@@ -178,6 +178,7 @@ pub(crate) fn parse_claude_file(
         let receipt_id = format!("claude:{effective_session}:{primary_id}");
 
         let receipt = UsageReceipt {
+            kiro_credits: None,
             other_tokens: 0,
             id: receipt_id.clone(),
             session_id: Some(effective_session.clone()),

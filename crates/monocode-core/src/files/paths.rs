@@ -105,7 +105,10 @@ pub fn rebase_path(path: &str, from: &str, to: &str) -> String {
 pub fn is_equal_or_inside(path: &str, root: &str) -> bool {
     let key = path_key(path);
     let base_key = path_key(root);
-    key == base_key || key.starts_with(&format!("{base_key}/"))
+    key == base_key
+        || key
+            .strip_prefix(&base_key)
+            .is_some_and(|suffix| base_key.ends_with('/') || suffix.starts_with('/'))
 }
 
 pub fn join_path(parent: &str, relative: &str) -> String {
@@ -146,8 +149,9 @@ pub fn display_path(path: &str, cwd: Option<&str>) -> String {
                 .rfind(|part| !part.is_empty())
                 .map_or_else(|| normalized.clone(), str::to_string);
         }
-        if key.starts_with(&format!("{base_key}/")) {
-            return skip_chars(&normalized, base.chars().count() + 1).to_string();
+        if is_equal_or_inside(&normalized, &base) {
+            let offset = base.chars().count() + usize::from(!base.ends_with('/'));
+            return skip_chars(&normalized, offset).to_string();
         }
     }
     normalized

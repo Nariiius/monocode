@@ -49,15 +49,38 @@ pub fn prepare_prompt(
     cwd: &str,
     attachments: &[PathBuf],
 ) -> Result<String, String> {
+    prepare_prompt_with_catalog(kind, text, cwd, attachments, &Default::default())
+}
+
+pub fn prepare_prompt_with_catalog(
+    kind: Kind,
+    text: &str,
+    cwd: &str,
+    attachments: &[PathBuf],
+    catalog: &crate::skills::Catalog,
+) -> Result<String, String> {
+    use crate::composer;
+    let raw_slash = matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/');
+    let command = if raw_slash {
+        text.split_whitespace().next().unwrap_or(text)
+    } else {
+        text
+    };
+    let skills = composer::invoked_skills(command, cwd, Some(kind), catalog)?;
+    if raw_slash {
+        if !skills.iter().any(|skill| {
+            skill.scope == crate::skills::GLOBAL_SCOPE
+                && composer::invokes_skill(command, &skill.name)
+        }) {
+            composer::validate_attachments(attachments)?;
+            return Ok(native_prompt(kind, text));
+        }
+    }
     let text = native_prompt(kind, text);
     if kind.is_web() {
-        return crate::composer::prepare_web_prompt(&text, cwd, attachments);
+        return composer::prepare_web_prompt_with_skills(&text, cwd, attachments, &skills);
     }
-    if matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/') {
-        crate::composer::validate_attachments(attachments)?;
-        return Ok(text);
-    }
-    crate::composer::prepare_prompt(&text, cwd, attachments)
+    composer::prepare_prompt_with_skills(&text, cwd, attachments, &skills)
 }
 
 pub(super) fn parse_commands(kind: Kind, rows: &Value) -> Vec<NativeCommand> {
@@ -296,6 +319,126 @@ mod tests {
             "/custom @missing-file"
         );
     }
+
+    #[test]
+    fn global_skills_resolve_across_projects_and_providers_and_honor_settings() {
+        let runtime = tempfile::tempdir().unwrap();
+        let global_root = runtime.path().join("skills");
+        let skill = crate::skills::create_global(&global_root, "portable-demo-skill").unwrap();
+        let projects = [runtime.path().join("first"), runtime.path().join("second")];
+        for project in &projects {
+            std::fs::create_dir(project).unwrap();
+        }
+        let project_skill = crate::skills::create_blank(
+            projects[0].to_str().unwrap(),
+            "portable-demo-skill",
+            false,
+        )
+        .unwrap();
+        let mut catalog = crate::skills::Catalog {
+            global_root: Some(global_root),
+            ..Default::default()
+        };
+        let text = "/portable-demo-skill fix the view";
+        for kind in Kind::ALL {
+            for project in &projects {
+                let cwd = project.to_str().unwrap();
+                let wire = prepare_prompt_with_catalog(kind, text, cwd, &[], &catalog).unwrap();
+                assert!(
+                    wire.contains(&format!("Skill location: {}", skill.display())),
+                    "{kind:?}"
+                );
+                assert!(wire.ends_with(text), "{kind:?}");
+                assert!(!wire.contains(project_skill.to_str().unwrap()), "{kind:?}");
+            }
+        }
+        catalog
+            .disabled_paths
+            .push(skill.to_string_lossy().into_owned());
+        for kind in Kind::ALL {
+            let cwd = projects[1].to_str().unwrap();
+            assert_eq!(
+                prepare_prompt_with_catalog(kind, text, cwd, &[], &catalog).unwrap(),
+                text
+            );
+        }
+        let cwd = projects[0].to_str().unwrap();
+        let fallback = prepare_prompt_with_catalog(Kind::Claude, text, cwd, &[], &catalog).unwrap();
+        assert!(fallback.contains(project_skill.to_str().unwrap()));
+    }
+
+    #[test]
+    fn installed_availability_controls_catalog_and_prompt_in_linked_worktrees() {
+        let runtime = tempfile::tempdir().unwrap();
+        let library = runtime.path().join("skills");
+        let project = runtime.path().join("original");
+        let other = runtime.path().join("other");
+        let worktree = runtime.path().join("linked-worktree");
+        for folder in [&project, &other, &worktree] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let project_id = project.to_string_lossy().into_owned();
+        let both = crate::skills::Availability {
+            projects: Some(vec![
+                project_id.clone(),
+                other.to_string_lossy().into_owned(),
+            ]),
+            providers: Some(vec![Kind::Omp.id().into(), Kind::ClaudeWeb.id().into()]),
+        };
+        let source = runtime.path().join("scoped-test-skill");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "Scoped instructions for the test.").unwrap();
+        let path = crate::skills::import_library_skill(&library, &source, &both).unwrap();
+        crate::skills::create_blank(worktree.to_str().unwrap(), "scoped-test-skill", false)
+            .unwrap();
+        assert_eq!(crate::skills::library_availability(&path).unwrap(), both);
+        let mut catalog = crate::skills::Catalog {
+            global_root: Some(library.clone()),
+            project: Some(project_id.clone()),
+            ..Default::default()
+        };
+        let cwd = worktree.to_str().unwrap();
+        let text = "/scoped-test-skill do the task";
+        let matches = |catalog: &crate::skills::Catalog, cwd, kind| {
+            let visible = catalog
+                .list_for(cwd, Some(kind))
+                .iter()
+                .any(|s| s.name == "scoped-test-skill");
+            let wire = prepare_prompt_with_catalog(kind, text, cwd, &[], catalog);
+            if visible {
+                assert!(wire.unwrap().contains("Scoped instructions for the test."));
+            } else {
+                assert!(wire
+                    .unwrap_err()
+                    .contains("unavailable for this project or provider"));
+            }
+            visible
+        };
+        assert!(matches(&catalog, cwd, Kind::Omp));
+        assert!(matches(&catalog, cwd, Kind::ClaudeWeb));
+        assert!(!matches(&catalog, cwd, Kind::Codex));
+        catalog.project = None;
+        assert!(matches(&catalog, other.to_str().unwrap(), Kind::Omp));
+        assert!(!matches(&catalog, cwd, Kind::Omp));
+
+        let providers_only = crate::skills::Availability {
+            projects: None,
+            ..both
+        };
+        crate::skills::set_library_availability(&library, &path, &providers_only).unwrap();
+        assert!(matches(&catalog, cwd, Kind::Omp));
+        assert!(!matches(&catalog, cwd, Kind::Codex));
+        let projects_only = crate::skills::Availability {
+            projects: Some(vec![project_id]),
+            providers: None,
+        };
+        crate::skills::set_library_availability(&library, &path, &projects_only).unwrap();
+        assert!(!matches(&catalog, cwd, Kind::Omp));
+        assert!(matches(&catalog, project.to_str().unwrap(), Kind::Codex));
+        crate::skills::set_library_availability(&library, &path, &Default::default()).unwrap();
+        assert!(matches(&catalog, cwd, Kind::Codex));
+    }
+
     #[test]
     fn pi_command_probe_never_starts_or_resumes_a_user_prompt() {
         for kind in [Kind::Pi, Kind::Omp] {

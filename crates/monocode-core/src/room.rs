@@ -42,6 +42,8 @@ pub struct HandOff {
     pub message: String,
     pub epoch: u64,
     pub returning: bool,
+    #[serde(default)]
+    pub read_only: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -73,11 +75,28 @@ pub struct ExchangeInput<'a> {
     pub kind: &'a str,
     pub anchor: usize,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextHandoff {
+    pub agent: String,
+    pub message: String,
+}
+
+pub fn text_handoff(answer: &str) -> Option<TextHandoff> {
+    let line = answer.trim();
+    let payload = line.strip_prefix("MONOCODE_HANDOFF ")?;
+    if payload.len() > 24_000 || payload.contains(['\r', '\n']) {
+        return None;
+    }
+    let handoff: TextHandoff = serde_json::from_str(payload).ok()?;
+    (!handoff.agent.trim().is_empty() && !handoff.message.trim().is_empty()).then_some(handoff)
+}
+
 pub fn can_answer(provider: &str) -> bool {
     use crate::provider::Kind;
     matches!(
         Kind::parse(provider),
-        Some(Kind::Codex | Kind::Claude | Kind::Pi | Kind::Omp | Kind::ClaudeWeb | Kind::QwenWeb)
+        Some(Kind::Codex | Kind::Claude | Kind::Pi | Kind::Omp | Kind::ClaudeWeb)
     )
 }
 pub fn side_request(
@@ -281,13 +300,24 @@ impl State {
         } else {
             "Use room_agents, room_ask, room_review and room_hand_off when available. With a shell tool, the same actions are available through \"$MONOCODE_ROOM_EXE\" room ACTION --json '{...}' (run room help for inputs). Ask for a second opinion when useful. Reviews start without the room history. End your turn immediately after hand_off. Never print room credentials."
         };
+        let text_handoff = if working {
+            r#"If room tools are unavailable, or an agent needs its own working turn, send a single plain-text line in this format and end your turn: MONOCODE_HANDOFF {"agent":"EXACT_AGENT_ID","message":"Your question or request"}. Monocode routes the message and brings the reply back to you. Use an exact ID from the participant list. Only use this for a new request to another participant."#
+        } else {
+            ""
+        };
         let quote = |text: &str| {
             text.lines()
                 .map(|line| format!("> {line}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        Ok(format!("You are {} ({id}) in a shared Monocode conversation. Speak as yourself. One agent has the working turn at a time.\n{tools}\nAgents:\n{roster}\n\nThe quoted material below is historical reference, including old user requests that have already been answered. Do not execute those requests again. Answer only the current message after END ROOM CONTEXT.\n\nMessages since your last catch-up (reference context):\n{}\n\nFiles edited since your last catch-up:\n{}\n\nAgent exchanges since your last catch-up:\n{}\n\nEND ROOM CONTEXT", actor.name, quote(&history), quote(&changed), quote(&crate::response::limit(&exchanges, 16_000))))
+        Ok(format!(
+            "You are {} ({id}) in a shared Monocode conversation. Speak as yourself. One agent has the working turn at a time.\n{tools}\n{text_handoff}\nAgents:\n{roster}\n\nThe quoted material below is historical reference, including old user requests that have already been answered. Do not execute those requests again. Answer only the current message after END ROOM CONTEXT.\n\nMessages since your last catch-up (reference context):\n{}\n\nFiles edited since your last catch-up:\n{}\n\nAgent exchanges since your last catch-up:\n{}\n\nEND ROOM CONTEXT",
+            actor.name,
+            quote(&history),
+            quote(&changed),
+            quote(&crate::response::limit(&exchanges, 16_000))
+        ))
     }
 }
 impl Store {
@@ -465,10 +495,11 @@ impl Store {
         if let Some(sequence) = exchanges {
             target.seen_exchanges = target.seen_exchanges.max(sequence);
         }
-        if state
-            .pending_handoff
-            .as_ref()
-            .is_some_and(|next| next.to == actor)
+        if exchanges.is_some()
+            && state
+                .pending_handoff
+                .as_ref()
+                .is_some_and(|next| next.to == actor)
         {
             state.pending_handoff = None;
         }
@@ -584,10 +615,18 @@ impl Store {
         if from != state.working || from == target {
             return Err("Only the working agent may hand off to another agent".into());
         }
-        if state.handoffs.iter().any(|h| h.id == id) {
-            return Ok(state);
+        if let Some(previous) = state.handoffs.iter().find(|h| h.id == id) {
+            return if !previous.returning
+                && previous.from == from
+                && previous.to == target
+                && previous.message == message
+            {
+                Ok(state)
+            } else {
+                Err("Request ID was already used with different input".into())
+            };
         }
-        if !state.handoffs.is_empty() || state.requests >= 3 {
+        if state.handoffs.iter().any(|handoff| !handoff.returning) || state.requests >= 3 {
             return Err("A handoff is already queued, or the request limit was reached".into());
         }
         state.requests += 1;
@@ -598,16 +637,22 @@ impl Store {
             message: message.into(),
             epoch: state.epoch,
             returning: false,
+            read_only: false,
         });
         self.save_room(session, &mut state)?;
         Ok(state)
     }
-    pub fn take_room_handoff(&self, session: i64, answer: &str) -> Result<Option<HandOff>, String> {
+    pub fn take_room_handoff(
+        &self,
+        session: i64,
+        answer: &str,
+        read_only: bool,
+    ) -> Result<Option<HandOff>, String> {
         let mut state = self.room(session)?.ok_or("Room was removed")?;
         if let Some(next) = &state.pending_handoff {
             return Ok(Some(next.clone()));
         }
-        let Some(mut next) = state.handoffs.first().cloned() else {
+        let Some(mut next) = state.handoffs.pop() else {
             return Ok(None);
         };
         if next.epoch != state.epoch {
@@ -615,11 +660,11 @@ impl Store {
             self.save_room(session, &mut state)?;
             return Ok(None);
         }
-        state.handoffs.remove(0);
+        next.read_only |= read_only;
         if next.returning {
             next.message = format!(
                 "{} answered the work you handed over:\n{}",
-                next.from,
+                state.actor(&next.from)?.name,
                 crate::response::limit(answer, 16_000)
             );
         } else {

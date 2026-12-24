@@ -4,7 +4,6 @@ pub enum Kind {
     Codex,
     Claude,
     ClaudeWeb,
-    QwenWeb,
     Cursor,
     Grok,
     OpenCode,
@@ -14,11 +13,10 @@ pub enum Kind {
     Fx,
     Hermes,
     Devin,
-    Freebuff,
     Kiro,
 }
 impl Kind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 13] = [
         Self::Claude,
         Self::Codex,
         Self::Cursor,
@@ -30,17 +28,14 @@ impl Kind {
         Self::Hermes,
         Self::Antigravity,
         Self::Devin,
-        Self::Freebuff,
         Self::Kiro,
         Self::ClaudeWeb,
-        Self::QwenWeb,
     ];
     pub fn id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::ClaudeWeb => "claude-web",
-            Self::QwenWeb => "qwen-web",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
@@ -50,7 +45,6 @@ impl Kind {
             Self::Fx => "fx",
             Self::Hermes => "hermes",
             Self::Devin => "devin",
-            Self::Freebuff => "freebuff",
             Self::Kiro => "kiro",
         }
     }
@@ -59,7 +53,6 @@ impl Kind {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
             Self::ClaudeWeb => "Claude Web",
-            Self::QwenWeb => "Qwen Web",
             Self::Cursor => "Cursor",
             Self::Grok => "Grok Build",
             Self::OpenCode => "OpenCode",
@@ -69,12 +62,22 @@ impl Kind {
             Self::Fx => "fx",
             Self::Hermes => "Hermes Agent",
             Self::Devin => "Devin",
-            Self::Freebuff => "Freebuff",
             Self::Kiro => "Kiro",
         }
     }
     pub fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+    /// Providers that were removed from Monocode. Sessions saved with these ids
+    /// stay readable, but they must never be silently run through another provider.
+    pub const RETIRED: [(&'static str, &'static str); 2] =
+        [("freebuff", "Freebuff"), ("qwen-web", "Qwen Web")];
+    /// The display name of a removed provider, when `id` names one.
+    pub fn retired_label(id: &str) -> Option<&'static str> {
+        Self::RETIRED
+            .into_iter()
+            .find(|(retired, _)| *retired == id)
+            .map(|(_, label)| label)
     }
     pub fn from_id(id: &str) -> Self {
         Self::parse(id).unwrap_or(Self::Codex)
@@ -101,7 +104,7 @@ impl Kind {
         }
     }
     pub fn is_web(self) -> bool {
-        matches!(self, Self::ClaudeWeb | Self::QwenWeb)
+        matches!(self, Self::ClaudeWeb)
     }
     pub fn is_acp(self) -> bool {
         !matches!(
@@ -109,11 +112,15 @@ impl Kind {
             Self::Codex
                 | Self::Claude
                 | Self::ClaudeWeb
-                | Self::QwenWeb
                 | Self::Pi
                 | Self::Omp
-                | Self::Freebuff
         )
+    }
+    /// Whether turns report token counts. Kiro bills credits and Cursor bills
+    /// requests, so neither sends tokens. Their usage is estimated from the
+    /// conversation text and shown as approximate.
+    pub fn reports_token_usage(self) -> bool {
+        !matches!(self, Self::Kiro | Self::Cursor)
     }
     pub fn is_pi(self) -> bool {
         matches!(self, Self::Pi | Self::Omp)
@@ -127,7 +134,6 @@ impl Kind {
                 | Self::Pi
                 | Self::Kiro
                 | Self::Cursor
-                | Self::Freebuff
                 | Self::Antigravity
         )
     }
@@ -137,7 +143,6 @@ impl Kind {
             Self::Codex => "Codex CLI",
             Self::Claude => "Claude Code CLI",
             Self::ClaudeWeb => "Claude Web",
-            Self::QwenWeb => "Qwen Web",
             Self::Cursor => "Cursor CLI",
             Self::Grok => "Grok Build CLI",
             Self::OpenCode => "OpenCode CLI",
@@ -147,7 +152,6 @@ impl Kind {
             Self::Fx => "fx CLI",
             Self::Hermes => "Hermes Agent CLI",
             Self::Devin => "Devin CLI",
-            Self::Freebuff => "Freebuff CLI",
             Self::Kiro => "Kiro CLI",
         }
     }
@@ -165,12 +169,10 @@ impl Kind {
             Self::Devin => Some("irm https://static.devin.ai/cli/setup.ps1 | iex"),
             #[cfg(not(windows))]
             Self::Devin => Some("curl -fsSL https://cli.devin.ai/install.sh | bash"),
-            Self::Freebuff => Some("npm install -g freebuff"),
             Self::Kiro => Some("curl -fsSL https://cli.kiro.dev/install | bash"),
             Self::Codex
             | Self::Claude
             | Self::ClaudeWeb
-            | Self::QwenWeb
             | Self::Cursor
             | Self::OpenCode
             | Self::Antigravity => None,

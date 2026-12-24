@@ -53,6 +53,56 @@ pub struct Goal {
     pub native_status: Option<String>,
     #[serde(default)]
     pub tokens_used: Option<u64>,
+    /// Shell commands that must all succeed for the goal to be done. Monocode
+    /// runs them after each local turn, so completion never rests on the
+    /// model's own report.
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
+
+/// The outcome of one done check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckOutcome {
+    pub command: String,
+    pub passed: bool,
+    /// The last lines of its output, kept short.
+    pub tail: String,
+}
+
+/// Splits `--check <command>` options from the objective text. A command is
+/// quoted with single or double quotes, or is a single word.
+pub fn parse_objective(text: &str) -> (String, Vec<String>) {
+    let mut objective = Vec::new();
+    let mut checks = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("--check") {
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                let after = after.trim_start();
+                let (command, remainder) = match after.chars().next() {
+                    Some(quote @ ('"' | '\'')) => match after[1..].find(quote) {
+                        Some(end) => (&after[1..1 + end], &after[2 + end..]),
+                        None => (&after[1..], ""),
+                    },
+                    Some(_) => match after.find(char::is_whitespace) {
+                        Some(end) => (&after[..end], &after[end..]),
+                        None => (after, ""),
+                    },
+                    None => ("", ""),
+                };
+                let command = command.trim();
+                if !command.is_empty() {
+                    checks.push(command.to_string());
+                }
+                rest = remainder.trim_start();
+                continue;
+            }
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        objective.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    (objective.join(" "), checks)
 }
 
 #[derive(Deserialize)]
@@ -108,7 +158,115 @@ impl Goal {
             native: false,
             native_status: None,
             tokens_used: None,
+            checks: Vec::new(),
         })
+    }
+
+    /// Moves the goal to the provider or account now running the session.
+    ///
+    /// The goal belongs to the session, not to one provider. Progress and the
+    /// objective carry over. A native goal becomes a local one, because another
+    /// provider cannot continue its thread. A changed working directory is
+    /// still refused: it means a different project. Returns a note describing
+    /// the handover when something changed.
+    pub fn rebind(&mut self, binding: &Binding) -> Result<Option<String>, String> {
+        if self.status == Status::Cancelled {
+            return Err("This goal was cancelled. Start a new objective with /goal.".into());
+        }
+        if self.binding.cwd != binding.cwd {
+            return Err(format!(
+                "binding cwd mismatch: goal has {}, resume provided {}",
+                self.binding.cwd, binding.cwd
+            ));
+        }
+        let provider_changed = self.binding.provider != binding.provider;
+        let account_changed = self.binding.account != binding.account;
+        let thread_changed = self.binding.provider_id != binding.provider_id
+            && (provider_changed
+                || (self.binding.provider_id.is_some() && binding.provider_id.is_some()));
+        if !provider_changed && !account_changed && !thread_changed {
+            return Ok(None);
+        }
+        let note = if provider_changed {
+            format!(
+                "Continued on {} (was {})",
+                binding.provider, self.binding.provider
+            )
+        } else if account_changed {
+            format!(
+                "Continued on account {} (was {})",
+                binding.account, self.binding.account
+            )
+        } else {
+            "Continued in a new provider thread".to_string()
+        };
+        if provider_changed {
+            self.native = false;
+            self.native_status = None;
+        }
+        self.binding = binding.clone();
+        self.progress.push(Progress {
+            text: note.clone(),
+            evidence: Vec::new(),
+            timestamp: current_timestamp(),
+        });
+        if self.progress.len() > MAX_PROGRESS_HISTORY {
+            let excess = self.progress.len() - MAX_PROGRESS_HISTORY;
+            self.progress.drain(0..excess);
+        }
+        self.revision += 1;
+        Ok(Some(note))
+    }
+
+    /// Applies the results of the done checks after a turn settled.
+    ///
+    /// All checks passing completes the goal even if the model said "continue".
+    /// A failing check keeps the goal running, and its output goes back to the
+    /// model, even when the model claimed completion. Paused, blocked and
+    /// cancelled goals are left alone.
+    pub fn apply_checks(&mut self, outcomes: &[CheckOutcome]) {
+        if outcomes.is_empty() || !matches!(self.status, Status::Running | Status::Completed) {
+            return;
+        }
+        let timestamp = current_timestamp();
+        let failed: Vec<&CheckOutcome> = outcomes.iter().filter(|o| !o.passed).collect();
+        let evidence: Vec<String> = outcomes
+            .iter()
+            .map(|o| format!("{}: {}", o.command, if o.passed { "passed" } else { "failed" }))
+            .collect();
+        self.revision += 1;
+        if failed.is_empty() {
+            self.status = Status::Completed;
+            self.reason = None;
+            self.progress.push(Progress {
+                text: "All done checks passed".into(),
+                evidence,
+                timestamp,
+            });
+        } else {
+            self.status = Status::Running;
+            let mut feedback = String::from("Done checks failed. Fix these, then report again:");
+            for outcome in &failed {
+                feedback.push_str(&format!("\n$ {}\n{}", outcome.command, outcome.tail));
+            }
+            self.reason = Some(feedback);
+            self.progress.push(Progress {
+                text: format!("{} of {} done checks failed", failed.len(), outcomes.len()),
+                evidence,
+                timestamp,
+            });
+            if self.iterations >= self.limit {
+                self.status = Status::Paused;
+                self.reason = Some(format!(
+                    "Continuation turn limit reached ({} iterations) with failing checks; paused",
+                    self.limit
+                ));
+            }
+        }
+        if self.progress.len() > MAX_PROGRESS_HISTORY {
+            let excess = self.progress.len() - MAX_PROGRESS_HISTORY;
+            self.progress.drain(0..excess);
+        }
     }
 
     pub fn pause(&mut self, reason: &str) {
@@ -187,6 +345,13 @@ impl Goal {
             prompt.push('\n');
         }
 
+        if !self.checks.is_empty() {
+            prompt.push_str("# Done checks\nMonocode runs these after each turn. The goal is complete only when every one succeeds:\n");
+            for check in &self.checks {
+                prompt.push_str(&format!("- `{check}`\n"));
+            }
+            prompt.push('\n');
+        }
         prompt.push_str("# Monocode-driven execution\n");
         prompt.push_str("Monocode owns this goal and automatically starts another turn when work remains. No native provider /goal command is needed. Work on the objective now; do not ask the user to send a continuation message.\n");
         prompt.push_str(&format!(
@@ -382,6 +547,91 @@ impl Goal {
                 self.limit
             ));
         }
+    }
+}
+
+/// Runs each done check in `cwd`, one at a time. Output is trimmed to its tail.
+pub fn run_checks(
+    commands: &[String],
+    cwd: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Vec<CheckOutcome> {
+    commands
+        .iter()
+        .map(|command| run_check(command, cwd, timeout))
+        .collect()
+}
+
+fn run_check(command: &str, cwd: &std::path::Path, timeout: std::time::Duration) -> CheckOutcome {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let failed = |tail: String| CheckOutcome {
+        command: command.to_string(),
+        passed: false,
+        tail,
+    };
+    #[cfg(windows)]
+    let mut process = {
+        let mut process = Command::new("cmd");
+        process.arg("/C").arg(command);
+        process
+    };
+    #[cfg(not(windows))]
+    let mut process = {
+        let mut process = Command::new("sh");
+        process.arg("-c").arg(command);
+        process
+    };
+    let mut child = match process
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return failed(format!("could not start: {error}")),
+    };
+    let reader = |stream: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = stream.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let out = reader(child.stdout.take().map(|s| Box::new(s) as _));
+    let err = reader(child.stderr.take().map(|s| Box::new(s) as _));
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Grandchildren may still hold the pipes; do not wait for them.
+                return failed(format!("timed out after {}s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            Err(error) => return failed(format!("could not wait: {error}")),
+        }
+    };
+    let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err.join().unwrap_or_default()));
+    let lines: Vec<&str> = text.lines().collect();
+    let mut tail = lines[lines.len().saturating_sub(20)..].join("\n");
+    if tail.len() > 2000 {
+        let mut start = tail.len() - 2000;
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        tail = tail[start..].to_string();
+    }
+    CheckOutcome {
+        command: command.to_string(),
+        passed: status.is_some_and(|status| status.success()),
+        tail,
     }
 }
 
@@ -844,5 +1094,75 @@ mod tests {
         assert!(prompt.contains("MONOCODE_GOAL_RESULT"));
         assert!(prompt.contains("evidence"));
         assert!(prompt.contains("Checked files"));
+    }
+
+    #[test]
+    fn switching_provider_hands_the_goal_over_instead_of_failing() {
+        let mut goal = Goal::create("Ship the parser", sample_binding()).unwrap();
+        goal.native = true;
+        goal.native_status = Some("active".into());
+        let mut other = sample_binding();
+        other.provider = "kiro".into();
+        other.provider_id = None;
+        assert!(goal.resume(&other).is_err(), "strict resume is unchanged");
+        let note = goal.rebind(&other).unwrap().expect("a handover note");
+        assert!(note.contains("kiro"));
+        assert!(!goal.native && goal.native_status.is_none());
+        assert_eq!(goal.binding.provider, "kiro");
+        assert!(goal.resume(&other).is_ok());
+        assert!(goal.progress.iter().any(|p| p.text.contains("Continued on kiro")));
+        assert_eq!(goal.rebind(&other).unwrap(), None);
+    }
+
+    #[test]
+    fn rebind_keeps_project_and_cancellation_boundaries() {
+        let mut goal = Goal::create("Stay in project", sample_binding()).unwrap();
+        let mut elsewhere = sample_binding();
+        elsewhere.cwd = "/other/project".into();
+        assert!(goal.rebind(&elsewhere).unwrap_err().contains("cwd"));
+        goal.cancel();
+        assert!(goal.rebind(&sample_binding()).is_err());
+    }
+
+    #[test]
+    fn done_checks_decide_completion_not_the_model() {
+        let mut goal = Goal::create("Make tests pass", sample_binding()).unwrap();
+        goal.checks = vec!["cargo test".into()];
+        goal.settled("I think it is done", true);
+        let fail = CheckOutcome {
+            command: "cargo test".into(),
+            passed: false,
+            tail: "1 failed".into(),
+        };
+        goal.apply_checks(std::slice::from_ref(&fail));
+        assert_eq!(goal.status, Status::Running);
+        assert!(goal.reason.as_deref().unwrap().contains("1 failed"));
+        let pass = CheckOutcome { passed: true, tail: String::new(), ..fail };
+        goal.apply_checks(&[pass]);
+        assert_eq!(goal.status, Status::Completed);
+        assert!(goal.prompt().contains("Done checks") || goal.checks.len() == 1);
+    }
+
+    #[test]
+    fn objective_parser_extracts_quoted_and_bare_checks() {
+        let (objective, checks) =
+            parse_objective("fix the build --check \"cargo test -q\" now --check ls");
+        assert_eq!(objective, "fix the build now");
+        assert_eq!(checks, vec!["cargo test -q".to_string(), "ls".to_string()]);
+        assert_eq!(parse_objective("plain goal"), ("plain goal".into(), vec![]));
+    }
+
+    #[test]
+    fn run_checks_reports_exit_status_and_output_tail() {
+        let dir = std::env::temp_dir();
+        let results = run_checks(
+            &["echo ok".to_string(), "echo bad >&2; exit 3".to_string()],
+            &dir,
+            std::time::Duration::from_secs(10),
+        );
+        assert!(results[0].passed && results[0].tail.contains("ok"));
+        assert!(!results[1].passed && results[1].tail.contains("bad"));
+        let slow = run_checks(&["sleep 5".to_string()], &dir, std::time::Duration::from_millis(200));
+        assert!(!slow[0].passed && slow[0].tail.contains("timed out"));
     }
 }

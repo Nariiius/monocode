@@ -248,6 +248,7 @@ fn diff_index_keeps_paths_relative_to_nested_workspace() {
     std::fs::write(workspace.join("sub/file.txt"), "untracked\n").unwrap();
 
     let changes = index(&workspace);
+    assert_eq!(changes.repo_prefix.as_deref(), Some("sub/"));
     assert_eq!(changes.files.len(), 3);
     for (relative, staged, unstaged) in [
         ("file.txt", true, false),
@@ -262,6 +263,65 @@ fn diff_index_keeps_paths_relative_to_nested_workspace() {
         assert_eq!(file.path, path_to_js(&workspace.join(relative)));
         assert_eq!((file.staged, file.unstaged), (staged, unstaged));
     }
+}
+
+#[test]
+fn folder_history_and_commit_diffs_follow_the_owning_repository() {
+    let dir = tmp();
+    let root = dir.path();
+    let folder = root.join("with space");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(init_git_commit(
+        root,
+        &[("with space/a.txt", "a\n"), ("outside", "b\n")]
+    ));
+    std::fs::write(root.join("outside"), "unrelated\n").unwrap();
+    assert!(git(root, &["commit", "-am", "outside only"]));
+    std::fs::write(folder.join("a.txt"), "inside edit\n").unwrap();
+    std::fs::write(root.join("outside"), "combined edit\n").unwrap();
+    assert!(git(root, &["commit", "-am", "both paths"]));
+
+    let commits = history(&folder, None).unwrap().commits;
+    assert_eq!(
+        commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["both paths", "init"]
+    );
+    assert_eq!(commits[0].parents, [commits[1].sha.clone()]);
+    assert_eq!(history(root, None).unwrap().commits.len(), 3);
+    let commit = &commits[0].sha;
+    let files = commit_files(&folder, commit).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].relative, "a.txt");
+    assert_eq!(files[0].path, path_to_js(&folder.join("a.txt")));
+    let diff = commit_file_diff(&folder, commit, "a.txt").unwrap();
+    assert_eq!(
+        (diff.original.as_str(), diff.current.as_str()),
+        ("a\n", "inside edit\n")
+    );
+    stage_contents(&folder, "a.txt", b"staged inside\n").unwrap();
+    let staged = file_diff(&folder, "a.txt", true).unwrap();
+    assert_eq!(staged.current, "staged inside\n");
+    assert_eq!(index(root).files.len(), 1);
+    assert_eq!(index(root).files[0].relative, "with space/a.txt");
+
+    let nested = folder.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(init_git_commit(&nested, &[("nested.txt", "nested root\n")]));
+    std::fs::write(nested.join("nested.txt"), "nested edit\n").unwrap();
+    let commits = history(&nested, None).unwrap().commits;
+    assert_eq!(commits.len(), 1);
+    assert_ne!(commits[0].sha, *commit);
+    assert_eq!(
+        commit_files(&nested, &commits[0].sha).unwrap()[0].relative,
+        "nested.txt"
+    );
+    let changes = index(&nested);
+    assert_eq!(changes.repo_prefix.as_deref(), Some(""));
+    assert_eq!(changes.files.len(), 1);
+    assert_eq!(changes.files[0].relative, "nested.txt");
 }
 
 #[test]
@@ -386,6 +446,9 @@ fn history_records_merge_parents() {
         .find(|commit| commit.subject == "Merge feature")
         .unwrap();
     assert_eq!(merge.parents.len(), 2);
+    let files = commit_files(dir, &merge.sha).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].relative, "feat.txt");
 }
 
 #[test]

@@ -212,6 +212,40 @@ pub(crate) fn apply_gui_env(cmd: &mut Command) {
     }
 }
 
+/// Finder launches lack network settings exported by interactive shells.
+/// Pass through only proxy and trust-store settings for the provider process.
+pub(crate) fn apply_gui_network_env(cmd: &mut Command) {
+    // apply_gui_env already initialized this cache through gui_search_path.
+    let Ok(cache) = LOGIN_SHELL_ENV.lock() else {
+        return;
+    };
+    let Some(environment) = cache.as_ref() else {
+        return;
+    };
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "NODE_USE_ENV_PROXY",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_USE_SYSTEM_CA",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Some(value) = environment
+            .get(key)
+            .filter(|_| std::env::var_os(key).is_none())
+        {
+            cmd.env(key, value);
+        }
+    }
+}
+
 fn which_in_path(path: &str, name: &str) -> Option<PathBuf> {
     std::env::split_paths(std::ffi::OsStr::new(path)).find_map(|dir| {
         if dir.as_os_str().is_empty() {

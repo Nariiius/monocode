@@ -177,7 +177,7 @@ impl Ledger {
                     COALESCE(SUM(CASE WHEN id IS NOT NULL AND cost_usd IS NULL THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0),
                     SUM(CASE WHEN cost_kind = 'recorded' THEN cost_usd ELSE NULL END),
-                    SUM(cost_usd), COALESCE(SUM(other_tokens), 0)
+                    SUM(cost_usd), COALESCE(SUM(other_tokens), 0), SUM(kiro_credits)
                  FROM days LEFT JOIN usage_receipts
                     ON COALESCE(completed_at, started_at, created_at) >= days.start_ms
                     AND COALESCE(completed_at, started_at, created_at) < days.end_ms
@@ -192,6 +192,7 @@ impl Ledger {
                 let write = row.get::<_, i64>(6)?.max(0) as u64;
                 let other = row.get::<_, i64>(12)?.max(0) as u64;
                 Ok(UsageSummary {
+                    kiro_credits: row.get(13)?,
                     receipt_count: row.get::<_, i64>(1)?.max(0) as u64,
                     duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
                     input_tokens: input,

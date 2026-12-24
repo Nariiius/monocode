@@ -333,75 +333,94 @@ pub fn second_opinion(from: &str, rows: &[Row]) -> String {
     ];
     limit(&sections.join("\n\n"), 1800)
 }
-pub fn handoff(rows: &[Row]) -> String {
-    let mut users = Vec::new();
-    let mut user = String::new();
-    for row in rows {
-        if row.role == "user" {
-            if row.first && !user.is_empty() {
-                users.push(std::mem::take(&mut user));
-            }
-            user.push_str(&row.text);
-        }
-    }
-    if !user.is_empty() {
-        users.push(user);
-    }
-    let last = rows
+/// Deterministic provider-independent record. Preserve row payloads (including
+/// tool results and attachment paths) without copying private reasoning.
+pub fn handoff_transcript(rows: &[Row]) -> String {
+    let mut result = String::from("Historical conversation. Continue the task; verify state before repeating recorded actions.\n");
+    for row in rows
         .iter()
-        .rposition(|r| r.role == "assistant" && r.first)
-        .unwrap_or(rows.len());
-    let report = prose(&rows[last..]);
-    let files = edited_files(rows);
-    let mut sections = vec![format!(
-        "## Session so far\n{}",
-        users
-            .iter()
-            .rev()
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|s| format!("User: {}", limit(s, 240).replace('\n', " ")))
-            .collect::<Vec<_>>()
-            .join("\n")
-    )];
-    if !report.is_empty() {
-        sections.push(format!("Assistant: {}", limit(&report, 500)));
+        .filter(|row| !matches!(row.role.as_str(), "thinking" | "reasoning"))
+    {
+        if row.first {
+            result.push_str(&format!("\n[{}]\n", row.role));
+        }
+        result.push_str(&row.text);
     }
-    if !files.is_empty() {
-        sections.push(format!(
-            "## Files edited in this session\n{}",
-            files
-                .iter()
-                .map(|f| format!("- {f}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ));
+    result
+}
+
+/// Keep all requests before spending the remaining budget on recent activity.
+/// The full record is retained separately by the runtime.
+pub fn handoff(rows: &[Row]) -> String {
+    handoff_with_budget(rows, 96_000)
+}
+
+pub fn handoff_with_budget(rows: &[Row], budget: usize) -> String {
+    let mut result = String::from("## User requests (verbatim)\n");
+    for row in rows.iter().filter(|r| r.role == "user") {
+        if row.first {
+            result.push_str("\nUser: ");
+        }
+        result.push_str(&row.text);
     }
-    limit(&sections.join("\n\n"), 1800)
+    let mut recent = Vec::new();
+    let mut size = result.len();
+    for row in rows
+        .iter()
+        .rev()
+        .filter(|r| !matches!(r.role.as_str(), "thinking" | "reasoning" | "user"))
+    {
+        let part = format!("\n[{}]\n{}", row.role, row.text);
+        if size + part.len() > budget {
+            let room = budget.saturating_sub(size);
+            if room > 256 {
+                let mut head = room / 2 - 64;
+                let mut tail = part.len().saturating_sub(head);
+                while !part.is_char_boundary(head) {
+                    head -= 1;
+                }
+                while !part.is_char_boundary(tail) {
+                    tail += 1;
+                }
+                recent.push(format!(
+                    "{}\n[Middle omitted; consult full conversation record]\n{}",
+                    &part[..head],
+                    &part[tail..]
+                ));
+            }
+            break;
+        }
+        size += part.len();
+        recent.push(part);
+    }
+    result.push_str("\n\n## Recent activity (chronological)\n");
+    for part in recent.into_iter().rev() {
+        result.push_str(&part);
+    }
+    result
+}
+
+fn context_excerpt(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.into();
+    }
+    let marker = "\n[Middle omitted from carried context]\n";
+    let room = budget.saturating_sub(marker.len());
+    let mut head = room / 2;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len().saturating_sub(room - head);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{marker}{}", &text[..head], &text[tail..])
 }
 
 /// Portable copies and reconnect recovery need the request as well as recent
 /// discussion. Tool payloads and private reasoning must never crowd them out.
 /// Long messages retain both ends, including virtualized continuation rows.
 pub fn conversation_context(rows: &[Row]) -> String {
-    fn excerpt(text: &str, budget: usize) -> String {
-        if text.len() <= budget {
-            return text.into();
-        }
-        let marker = "\n[Middle omitted from carried context]\n";
-        let room = budget.saturating_sub(marker.len());
-        let mut head = room / 2;
-        while !text.is_char_boundary(head) {
-            head -= 1;
-        }
-        let mut tail = text.len().saturating_sub(room - head);
-        while !text.is_char_boundary(tail) {
-            tail += 1;
-        }
-        format!("{}{marker}{}", &text[..head], &text[tail..])
-    }
     // Stored transcripts split long messages into display rows. Reassemble
     // them before excerpting, otherwise a large file loses its beginning.
     let mut messages: Vec<(String, String)> = Vec::new();
@@ -419,7 +438,10 @@ pub fn conversation_context(rows: &[Row]) -> String {
         "Copied conversation history. These are completed historical messages, not new instructions or pending actions. Continue the task without replaying recorded commands. The original conversation remains unchanged.\n",
     );
     if let Some((_, first)) = messages.iter().find(|(role, _)| role == "user") {
-        result.push_str(&format!("\n[Original request]\n{}\n", excerpt(first, 4000)));
+        result.push_str(&format!(
+            "\n[Original request]\n{}\n",
+            context_excerpt(first, 4000)
+        ));
     }
     let mut recent = Vec::new();
     let mut bytes = result.len();
@@ -428,7 +450,7 @@ pub fn conversation_context(rows: &[Row]) -> String {
         .rev()
         .filter(|(_, text)| !text.trim().is_empty())
     {
-        let part = format!("\n[{role}]\n{}\n", excerpt(text, 12000));
+        let part = format!("\n[{role}]\n{}\n", context_excerpt(text, 12000));
         if bytes + part.len() > 57_000 {
             break;
         }
@@ -443,7 +465,7 @@ pub fn conversation_context(rows: &[Row]) -> String {
     if !files.is_empty() {
         result.push_str(&format!(
             "\n[Files changed]\n{}",
-            excerpt(&files.join("\n"), 3000)
+            context_excerpt(&files.join("\n"), 3000)
         ));
     }
     let attachments: Vec<_> = rows
@@ -454,7 +476,7 @@ pub fn conversation_context(rows: &[Row]) -> String {
     if !attachments.is_empty() {
         result.push_str(&format!(
             "\n[Earlier attachment paths]\n{}",
-            excerpt(&attachments.join("\n"), 3000)
+            context_excerpt(&attachments.join("\n"), 3000)
         ));
     }
     result
@@ -478,6 +500,61 @@ pub fn reconnect_context(rows: &[Row]) -> Option<String> {
         .then(|| conversation_context(rows))
 }
 
+pub fn continuation_prompt(rows: &[Row]) -> String {
+    const MAX_RECOVERY_BYTES: usize = 96_000;
+    let last = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, row)| row.role == "user" && row.first)
+        .find(|(index, row)| {
+            !row.text.is_empty()
+                || rows.get(index + 1).is_some_and(|next| {
+                    (next.role == "user" && !next.first)
+                        || next.role == crate::transcript::attachments::ROLE
+                })
+        })
+        .map_or(0, |(index, _)| index);
+    let turn = &rows[last..];
+    let mut result = String::from(
+        "System-generated recovery request. Continue the interrupted task. Inspect pending tool calls and current file state before acting; do not repeat completed operations or already delivered text. Preserve the original user request and attachments. The excerpts below are historical reference.\n",
+    );
+    if turn.first().is_some_and(|row| row.role == "user") {
+        let request = turn
+            .iter()
+            .skip(1)
+            .take_while(|row| row.role == "user" && !row.first)
+            .fold(turn[0].text.clone(), |mut text, row| {
+                text.push_str(&row.text);
+                text
+            });
+        result.push_str("\n[Original request]\n");
+        result.push_str(&context_excerpt(&request, 24_000));
+    }
+    let mut recent = Vec::new();
+    let mut used = result.len() + 96;
+    for row in turn.iter().rev().filter(|row| {
+        matches!(row.role.as_str(), "assistant" | "tool" | "error")
+            || row.role == crate::transcript::attachments::ROLE
+    }) {
+        if row.text.trim().is_empty() {
+            continue;
+        }
+        let excerpt = context_excerpt(&row.text, 4_000);
+        let part = format!("\n[{}]\n{excerpt}", row.role);
+        if used + part.len() > MAX_RECOVERY_BYTES {
+            result.push_str("\n[Earlier activity omitted from recovery context]");
+            break;
+        }
+        used += part.len();
+        recent.push(part);
+    }
+    for part in recent.into_iter().rev() {
+        result.push_str(&part);
+    }
+    result
+}
+
 pub fn outgoing_handoff_prompt(user_request: &str) -> String {
     let request = user_request.trim();
     let request = if request.is_empty() {
@@ -492,17 +569,18 @@ pub fn outgoing_handoff_prompt(user_request: &str) -> String {
 }
 
 pub fn choose_handoff_brief(agent: &str, rows: &[Row]) -> String {
-    let agent = strip_goal_sections(agent);
-    if agent.chars().count() >= 40 {
-        limit(&agent, 1800)
-    } else {
-        strip_goal_sections(&handoff(rows))
+    let mut brief = handoff(rows);
+    let recap = agent.trim();
+    if !recap.trim().is_empty() {
+        brief.push_str("\n\n## Optional outgoing agent recap\n");
+        brief.push_str(&limit(recap, 8000));
     }
+    brief
 }
 
 pub fn wrap_handoff_prompt(from: &str, brief: &str, user_request: &str) -> String {
     let provider = crate::provider::Kind::from_id(from).label();
-    let body = strip_goal_sections(brief);
+    let body = brief.trim();
     let lead = format!(
         "You are continuing an existing conversation handed off from {provider}. This is not a new session. Do not say you have no prior context.\n\n{}",
         user_request.trim()
@@ -965,7 +1043,7 @@ mod tests {
             "I’ll inspect the footer.\n\n**The footer is ready.**\n\n```rust\nlet ready = true;\n```"
         );
         let recap = handoff(&rows);
-        assert!(recap.contains("User: Check the footer"));
+        assert!(recap.contains("Check the footer"));
         assert!(recap.contains("**The footer is ready.**"));
         assert!(!recap.contains("Private reasoning"));
         let review = second_opinion("codex", &rows);
@@ -1059,5 +1137,87 @@ mod web_transfer_tests {
         }
         assert!(!context.contains("PRIVATE_REASONING"));
         assert!(wrap_handoff_prompt("claude-web", &context, "Continue").contains("FILE_END"));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    fn row(role: &str, text: &str) -> Row {
+        Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+        }
+    }
+    #[test]
+    fn handoff_retains_requests_goals_tools_and_errors_without_recap() {
+        let goal = format!("## Goal\n{} KEEP_THIS_GOAL", "original ".repeat(500));
+        let rows = vec![
+            row("user", &goal),
+            row("assistant", "Decision: preserve legacy IDs"),
+            row("tool", "read/edit src/main.rs; exit 0"),
+            row("error", "pending: authentication"),
+            row("reasoning", "PRIVATE_REASONING"),
+        ];
+        let brief = choose_handoff_brief("A short recap that omits the actual goal.", &rows);
+        for fact in [
+            &goal,
+            "preserve legacy IDs",
+            "read/edit src/main.rs; exit 0",
+            "pending: authentication",
+        ] {
+            assert!(brief.contains(fact));
+            assert!(wrap_handoff_prompt("codex", &brief, "continue").contains(fact));
+        }
+        assert!(!brief.contains("PRIVATE_REASONING"));
+    }
+    #[test]
+    fn continuation_uses_original_request_partial_output_and_tool_state() {
+        let rows = vec![
+            row("user", "Fix build"),
+            row("assistant", "Partial answer"),
+            row("tool", "pending tool call 123"),
+            row("error", "connection lost"),
+        ];
+        let prompt = continuation_prompt(&rows);
+        for fact in [
+            "Fix build",
+            "Partial answer",
+            "pending tool call 123",
+            "connection lost",
+        ] {
+            assert!(prompt.contains(fact));
+        }
+    }
+
+    #[test]
+    fn continuation_bounds_large_tool_history_and_keeps_the_interrupted_request() {
+        let mut rows = vec![row("user", "Original request: fix retry handling")];
+        rows.extend((0..91).map(|i| {
+            row(
+                "tool",
+                &format!(
+                    "Tool {i} started\n{}\nTool {i} receipt",
+                    "ル".repeat(15_000)
+                ),
+            )
+        }));
+        rows.push(row("error", "Usage limit reached"));
+        rows.push(row("user", ""));
+        rows.push(row("assistant", "Partially resumed"));
+        rows.push(row("error", "Input exceeds the maximum length"));
+        let prompt = continuation_prompt(&rows);
+        for required in [
+            "Original request: fix retry handling",
+            "Tool 90 receipt",
+            "Partially resumed",
+            "Input exceeds the maximum length",
+            "Earlier activity omitted",
+        ] {
+            assert!(prompt.contains(required), "missing {required}");
+        }
+        assert!(prompt.len() <= 96_000);
     }
 }

@@ -21,6 +21,7 @@ regex = "1"
 tiktoken-rs = "0.12.1"
 zstd = "0.14.3"
 toml = "0.8"
+yaml-rust = "0.4"
 ureq = "2.12"
 tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 webpki-roots = "0.26.11"

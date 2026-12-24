@@ -32,6 +32,16 @@ pub fn output(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
+    output_configured(binary, args, cwd, timeout, |_| Ok(()))
+}
+
+pub(crate) fn output_configured(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    configure: impl FnOnce(&mut Command) -> Result<(), String>,
+) -> Result<String, String> {
     let mut command = Command::new(binary);
     crate::scm::shell::apply_gui_env(&mut command);
     command
@@ -40,6 +50,7 @@ pub fn output(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure(&mut command)?;
     crate::process::isolate(&mut command);
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let _registration = crate::process::register(child.id());

@@ -140,7 +140,7 @@ mod tests {
         let cwd = Path::new("/project");
         let account = Profile::new("work", Path::new("/accounts"));
         assert!(request(
-            TextModel::automatic(Kind::Freebuff, account.clone()),
+            TextModel::automatic(Kind::ClaudeWeb, account.clone()),
             cwd,
             "private message",
             |_| { panic!("an unsupported provider must not resolve a fallback") }

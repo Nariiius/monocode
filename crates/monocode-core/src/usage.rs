@@ -4,8 +4,21 @@ mod antigravity;
 pub(crate) mod claude;
 mod cursor;
 mod devin;
-pub(crate) mod freebuff;
 mod kiro;
+
+pub(crate) fn kiro_credit_total(summaries: &serde_json::Value) -> Option<f64> {
+    let credits = summaries
+        .as_array()?
+        .iter()
+        .filter(|row| row["unit"].as_str().is_some_and(|unit| {
+            unit.eq_ignore_ascii_case("credit") || unit.eq_ignore_ascii_case("credits")
+        }))
+        .filter_map(|row| row["usage"].as_f64())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .reduce(|total, value| total + value)?;
+    credits.is_finite().then_some(credits)
+}
+
 mod native;
 mod opencode;
 mod pi;
@@ -32,6 +45,19 @@ impl Window {
             43_200 => "mo".into(),
             n if n % 60 == 0 => format!("{}h", n / 60),
             n => format!("{n}m"),
+        }
+    }
+    /// A spelled-out name for the window, for screens with room for it.
+    pub fn long_label(&self) -> String {
+        match self.minutes {
+            0 => "Quota".into(),
+            300 => "5-hour".into(),
+            1_440 => "Daily".into(),
+            10_080 => "Weekly".into(),
+            43_200 => "Monthly".into(),
+            n if n % 1_440 == 0 => format!("{}-day", n / 1_440),
+            n if n % 60 == 0 => format!("{}-hour", n / 60),
+            n => format!("{n}-minute"),
         }
     }
     pub fn countdown(&self, now: i64) -> String {
@@ -190,9 +216,6 @@ pub fn fetch_for_source(
     model: Option<&str>,
     source: &Source,
 ) -> Result<Snapshot, FetchError> {
-    if kind == Kind::Freebuff {
-        return freebuff::fetch(source, model);
-    }
     if kind.is_pi() {
         return native::fetch(kind, profile, model, source);
     }

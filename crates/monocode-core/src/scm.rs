@@ -54,6 +54,9 @@ pub struct ChangedFile {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffIndex {
+    /// Folder relative to the Git root, with a trailing slash when nonempty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_prefix: Option<String>,
     pub branch: Option<String>,
     pub head: Option<String>,
     pub files: Vec<ChangedFile>,
@@ -146,7 +149,8 @@ pub fn diff_index(cwd: &Path) -> Result<DiffIndex, String> {
 }
 
 /// Recent commits for the Graph view: HEAD, upstream, and the default branch.
-/// Newest first, with parent SHAs for the graph.
+/// Newest first, with parent SHAs for the graph. Inside a worktree subfolder,
+/// include only history for that path.
 pub fn history(cwd: &Path, limit: Option<u32>) -> Result<History, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_history", json!({"cwd":cwd,"limit":limit}));
@@ -622,6 +626,11 @@ fn diff_index_with(root: &Path, include_sync: bool) -> DiffIndex {
         Sync::default()
     };
     DiffIndex {
+        repo_prefix: if include_sync {
+            repo_prefix(root)
+        } else {
+            None
+        },
         branch: git_branch(root),
         head: git_stdout(root, &["rev-parse", "HEAD"]),
         files: out,
@@ -822,9 +831,9 @@ fn history_tips(root: &Path) -> Vec<String> {
 }
 
 fn history_for(root: &Path, limit: Option<u32>) -> Result<History, String> {
-    if !git_is_work_tree(root) {
+    let Some(prefix) = repo_prefix(root) else {
         return Ok(History::default());
-    }
+    };
     let n = limit.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX);
     let count = n.to_string();
     let head = git_stdout(root, &["rev-parse", "HEAD"]);
@@ -839,6 +848,10 @@ fn history_for(root: &Path, limit: Option<u32>) -> Result<History, String> {
         "--format=%H%x00%h%x00%P%x00%an%x00%at%x00%D%x00%s%x1e".to_string(),
     ];
     args.extend(tips);
+    if !prefix.is_empty() {
+        // Keep graph parents connected through commits omitted by the pathspec.
+        args.extend(["--parents".into(), "--".into(), ".".into()]);
+    }
     let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
     let Some(text) = git_run(root, &args_ref) else {
         return Ok(History {
@@ -1233,6 +1246,15 @@ fn git_head_branch(root: &Path) -> Option<String> {
 
 fn git_is_work_tree(root: &Path) -> bool {
     git_stdout(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
+}
+
+fn repo_prefix(root: &Path) -> Option<String> {
+    let output = git_run(
+        root,
+        &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+    )?;
+    let prefix = output.strip_prefix("true\n")?.strip_suffix('\n')?;
+    Some(prefix.to_owned())
 }
 
 #[derive(Default)]

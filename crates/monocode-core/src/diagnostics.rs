@@ -276,7 +276,13 @@ fn inspect_file(snapshot: &mut Snapshot, path: PathBuf, kind: &str, scope: &str)
             kind: kind.into(),
             path,
             scope: scope.into(),
-            evidence: "Available on disk; provider loading is not reported".into(),
+            evidence: match kind {
+                "instructions" => "Instruction file. Providers that read it load it on every turn".into(),
+                "memory" if scope == "pinned" => "Pinned. Included in your next prompts".into(),
+                "memory" => "Memory file on disk. Included only when pinned or matched".into(),
+                "skill" => "Skill on disk. Loaded only when the agent uses it".into(),
+                _ => "Available on disk; provider loading is not reported".into(),
+            },
             revision: digest(raw.as_bytes()),
             text: redact(&raw),
         }),
@@ -312,7 +318,7 @@ pub fn inspect(cwd: &Path, home: Option<&Path>, settings: &Settings, root: &Path
             kind: "attachment".into(),
             path: path.clone(),
             scope: "current message".into(),
-            evidence: "Supplied by Monocode; provider acceptance is checked at Send".into(),
+            evidence: "Attached to your next message. Sent when you press Send".into(),
             revision: String::new(),
             text,
         });

@@ -280,6 +280,16 @@ pub fn prepare_web_prompt(
     cwd: &str,
     attachments: &[PathBuf],
 ) -> Result<String, String> {
+    let skills = invoked_skills(text, cwd, None, &Default::default())?;
+    prepare_web_prompt_with_skills(text, cwd, attachments, &skills)
+}
+
+pub(crate) fn prepare_web_prompt_with_skills(
+    text: &str,
+    cwd: &str,
+    attachments: &[PathBuf],
+    skills: &[DiscoveredSkill],
+) -> Result<String, String> {
     let files = web_attachments(text, cwd, attachments)?;
     // Retain skill instructions, but send file bytes through the website uploader.
     let text = if text.trim().is_empty() && !files.is_empty() {
@@ -287,27 +297,55 @@ pub fn prepare_web_prompt(
     } else {
         text
     };
-    prepare_prompt(text, cwd, &[])
+    prepare_prompt_with_skills(text, cwd, &[], skills)
 }
 
 pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<String, String> {
+    let skills = invoked_skills(text, cwd, None, &Default::default())?;
+    prepare_prompt_with_skills(text, cwd, attachments, &skills)
+}
+
+pub(crate) fn invoked_skills(
+    text: &str,
+    cwd: &str,
+    provider: Option<crate::provider::Kind>,
+    catalog: &crate::skills::Catalog,
+) -> Result<Vec<DiscoveredSkill>, String> {
+    if !text.split_whitespace().any(|word| word.starts_with('/')) {
+        return Ok(Vec::new());
+    }
+    let (skills, restricted_names) = catalog.resolve(cwd, provider);
+    if let Some(name) = restricted_names
+        .iter()
+        .filter(|name| invoked(text, name))
+        .min()
+    {
+        return Err(format!("The skill /{name} is unavailable for this project or provider. Check its availability in Settings → Skills."));
+    }
+    Ok(skills
+        .into_iter()
+        .filter(|skill| invoked(text, &skill.name))
+        .collect())
+}
+
+pub(crate) fn prepare_prompt_with_skills(
+    text: &str,
+    cwd: &str,
+    attachments: &[PathBuf],
+    skills: &[DiscoveredSkill],
+) -> Result<String, String> {
     validate_attachments(attachments)?;
     let mut blocks = Vec::new();
     let mut context_bytes = 0;
-    if text.split_whitespace().any(|word| word.starts_with('/')) {
-        for skill in crate::skills::list_skills(cwd.to_owned(), None)? {
-            if invoked(text, &skill) {
-                let body = read_text(Path::new(&skill.path), 256 * 1024)?;
-                context_bytes += body.len();
-                if context_bytes > 512 * 1024 {
-                    return Err(
-                        "Selected skills and attachments exceed the 512 KB text context limit."
-                            .into(),
-                    );
-                }
-                blocks.push(format!("## /{}\nSkill location: {}\nFollow this skill's instructions; resolve its relative resources from its directory.\n\n{body}", skill.name, skill.path));
-            }
+    for skill in skills {
+        let body = read_text(Path::new(&skill.path), 256 * 1024)?;
+        context_bytes += body.len();
+        if context_bytes > 512 * 1024 {
+            return Err(
+                "Selected skills and attachments exceed the 512 KB text context limit.".into(),
+            );
         }
+        blocks.push(format!("## /{}\nSkill location: {}\nFollow this skill's instructions; resolve its relative resources from its directory.\n\n{body}", skill.name, skill.path));
     }
     // Mentions use full project-relative paths, including quoted paths with spaces.
     let mentions = mentions(text);
@@ -431,15 +469,17 @@ pub fn session_context(store: &crate::store::Store, text: &str) -> String {
     }
 }
 
-fn invoked(text: &str, skill: &DiscoveredSkill) -> bool {
+pub(crate) fn invokes_skill(word: &str, name: &str) -> bool {
+    word.strip_prefix('/')
+        .is_some_and(|word| word.trim_end_matches([',', '.', ';', '!', '?']) == name)
+}
+
+fn invoked(text: &str, name: &str) -> bool {
     text.lines()
         .filter(|line| !line.trim_start().starts_with('>'))
         .any(|line| {
-            line.split_whitespace().any(|word| {
-                word.strip_prefix('/').is_some_and(|name| {
-                    name.trim_end_matches([',', '.', ';', '!', '?']) == skill.name
-                })
-            })
+            line.split_whitespace()
+                .any(|word| invokes_skill(word, name))
         })
 }
 fn read_text(path: &Path, max: usize) -> Result<String, String> {

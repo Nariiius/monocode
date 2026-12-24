@@ -45,6 +45,30 @@ unsafe extern "C" {
     fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32;
 }
 
+/// Bun and Node try the first DNS answer, which is often IPv6. On mobile data
+/// that address can accept TCP and then fail the TLS handshake (`EPROTO`).
+/// Prefer IPv4 unless the caller already chose an order.
+pub fn prefer_ipv4_dns(command: &mut Command) {
+    let staged = command
+        .get_envs()
+        .find(|(key, _)| *key == "NODE_OPTIONS")
+        .and_then(|(_, value)| value)
+        .map(|value| value.to_string_lossy().into_owned());
+    let current = staged.unwrap_or_else(|| std::env::var("NODE_OPTIONS").unwrap_or_default());
+    if current
+        .split_whitespace()
+        .any(|flag| flag.contains("dns-result-order"))
+    {
+        return;
+    }
+    let mut next = current.trim().to_owned();
+    if !next.is_empty() {
+        next.push(' ');
+    }
+    next.push_str("--dns-result-order=ipv4first");
+    command.env("NODE_OPTIONS", next);
+}
+
 /// New native provider processes use a separate group for cancellation.
 pub fn isolate(command: &mut Command) {
     configure_child(command);
@@ -397,6 +421,50 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dns_order {
+    use super::*;
+
+    #[test]
+    fn ipv4_is_appended_unless_the_caller_already_chose_an_order() {
+        let mut command = Command::new("unused");
+        command.env("NODE_OPTIONS", "--max-old-space-size=512");
+        prefer_ipv4_dns(&mut command);
+        let value = command
+            .get_envs()
+            .find(|(key, _)| *key == "NODE_OPTIONS")
+            .and_then(|(_, value)| value)
+            .unwrap()
+            .to_string_lossy();
+        assert_eq!(
+            value,
+            "--max-old-space-size=512 --dns-result-order=ipv4first"
+        );
+        prefer_ipv4_dns(&mut command);
+        let value = command
+            .get_envs()
+            .find(|(key, _)| *key == "NODE_OPTIONS")
+            .and_then(|(_, value)| value)
+            .unwrap()
+            .to_string_lossy();
+        assert_eq!(
+            value,
+            "--max-old-space-size=512 --dns-result-order=ipv4first"
+        );
+
+        let mut chosen = Command::new("unused");
+        chosen.env("NODE_OPTIONS", "--dns-result-order=verbatim");
+        prefer_ipv4_dns(&mut chosen);
+        let value = chosen
+            .get_envs()
+            .find(|(key, _)| *key == "NODE_OPTIONS")
+            .and_then(|(_, value)| value)
+            .unwrap()
+            .to_string_lossy();
+        assert_eq!(value, "--dns-result-order=verbatim");
     }
 }
 

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::scm::shell::dirs_home;
+use crate::{accounts::Profile, provider::Kind, scm::shell::dirs_home};
 fn expand_home(path: &str) -> PathBuf {
     crate::scm::expand_home(Path::new(path))
 }
@@ -82,6 +82,11 @@ fn server_from_json(provider: &str, name: &str, config: &str) -> Result<(String,
         .is_some_and(|s| !s.is_empty());
     let url = server
         .get("url")
+        .or_else(|| {
+            (provider == "antigravity")
+                .then(|| server.get("serverUrl"))
+                .flatten()
+        })
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty());
     if command == url {
@@ -90,12 +95,70 @@ fn server_from_json(provider: &str, name: &str, config: &str) -> Result<(String,
     Ok((name, server))
 }
 
+pub const ADD_PROVIDERS: &[(&str, &str)] = &[
+    ("claude", "Claude Code"),
+    ("claude_desktop", "Claude Desktop"),
+    ("codex", "Codex"),
+    ("cursor", "Cursor"),
+    ("opencode", "OpenCode"),
+    ("antigravity", "Antigravity"),
+    ("pi", "Pi"),
+    ("omp", "omp"),
+    ("fx", "fx"),
+    ("kiro", "Kiro"),
+    ("grok", "Grok Build"),
+    ("devin", "Devin"),
+];
+
+pub fn add_scopes(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &["local", "project", "user"],
+        "devin" => &["local", "project", "user"],
+        "codex" | "claude_desktop" => &["user"],
+        _ => &["project", "user"],
+    }
+}
+
+const JSON_CONFIGS: &[(&str, &str, &str)] = &[
+    ("cursor", ".cursor/mcp.json", ".cursor/mcp.json"),
+    (
+        "antigravity",
+        ".gemini/config/mcp_config.json",
+        ".agents/mcp_config.json",
+    ),
+    ("pi", ".pi/agent/mcp.json", ".pi/mcp.json"),
+    ("omp", ".omp/agent/mcp.json", ".omp/mcp.json"),
+    ("fx", ".fx/mcp.json", ".mcp.json"),
+    ("kiro", ".kiro/settings/mcp.json", ".kiro/settings/mcp.json"),
+    (
+        "devin",
+        ".config/devin/mcp_config.json",
+        ".devin/mcp_config.json",
+    ),
+];
+
+fn user_json_path(home: &Path, provider: &str, relative: &str) -> PathBuf {
+    match provider {
+        "pi" | "omp" => {
+            crate::skills::pi_agent_home(home, provider).map(|dir| dir.join("mcp.json"))
+        }
+        "devin" => Some(crate::skills::devin_config_home(home).join("mcp_config.json")),
+        "kiro" => std::env::var_os("KIRO_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute() && !home.starts_with(dir))
+            .map(|dir| dir.join("settings/mcp.json")),
+        _ => None,
+    }
+    .unwrap_or_else(|| home.join(relative))
+}
+
 pub fn mcp_add(
     cwd: String,
     provider: String,
     scope: String,
     name: String,
     config: String,
+    profile: &Profile,
 ) -> Result<(), String> {
     let (name, server) = server_from_json(&provider, &name, &config)?;
     let binary_path = crate::provider::resolve(crate::provider::Kind::from_id(&provider))
@@ -107,17 +170,19 @@ pub fn mcp_add(
             return Err("Project directory does not exist".into());
         }
         match provider.as_str() {
-            "cursor" | "claude_desktop" => {
-                let path = match (provider.as_str(), scope.as_str()) {
-                    ("cursor", "user") => Path::new(&home).join(".cursor/mcp.json"),
-                    ("cursor", "project") => project.join(".cursor/mcp.json"),
-                    ("claude_desktop", "user") => claude_desktop_config(Path::new(&home)),
-                    _ => return Err("Unsupported scope for this provider".into()),
-                };
-                if provider == "claude_desktop" && server.get("command").is_none() {
+            "claude_desktop" if scope == "user" => {
+                if server.get("command").is_none() {
                     return Err("Claude Desktop local configuration requires a command".into());
                 }
-                write_json_server(&path, &name, server)
+                write_json_server(&claude_desktop_config(Path::new(&home)), &name, server)
+            }
+            "grok" => {
+                let path = match scope.as_str() {
+                    "user" => Path::new(&home).join(".grok/config.toml"),
+                    "project" => project.join(".grok/config.toml"),
+                    _ => return Err("Unsupported scope for Grok".into()),
+                };
+                write_toml_server(&path, &name, server)
             }
             "opencode" => {
                 if !matches!(scope.as_str(), "user" | "project") {
@@ -140,8 +205,21 @@ pub fn mcp_add(
                 &name,
                 &server,
                 binary_path.as_deref(),
+                profile,
             ),
-            _ => Err("Unsupported MCP provider".into()),
+            _ => {
+                let (_, user, workspace) = JSON_CONFIGS
+                    .iter()
+                    .find(|(id, _, _)| *id == provider)
+                    .ok_or("Unsupported MCP provider")?;
+                let path = match scope.as_str() {
+                    "user" => user_json_path(Path::new(&home), &provider, user),
+                    "project" => project.join(workspace),
+                    "local" if provider == "devin" => project.join(".devin/mcp_config.local.json"),
+                    _ => return Err("Unsupported scope for this provider".into()),
+                };
+                write_json_server(&path, &name, server)
+            }
         }
     }
 }
@@ -342,6 +420,41 @@ fn write_opencode_server(path: &Path, name: &str, server: Value, major: u32) -> 
     })
 }
 
+fn write_toml_server(path: &Path, name: &str, server: Value) -> Result<(), String> {
+    update_file(path, || {
+        let mut current = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let config: toml::Table =
+            toml::from_str(&current).map_err(|_| "Existing TOML configuration is invalid")?;
+        if config
+            .get("mcp_servers")
+            .and_then(|servers| servers.get(name))
+            .is_some()
+        {
+            return Err(format!("{name} is already configured in this file"));
+        }
+        let table = toml::Value::try_from(server)
+            .map_err(|_| "Server configuration could not be converted to TOML")?;
+        let addition = toml::Value::Table(toml::Table::from_iter([(
+            "mcp_servers".into(),
+            toml::Value::Table(toml::Table::from_iter([(name.to_owned(), table)])),
+        )]));
+        if !current.is_empty() {
+            current.push_str("\n\n");
+        }
+        current.push_str(
+            &toml::to_string(&addition)
+                .map_err(|_| "Server configuration could not be converted to TOML")?,
+        );
+        toml::from_str::<toml::Table>(&current)
+            .map_err(|_| "The existing MCP table needs to be edited directly")?;
+        Ok(current)
+    })
+}
+
 fn write_json_server(path: &Path, name: &str, server: Value) -> Result<(), String> {
     write_json_config(path, |root| {
         let object = root
@@ -365,6 +478,96 @@ fn write_json_config(
     path: &Path,
     update: impl FnOnce(&mut Value) -> Result<(), String>,
 ) -> Result<(), String> {
+    update_file(path, || {
+        let mut root: Value = if path.exists() {
+            let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            serde_json::from_str(&raw)
+                .or_else(|_| serde_json::from_str(&strip_jsonc(&raw)))
+                .map_err(|e| format!("Existing config is invalid JSON: {e}"))?
+        } else {
+            serde_json::json!({})
+        };
+        update(&mut root)?;
+        serde_json::to_string_pretty(&root).map_err(|e| e.to_string())
+    })
+}
+
+pub fn save_file_edit(path: &Path, expected: Option<&str>, text: String) -> Result<(), String> {
+    update_file(path, || {
+        let current = match std::fs::read_to_string(path) {
+            Ok(current) => Some(current),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if current.as_deref() != expected {
+            return Err("This file changed on disk. Reopen it before saving.".into());
+        }
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("json" | "jsonc") => {
+                let config = serde_json::from_str::<Value>(&text)
+                    .or_else(|_| serde_json::from_str(&strip_jsonc(&text)))
+                    .map_err(|e| {
+                        format!("Invalid JSON at line {}, column {}.", e.line(), e.column())
+                    })?;
+                if !config.is_object() {
+                    return Err("Configuration must be a JSON object.".into());
+                }
+            }
+            Some("toml") => {
+                toml::from_str::<toml::Table>(&text).map_err(|_| "Invalid TOML configuration.")?;
+            }
+            Some("yaml" | "yml") => {
+                read_yaml_config(&text)?;
+            }
+            _ => (),
+        }
+        Ok(text)
+    })
+}
+
+fn read_yaml_config(raw: &str) -> Result<yaml_rust::Yaml, String> {
+    let mut documents =
+        yaml_rust::YamlLoader::load_from_str(raw).map_err(|_| "Invalid YAML configuration.")?;
+    if documents.len() != 1 || documents[0].as_hash().is_none() {
+        return Err("Configuration must contain one YAML mapping.".into());
+    }
+    Ok(documents.remove(0))
+}
+
+pub fn hermes_config_path() -> Option<PathBuf> {
+    dirs_home().map(|home| crate::skills::hermes_home(Path::new(&home)).join("config.yaml"))
+}
+
+fn add_hermes_file(connections: &mut Vec<McpConnection>, path: &Path) {
+    let Some(config) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| read_yaml_config(&text).ok())
+    else {
+        return;
+    };
+    let Some(servers) = config["mcp_servers"].as_hash() else {
+        return;
+    };
+    for (name, entry) in servers {
+        if let Some(name) = name.as_str().filter(|_| entry.as_hash().is_some()) {
+            connections.push(McpConnection {
+                provider: "hermes".into(),
+                name: name.into(),
+                scope: "user".into(),
+                config_path: path.to_string_lossy().into_owned(),
+                transport: if entry["url"].as_str().is_some() {
+                    "http"
+                } else {
+                    "stdio"
+                }
+                .into(),
+                enabled: entry["enabled"].as_bool() != Some(false),
+            });
+        }
+    }
+}
+
+fn update_file(path: &Path, update: impl FnOnce() -> Result<String, String>) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid config path")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let lock_path = parent.join(format!(
@@ -381,16 +584,7 @@ fn write_json_config(
         .open(lock_path)
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut root: Value = if path.exists() {
-        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw)
-            .or_else(|_| serde_json::from_str(&strip_jsonc(&raw)))
-            .map_err(|e| format!("Existing config is invalid JSON: {e}"))?
-    } else {
-        serde_json::json!({})
-    };
-    update(&mut root)?;
-    let encoded = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+    let encoded = update()?;
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -408,7 +602,15 @@ fn write_json_config(
             options.mode(0o600);
         }
         let mut file = options.open(&temporary)?;
-        file.write_all(&encoded)?;
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            if let Ok(metadata) = std::fs::metadata(path) {
+                file.set_permissions(metadata.permissions())?;
+            }
+        }
+        file.write_all(encoded.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temporary, path)
     })();
@@ -430,16 +632,34 @@ pub struct McpConnection {
 }
 
 pub fn mcp_discover(cwd: String) -> Result<Vec<McpConnection>, String> {
+    discover_for_accounts(&cwd, &Profile::default(), &Profile::default())
+}
+
+pub fn discover_for_accounts(
+    cwd: &str,
+    codex: &Profile,
+    claude: &Profile,
+) -> Result<Vec<McpConnection>, String> {
     {
         let home = dirs_home().ok_or("Home directory not found")?;
-        let project = expand_home(&cwd);
-        let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+        let project = expand_home(cwd);
+        let codex_home = codex.home(Kind::Codex)?;
+        let claude_config = claude
+            .directory(Kind::Claude)?
+            .or_else(|| {
+                std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from(&home))
+            .join(".claude.json");
         let desktop_config = claude_desktop_config(Path::new(&home));
         let opencode_config = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
         Ok(discover(
             Path::new(&home),
             &project,
-            codex_home.as_deref(),
+            Some(&codex_home),
+            &claude_config,
             &desktop_config,
             opencode_config.as_deref(),
         ))
@@ -450,32 +670,56 @@ fn discover(
     home: &Path,
     project: &Path,
     codex_home_override: Option<&Path>,
+    claude: &Path,
     desktop_config: &Path,
     opencode_config: Option<&Path>,
 ) -> Vec<McpConnection> {
     let mut connections = Vec::new();
-    let claude = home.join(".claude.json");
-    if let Some(config) = read_json(&claude) {
+    if let Some(config) = read_json(claude) {
         add_json_servers(
             &mut connections,
             "claude",
             "user",
-            &claude,
+            claude,
             config.get("mcpServers"),
         );
         add_json_servers(
             &mut connections,
             "claude",
             "local",
-            &claude,
+            claude,
             config
                 .get("projects")
                 .and_then(|projects| projects.get(project.to_string_lossy().as_ref()))
                 .and_then(|entry| entry.get("mcpServers")),
         );
     }
-    let cursor = home.join(".cursor/mcp.json");
-    add_json_file(&mut connections, "cursor", "user", &cursor, "mcpServers");
+    for (provider, user, _) in JSON_CONFIGS {
+        add_json_file(
+            &mut connections,
+            provider,
+            "user",
+            &user_json_path(home, provider, user),
+            "mcpServers",
+        );
+    }
+    add_toml_file(
+        &mut connections,
+        "grok",
+        "user",
+        &home.join(".grok/config.toml"),
+    );
+    add_hermes_file(
+        &mut connections,
+        &crate::skills::hermes_home(home).join("config.yaml"),
+    );
+    add_json_file(
+        &mut connections,
+        "devin",
+        "user",
+        &crate::skills::devin_config_home(home).join("config.json"),
+        "mcpServers",
+    );
     add_json_file(
         &mut connections,
         "claude_desktop",
@@ -520,12 +764,39 @@ fn discover(
             &directory.join(".mcp.json"),
             "mcpServers",
         );
-        add_json_file(
+        for (provider, _, workspace) in JSON_CONFIGS {
+            if matches!(*provider, "fx" | "kiro" | "antigravity" | "devin") && directory != project
+            {
+                continue;
+            }
+            add_json_file(
+                &mut connections,
+                provider,
+                "project",
+                &directory.join(workspace),
+                "mcpServers",
+            );
+        }
+        if directory == project {
+            for (file, scope) in [
+                (".devin/config.json", "project"),
+                (".devin/config.local.json", "local"),
+                (".devin/mcp_config.local.json", "local"),
+            ] {
+                add_json_file(
+                    &mut connections,
+                    "devin",
+                    scope,
+                    &directory.join(file),
+                    "mcpServers",
+                );
+            }
+        }
+        add_toml_file(
             &mut connections,
-            "cursor",
+            "grok",
             "project",
-            &directory.join(".cursor/mcp.json"),
-            "mcpServers",
+            &directory.join(".grok/config.toml"),
         );
         add_toml_file(
             &mut connections,
@@ -647,7 +918,11 @@ fn transport(config: &Value) -> &str {
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_else(|| {
-            if config.get("url").is_some() {
+            if config
+                .get("url")
+                .or_else(|| config.get("serverUrl"))
+                .is_some()
+            {
                 "http"
             } else {
                 "stdio"
@@ -741,16 +1016,37 @@ fn mcp_command(
 ) -> Result<String, String> {
     crate::cli::output(&binary, &args, &expand_home(&cwd), timeout)
 }
-pub(crate) fn add_mcp_via_cli(
+fn profile_command(
+    binary: &Path,
+    args: &[String],
+    cwd: &str,
+    timeout: Duration,
+    kind: Kind,
+    profile: &Profile,
+) -> Result<String, String> {
+    crate::cli::output_configured(binary, args, &expand_home(cwd), timeout, |command| {
+        profile.apply(kind, command)
+    })
+}
+
+fn add_mcp_via_cli(
     provider: &str,
     scope: &str,
     cwd: &str,
     name: &str,
     config: &serde_json::Value,
     binary_path: Option<&str>,
+    profile: &Profile,
 ) -> Result<(), String> {
     let (binary, args) = mcp_add_args(provider, scope, name, config, binary_path)?;
-    mcp_command(binary, args, cwd.to_owned(), Duration::from_secs(30))?;
+    profile_command(
+        &binary,
+        &args,
+        cwd,
+        Duration::from_secs(30),
+        Kind::from_id(provider),
+        profile,
+    )?;
     Ok(())
 }
 
@@ -887,24 +1183,33 @@ fn mcp_key_values(
     Ok(args)
 }
 
-pub fn login(cwd: &str, provider: &str, name: &str) -> Result<(), String> {
+pub fn supports_login(provider: &str) -> bool {
+    matches!(
+        provider,
+        "claude" | "codex" | "cursor" | "pi" | "fx" | "devin" | "hermes" | "opencode"
+    )
+}
+
+pub fn login(cwd: &str, provider: &str, name: &str, profile: &Profile) -> Result<(), String> {
     if name.trim().is_empty() || name.chars().any(char::is_control) {
         return Err("Invalid MCP server name".into());
     }
     let action = match provider {
-        "claude" | "codex" | "cursor" => "login",
+        "claude" | "codex" | "cursor" | "pi" | "fx" | "devin" | "hermes" => "login",
         "opencode" => "auth",
         _ => return Err("Unsupported MCP provider".into()),
     };
-    mcp_command(
-        resolve_mcp_binary(provider, None)?,
-        vec!["mcp".into(), action.into(), name.into()],
-        cwd.into(),
+    profile_command(
+        &resolve_mcp_binary(provider, None)?,
+        &["mcp".into(), action.into(), name.into()],
+        cwd,
         Duration::from_secs(180),
+        Kind::from_id(provider),
+        profile,
     )
     .map(|_| ())
 }
-pub fn remove(cwd: &str, name: &str, scope: &str) -> Result<(), String> {
+pub fn remove(cwd: &str, name: &str, scope: &str, profile: &Profile) -> Result<(), String> {
     if name.is_empty()
         || !name
             .bytes()
@@ -915,26 +1220,30 @@ pub fn remove(cwd: &str, name: &str, scope: &str) -> Result<(), String> {
     if !matches!(scope, "local" | "project" | "user") {
         return Err("Invalid MCP scope".into());
     }
-    mcp_command(
-        resolve_mcp_binary("claude", None)?,
-        vec![
+    profile_command(
+        &resolve_mcp_binary("claude", None)?,
+        &[
             "mcp".into(),
             "remove".into(),
             name.into(),
             "--scope".into(),
             scope.into(),
         ],
-        cwd.into(),
+        cwd,
         Duration::from_secs(30),
+        Kind::Claude,
+        profile,
     )
     .map(|_| ())
 }
-pub fn claude_health(cwd: &str) -> Result<String, String> {
-    mcp_command(
-        resolve_mcp_binary("claude", None)?,
-        vec!["mcp".into(), "list".into()],
-        cwd.into(),
+pub fn claude_health(cwd: &str, profile: &Profile) -> Result<String, String> {
+    profile_command(
+        &resolve_mcp_binary("claude", None)?,
+        &["mcp".into(), "list".into()],
+        cwd,
         Duration::from_secs(30),
+        Kind::Claude,
+        profile,
     )
 }
 
@@ -1296,7 +1605,14 @@ mod tests {
         let codex_config: toml::Value = toml::from_str(&codex_raw).unwrap();
         assert!(codex_config.get("mcp_servers").is_some());
         std::fs::write(home.join(".config/opencode/opencode.jsonc"), "{\"mcp\": {\"servers\": {\"four\": {\"type\": \"remote\", \"url\": \"https://example.com\",},},}}").unwrap();
-        let found = discover(&home, &project, None, &desktop, None);
+        let found = discover(
+            &home,
+            &project,
+            None,
+            &home.join(".claude.json"),
+            &desktop,
+            None,
+        );
         let names: Vec<_> = found
             .iter()
             .map(|entry| (entry.provider.as_str(), entry.name.as_str()))
@@ -1423,10 +1739,57 @@ mod tests {
             r#"{"mcpServers":{"servers":{"command":"npx"},"docs":{"command":"node"}}}"#,
         )
         .unwrap();
-        let found = discover(&root, &project, None, &root.join("desktop.json"), None);
+        let found = discover(
+            &root,
+            &project,
+            None,
+            &root.join(".claude.json"),
+            &root.join("desktop.json"),
+            None,
+        );
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|server| server.scope == "user"));
         assert!(found.iter().any(|server| server.name == "servers"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn config_editor_preserves_comments_and_rejects_stale_and_invalid_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mcp.jsonc");
+        let original = "{\n // old note\n \"mcpServers\": {}\n}";
+        let proposed =
+            "{\n // new note\n \"mcpServers\": { \"test\": {\"command\":\"node\"}, },\n}";
+        std::fs::write(&path, original).unwrap();
+        save_file_edit(&path, Some(original), proposed.into()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), proposed);
+        assert!(save_file_edit(&path, Some(original), "{}".into()).is_err());
+        assert!(save_file_edit(&path, Some(proposed), "{{".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), proposed);
+    }
+
+    #[test]
+    fn grok_and_hermes_read_provider_config_and_grok_add_preserves_other_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let original = "# existing settings\nmodel = \"default\"\n";
+        std::fs::write(&path, original).unwrap();
+        for name in ["test", "second"] {
+            write_toml_server(&path, name, serde_json::json!({"command": "node"})).unwrap();
+        }
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with(original));
+        let hermes = temp.path().join("config.yaml");
+        let yaml = "model: default\nmcp_servers:\n  docs:\n    url: https://example.test/mcp\n    enabled: false\n";
+        save_file_edit(&hermes, None, yaml.into()).unwrap();
+        let mut found = Vec::new();
+        add_toml_file(&mut found, "grok", "project", &path);
+        add_hermes_file(&mut found, &hermes);
+        assert_eq!(found.len(), 3);
+        let docs = found.iter().find(|server| server.name == "docs").unwrap();
+        assert_eq!(docs.provider, "hermes");
+        assert_eq!(docs.transport, "http");
+        assert!(!docs.enabled);
     }
 }

@@ -2,6 +2,55 @@
 use super::*;
 static CONTROL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+pub(super) fn codex_stream_disconnected(error: &Value) -> bool {
+    let detail = |key| error[key].as_str().unwrap_or("").to_ascii_lowercase();
+    let message = detail("message");
+    let additional = detail("additionalDetails");
+    let info = &error["codexErrorInfo"];
+    if matches!(
+        info.as_str(),
+        Some(
+            "usageLimitExceeded"
+                | "rateLimitExceeded"
+                | "unauthorized"
+                | "badRequest"
+                | "modelNotFound"
+        )
+    ) || [message.as_str(), additional.as_str()]
+        .iter()
+        .any(|detail| {
+            super::acp::certificate_failure(detail)
+                || detail.contains("unauthorized")
+                || detail.contains("authentication")
+                || detail.contains("usage limit")
+                || detail.contains("rate limit")
+        })
+    {
+        return false;
+    }
+    let transport = [
+        "httpConnectionFailed",
+        "responseStreamDisconnected",
+        "responseStreamConnectionFailed",
+        "responseTooManyFailedAttempts",
+    ]
+    .iter()
+    .find_map(|field| info.get(field));
+    if let Some(transport) = transport {
+        return transport["httpStatusCode"]
+            .as_u64()
+            .is_none_or(|code| code >= 500 || code == 408);
+    }
+    message.contains("stream disconnected before completion")
+        || message.contains("response stream disconnected after too many failed attempts")
+        || message.contains("error sending request")
+        || message.contains("eproto")
+        || message.contains("tls handshake")
+        || additional.contains("error sending request")
+        || additional.contains("eproto")
+        || additional.contains("tls handshake")
+}
+
 /// A provider retry is progress through recovery, not a recovered response.
 /// Give each advancing attempt time to connect, but bound both stalls and the
 /// complete recovery episode. Duplicate notices cannot keep a turn busy forever.
@@ -125,6 +174,7 @@ impl Protocol {
             .as_ref()
             .and_then(CodexReconnect::timeout)
         {
+            self.codex_retryable_disconnect = true;
             return Err(error);
         }
         self.native_goal_tick()?;

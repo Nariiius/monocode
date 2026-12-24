@@ -452,6 +452,7 @@ fn test_ambiguous_live_receipt_reconciliation() {
 
     // Insert an unlinked live receipt into the ledger
     let live_receipt = UsageReceipt {
+        kiro_credits: None,
         other_tokens: 0,
         id: "live-receipt-uuid".into(),
         session_id: Some("ambiguous-session".into()),
@@ -746,6 +747,7 @@ fn corrected_omp_entry_identity_replaces_its_exact_legacy_key_without_double_bil
     );
     let ledger = Ledger::open(&path).unwrap();
     let old = UsageReceipt {
+        kiro_credits: None,
         id: format!(
             "native:{}:old-inner-id:1730000000000",
             source_namespace(&source)
@@ -982,6 +984,7 @@ fn test_native_scanner_refresh_native_batch_repairs_existing_row() {
 
     let receipt_id = "native:omp:default:sess:msg-1:1730000001000".to_string();
     let r1 = UsageReceipt {
+        kiro_credits: None,
         other_tokens: 0,
         id: receipt_id.clone(),
         session_id: Some("sess".into()),
@@ -1082,4 +1085,70 @@ fn test_unchanged_cached_report_survives_process_restart() {
     assert_eq!(survived.total_imported, fresh_report.total_imported);
     assert_eq!(survived.sources.len(), fresh_report.sources.len());
     assert_eq!(survived.completed_at_ms, fresh_report.completed_at_ms);
+}
+
+#[test]
+fn split_reasons_removes_repeats_and_keeps_order() {
+    let joined = "A; B; A; ; B; C";
+    assert_eq!(
+        crate::usage_import::split_reasons(joined),
+        vec!["A".to_string(), "B".to_string(), "C".to_string()]
+    );
+}
+
+#[test]
+fn kiro_history_fills_live_credits_and_imports_earlier_turns_once() {
+    use crate::usage_history::UsageFilter;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("usage.db");
+    let ledger = Ledger::open(&path).unwrap();
+    let source = temp_source(&tmp.path().join("kiro"), "kiro");
+    let log = source.root.join("sessions/project/session/messages.jsonl");
+    let event = |timestamp: u64, payload| json!({"timestamp":timestamp,"payload":payload});
+    let lines = [
+        event(1000, json!({"type":"user","content":"previous prompt!"})),
+        event(1100, json!({"type":"turn_start","turnId":"historical"})),
+        event(1200, json!({"type":"assistant","turnId":"historical","operationType":"Say","content":"done"})),
+        event(1250, json!({"type":"usage_summary","turnId":"historical","elapsedTime":150,"promptTurnSummaries":[{"unit":"credit","usage":0.25}]})),
+        event(1300, json!({"type":"user","content":"new"})),
+        event(1400, json!({"type":"turn_start","turnId":"overlapping"})),
+        event(1450, json!({"type":"usage_summary","turnId":"overlapping","elapsedTime":50,"promptTurnSummaries":[{"unit":"credit","usage":0.125}]})),
+    ];
+    write_jsonl(&log, &lines);
+    fs::write(log.with_file_name("session.json"), br#"{"id":"session","workspacePaths":["/repo"],"modelId":"auto"}"#).unwrap();
+    let live = UsageReceipt {
+        id: "live:kiro:session:1".into(),
+        session_id: Some("session".into()),
+        project: Some("/repo".into()),
+        provider: "kiro".into(),
+        account_id: Some("default".into()),
+        model: "auto".into(),
+        model_id: None,
+        started_at: Some(1300),
+        completed_at: Some(1500),
+        duration_ms: 200,
+        input_tokens: 100,
+        output_tokens: 33,
+        cache_read_tokens: 11,
+        cache_write_tokens: 0,
+        other_tokens: 0,
+        cost_usd: None,
+        kiro_credits: None,
+    };
+    ledger.record(&live).unwrap();
+
+    let scan = || refresh(&path, std::slice::from_ref(&source), &AtomicBool::new(false));
+    assert_eq!(scan().total_imported, 2);
+    let filter = UsageFilter::new().provider("kiro");
+    let report = ledger.query_report(&filter).unwrap();
+    assert_eq!(report.summary.receipt_count, 2);
+    assert_eq!(report.summary.kiro_credits, Some(0.375));
+    assert_eq!(report.summary.total_tokens, live.total_tokens() + 5);
+    assert!(report.projects.iter().any(|project| project.project.as_deref() == Some("/repo")));
+    assert_eq!(scan().total_imported, 0);
+    let mut changed = lines.to_vec();
+    changed.push(event(1550, json!({"type":"session_metadata","key":"contextUsage","value":1})));
+    write_jsonl(&log, &changed);
+    assert_eq!(scan().total_imported, 0);
+    assert_eq!(ledger.query(&filter).unwrap().kiro_credits, Some(0.375));
 }

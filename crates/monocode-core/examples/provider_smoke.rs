@@ -45,9 +45,8 @@ fn main() -> Result<(), String> {
         let mut text = String::new();
         let mut batches = 0;
         let mut done = false;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let confirm_session =
-            kind == Kind::Freebuff && std::env::args().any(|arg| arg == "--confirm-session");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let confirm_session = false;
         provider::run_with_controls(
             Request {
                 kind,
@@ -69,17 +68,6 @@ fn main() -> Result<(), String> {
                             text.push_str(&delta);
                         }
                         Event::SessionId(value) => id = Some(value),
-                        Event::Approval(approval)
-                            if confirm_session
-                                && approval.title == "Freebuff Session Confirmation" =>
-                        {
-                            println!("SESSION: {}", approval.detail);
-                            tx.send(monocode_core::agent::Control {
-                                id: approval.id,
-                                decision: monocode_core::agent::Decision::Allow,
-                            })
-                            .map_err(|e| e.to_string())?;
-                        }
                         Event::Done => done = true,
                         _ => {}
                     }
@@ -142,8 +130,7 @@ fn inspect(kind: Kind, binary: std::path::PathBuf) -> Result<(), String> {
     if !done
         || tools.is_empty()
         || text_batches < 2
-        || messages < if kind == Kind::Freebuff { 1 } else { 2 }
-        || (kind == Kind::Freebuff && reasoning == 0)
+        || messages < 2
     {
         return Err(
             "Live repository request did not exercise tools and incremental messages".into(),

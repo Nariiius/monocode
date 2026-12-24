@@ -15,7 +15,9 @@ use std::{
 
 pub const MODELS_DEV_URL: &str = "https://models.dev/catalog.json";
 const MAX_BYTES: u64 = 24 * 1024 * 1024;
-const TTL: i64 = 24 * 60 * 60;
+/// Public prices and context sizes change often, so a cache older than this is
+/// refreshed in the background.
+const TTL: i64 = 6 * 60 * 60;
 const RETRY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -257,6 +259,11 @@ impl OnlineCatalog {
     /// strip dates/reasoning suffixes, or resolve a moving alias ourselves.
     pub fn resolve(&self, kind: Kind, model: &Model) -> Option<OnlineMatch> {
         let id = model.alias_target.as_deref().unwrap_or(&model.id);
+        let id = if kind == Kind::Antigravity {
+            price_base(id).unwrap_or(id)
+        } else {
+            id
+        };
         if matches!(id, "default" | "auto" | "sonnet" | "opus" | "haiku") {
             return None;
         }
@@ -300,12 +307,24 @@ impl OnlineCatalog {
             reported.append(&mut metadata.benchmarks);
             metadata.benchmarks = reported;
         }
+        // An open-weight model has no lab price. Show what hosts typically charge.
+        if metadata
+            .pricing
+            .as_ref()
+            .is_none_or(|p| p.input.is_none() && p.output.is_none())
+        {
+            if let Some(hosted) = self.hosted_reference(&canonical) {
+                metadata.pricing = Some(hosted);
+            }
+        }
         let native = model.metadata.as_ref();
         let online_pricing = metadata.pricing.is_some() && needs_pricing(native);
         if online_pricing {
             if let Some(pricing) = &mut metadata.pricing {
-                let route_label = route.as_deref().unwrap_or(&canonical);
-                pricing.source = Some(format!("models.dev API reference ({route_label})"));
+                if pricing.source.is_none() {
+                    let route_label = route.as_deref().unwrap_or(&canonical);
+                    pricing.source = Some(format!("models.dev API reference ({route_label})"));
+                }
             }
         }
         metadata = merge(native, &metadata);
@@ -335,18 +354,76 @@ impl OnlineCatalog {
     }
 
     fn api_pricing_for(&self, id: &str) -> Option<ModelPricing> {
-        let paid = id
-            .strip_suffix(":free")
-            .or_else(|| id.strip_suffix("-free"))
-            .unwrap_or(id);
-        [id, paid]
-            .into_iter()
+        let paid = |id: &str| {
+            id.strip_suffix(":free")
+                .or_else(|| id.strip_suffix("-free"))
+                .unwrap_or(id)
+                .to_owned()
+        };
+        // The exact id wins. Only when it is unknown do we price the base model
+        // behind a harness's effort or thinking decoration.
+        let mut candidates = vec![id.to_owned(), paid(id)];
+        let (prefix, last) = match id.rsplit_once('/') {
+            Some((prefix, last)) => (Some(prefix), last),
+            None => (None, id),
+        };
+        if let Some(base) = price_base(last) {
+            candidates.push(match prefix {
+                Some(prefix) => format!("{prefix}/{base}"),
+                None => base.to_owned(),
+            });
+            candidates.push(base.to_owned());
+        }
+        candidates
+            .iter()
             .find_map(|candidate| self.reference_pricing(candidate))
             .map(|mut pricing| {
                 pricing.cache_read = pricing.cache_read.or(pricing.input);
                 pricing.cache_write = pricing.cache_write.or(pricing.input);
                 pricing
             })
+    }
+
+    /// The typical hosted API price of an open-weight model whose lab sells no
+    /// API of its own: the median input and output rate across the hosts that
+    /// list it. A single cheap or expensive host does not set the price.
+    fn hosted_reference(&self, canonical: &str) -> Option<ModelPricing> {
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        for route in self.routes.values() {
+            if route.canonical.as_deref() != Some(canonical) {
+                continue;
+            }
+            let Some(pricing) = &route.metadata.pricing else {
+                continue;
+            };
+            if let (Some(input), Some(output)) = (pricing.input, pricing.output) {
+                if input > 0. || output > 0. {
+                    inputs.push(input);
+                    outputs.push(output);
+                }
+            }
+        }
+        let median = |values: &mut Vec<f64>| {
+            values.sort_by(|a, b| a.total_cmp(b));
+            let mid = values.len() / 2;
+            if values.len() % 2 == 1 {
+                values[mid]
+            } else {
+                (values[mid - 1] + values[mid]) / 2.
+            }
+        };
+        if inputs.is_empty() {
+            return None;
+        }
+        let hosts = inputs.len();
+        Some(ModelPricing {
+            input: Some(median(&mut inputs)),
+            output: Some(median(&mut outputs)),
+            cache_read: None,
+            cache_write: None,
+            source: Some(format!("median of {hosts} hosted API routes (models.dev)")),
+        })
     }
 
     fn reference_pricing(&self, id: &str) -> Option<ModelPricing> {
@@ -389,6 +466,7 @@ impl OnlineCatalog {
                     .or_else(|| usable(&self.models.get(c).and_then(|m| m.pricing.clone())))
             })
             .or_else(|| usable(&route.and_then(|r| r.metadata.pricing.clone())))
+            .or_else(|| canonical.as_deref().and_then(|c| self.hosted_reference(c)))
     }
 
     fn unique_alias(&self, id: &str) -> Option<String> {
@@ -551,6 +629,21 @@ fn source_metadata(row: &Value) -> ModelMetadata {
     metadata
 }
 
+/// The base model behind a harness's decoration of its id: Antigravity adds an
+/// effort level (`gemini-4-hydrogen-high`, `gpt-oss-120b-medium`) or `-thinking`
+/// (`claude-opus-4-6-thinking`). The price is the base model's.
+pub(crate) fn price_base(id: &str) -> Option<&str> {
+    let (base, suffix) = id.rsplit_once('-')?;
+    let decorated = match suffix {
+        "low" | "medium" | "high" | "xhigh" | "minimal" => {
+            base.starts_with("gemini-") || base.starts_with("gpt-oss-")
+        }
+        "thinking" => base.starts_with("claude-") || base.starts_with("gemini-"),
+        _ => false,
+    };
+    decorated.then_some(base)
+}
+
 pub fn parse_models_dev(value: &Value, fetched_at: i64) -> Result<OnlineCatalog, String> {
     let labs = value["models"]
         .as_object()
@@ -641,6 +734,61 @@ mod tests {
     fn model(id: &str) -> Model {
         super::super::model(id, id)
     }
+
+    fn open_weight_fixture() -> OnlineCatalog {
+        parse_models_dev(&json!({
+            "models": {
+                "openai/gpt-oss-120b": {"limit":{"context":131072,"output":32768}},
+                "google/gemini-4-hydrogen": {"limit":{"context":1000000,"output":64000}},
+                "anthropic/claude-opus-4-6": {"limit":{"context":200000,"output":32000}}
+            },
+            "providers": {
+                "google": {"models":{"gemini-4-hydrogen":{
+                    "canonical_model_id":"google/gemini-4-hydrogen","cost":{"input":1.5,"output":7.5}}}},
+                "anthropic": {"models":{"claude-opus-4-6":{
+                    "canonical_model_id":"anthropic/claude-opus-4-6","cost":{"input":5,"output":25,"cache_read":0.5}}}},
+                "host-a": {"models":{"gpt-oss-120b":{"canonical_model_id":"openai/gpt-oss-120b","cost":{"input":0.1,"output":0.5}}}},
+                "host-b": {"models":{"gpt-oss-120b":{"canonical_model_id":"openai/gpt-oss-120b","cost":{"input":0.15,"output":0.6}}}},
+                "host-c": {"models":{"gpt-oss-120b":{"canonical_model_id":"openai/gpt-oss-120b","cost":{"input":0.9,"output":2.0}}}}
+            }
+        }), 1000).unwrap()
+    }
+
+    #[test]
+    fn effort_and_thinking_decorations_are_priced_as_their_base_model() {
+        let catalog = open_weight_fixture();
+        let price = |id: &str| catalog.api_pricing(id, None).map(|p| (p.input, p.output));
+        assert_eq!(price("gemini-4-hydrogen-high"), Some((Some(1.5), Some(7.5))));
+        assert_eq!(price("gemini-4-hydrogen-xhigh"), price("gemini-4-hydrogen"));
+        assert_eq!(price("claude-opus-4-6-thinking"), Some((Some(5.), Some(25.))));
+        assert_eq!(
+            price("google-antigravity/claude-opus-4-6-thinking"),
+            Some((Some(5.), Some(25.)))
+        );
+        // Not every dash-suffix is a decoration.
+        assert_eq!(price("claude-opus-4-6-fast"), None);
+        assert_eq!(price_base("gemini-4-hydrogen-high"), Some("gemini-4-hydrogen"));
+        assert_eq!(price_base("gpt-oss-120b-medium"), Some("gpt-oss-120b"));
+        assert_eq!(price_base("some-model-high"), None);
+    }
+
+    #[test]
+    fn open_weight_models_use_the_median_hosted_price() {
+        let catalog = open_weight_fixture();
+        let medium = catalog.api_pricing("gpt-oss-120b-medium", None).unwrap();
+        assert_eq!((medium.input, medium.output), (Some(0.15), Some(0.6)));
+        assert!(medium.source.unwrap().contains("median of 3"));
+        let picker = catalog
+            .resolve(Kind::Antigravity, &model("gpt-oss-120b-medium"))
+            .unwrap();
+        assert!(picker.online_pricing);
+        assert_eq!(picker.metadata.pricing.unwrap().input, Some(0.15));
+        let opus = catalog
+            .resolve(Kind::Antigravity, &model("claude-opus-4-6-thinking"))
+            .unwrap();
+        assert_eq!(opus.metadata.pricing.unwrap().input, Some(5.));
+    }
+
 
     #[test]
     fn exact_route_and_canonical_mapping_preserve_prices_and_evaluation_conditions() {
