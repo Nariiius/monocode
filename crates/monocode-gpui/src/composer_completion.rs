@@ -157,6 +157,8 @@ impl Completion {
                 "/commit",
                 "/visualize",
                 "/export",
+                "/delegate",
+                "/review",
             ]
             .map(str::to_owned)
             .into_iter()
@@ -236,6 +238,8 @@ impl Completion {
             "/commit",
             "/visualize",
             "/export",
+            "/delegate",
+            "/review",
         ]
         .map(str::to_owned)
         .into_iter()
@@ -616,6 +620,8 @@ impl Completion {
                     "/commit",
                     "/visualize",
                     "/export",
+                    "/delegate",
+                    "/review",
                 ]
                 .map(str::to_owned)
                 .into_iter()
@@ -1167,6 +1173,8 @@ mod tests {
                         "/commit",
                         "/visualize",
                         "/export",
+                        "/delegate",
+                        "/review",
                         "/alpha",
                         "/zebra",
                     ]

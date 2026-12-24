@@ -36,6 +36,71 @@ struct VerifyInput {
     timeout_secs: Option<u64>,
 }
 
+/// Parse `/delegate` / `/review` arguments:
+/// `<provider> <model> <task…>` or `@preset [model] <task…>`.
+/// A model token must look like one (contains `-`, `.` or `/`), so plain
+/// task words are never swallowed as the model in preset form.
+pub(super) fn parse_delegate_args(args: &str, review: bool) -> Result<serde_json::Value, String> {
+    fn looks_like_model(token: &str) -> bool {
+        !token.is_empty()
+            && token
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':'))
+            && token.contains(['-', '.', '/'])
+    }
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let usage = if review {
+        "Usage: /review <provider> <model> [request] or /review @preset [model] [request]"
+    } else {
+        "Usage: /delegate <provider> <model> <task> or /delegate @preset [model] <task>"
+    };
+    if tokens.is_empty() {
+        return Err(usage.into());
+    }
+    let mut provider = String::new();
+    let mut preset: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut idx = 0usize;
+    if let Some(name) = tokens[0].strip_prefix('@') {
+        if name.is_empty() {
+            return Err(usage.into());
+        }
+        preset = Some(name.to_string());
+        idx = 1;
+        if idx + 1 < tokens.len() && looks_like_model(tokens[idx]) {
+            model = Some(tokens[idx].to_string());
+            idx += 1;
+        }
+    } else {
+        if tokens.len() < 2 {
+            return Err(usage.into());
+        }
+        provider = tokens[0].to_string();
+        model = Some(tokens[1].to_string());
+        idx = 2;
+    }
+    let task = tokens[idx..].join(" ");
+    let mut input = json!({
+        "provider": provider,
+        "model": model,
+        "preset": preset,
+    });
+    if review {
+        input["request"] = json!(if task.is_empty() {
+            "Review the current changes.".to_string()
+        } else {
+            task
+        });
+        input["mode"] = json!("read_only");
+    } else {
+        if task.is_empty() {
+            return Err(usage.into());
+        }
+        input["task"] = json!(task);
+    }
+    Ok(input)
+}
+
 impl Conversation {
     fn delegate_actor(&self) -> String {
         format!("session:{}", self.summary.id)
@@ -162,12 +227,62 @@ impl Conversation {
         })
     }
 
+    /// `/delegate` / `/review` composer commands: user-invoked delegation
+    /// through the same handler the bridge uses, with results landing in
+    /// the status line, Needs You outcomes, and transcripts.
+    pub(super) fn delegate_command(&mut self, args: String, review: bool, cx: &mut Context<Self>) {
+        let input = match parse_delegate_args(&args, review) {
+            Ok(input) => input,
+            Err(error) => {
+                self.status = error;
+                cx.notify();
+                return;
+            }
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let call = delegation::bridge::Call {
+            actor: "command".into(),
+            id: monocode_core::mono::new_id(),
+            action: if review {
+                "review_changes".into()
+            } else {
+                "delegate_task".into()
+            },
+            input,
+            reply: reply_tx,
+        };
+        let waiting = cx
+            .background_executor()
+            .spawn(async move { reply_rx.recv() });
+        cx.spawn(async move |this, cx| {
+            let result = waiting.await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = match result {
+                    Ok(Ok(value)) => {
+                        let verdict = value.get("verdict").and_then(|v| v.as_str());
+                        let answer = value.get("answer").and_then(|v| v.as_str()).unwrap_or("");
+                        let preview: String = answer.chars().take(160).collect();
+                        match verdict {
+                            Some(verdict) => format!("Review {verdict}: {preview}"),
+                            None => format!("Delegation done: {preview}"),
+                        }
+                    }
+                    Ok(Err(error)) => format!("Delegation failed: {error}"),
+                    Err(_) => "Delegation channel closed".into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        self.delegate_call(call, cx);
+    }
+
     fn delegate_call(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
         let guard: Result<(), String> = (|| {
             if !call.input.is_object() {
                 return Err("Delegation input must be an object".into());
             }
-            if !self.busy || self.stopping {
+            if (!self.busy && call.actor != "command") || self.stopping {
                 return Err("This delegation capability belongs to an inactive turn".into());
             }
             Ok(())
@@ -997,6 +1112,32 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn delegate_args_parse_provider_model_task_and_presets() {
+        let v = parse_delegate_args("codex gpt-6-luna reply exactly DELEGATE_OK", false).unwrap();
+        assert_eq!(v["provider"], "codex");
+        assert_eq!(v["model"], "gpt-6-luna");
+        assert_eq!(v["task"], "reply exactly DELEGATE_OK");
+
+        let v = parse_delegate_args("@worker-cursor muse-ember-1.1 fix the typo", false).unwrap();
+        assert_eq!(v["preset"], "worker-cursor");
+        assert_eq!(v["model"], "muse-ember-1.1");
+        assert_eq!(v["task"], "fix the typo");
+
+        let v = parse_delegate_args("@worker-cursor fix the typo please", false).unwrap();
+        assert_eq!(v["preset"], "worker-cursor");
+        assert_eq!(v["task"], "fix the typo please");
+        assert!(v["model"].is_null());
+
+        let v = parse_delegate_args("kiro opus-5.6", true).unwrap();
+        assert_eq!(v["request"], "Review the current changes.");
+        assert_eq!(v["mode"], "read_only");
+
+        assert!(parse_delegate_args("", false).is_err());
+        assert!(parse_delegate_args("codex", false).is_err());
+        assert!(parse_delegate_args("@worker-cursor", false).is_err());
+    }
+
     fn named_account_profile_is_isolated_where_supported() {
         // Honest capability boundary: only Codex/Claude isolate homes today.
         assert!(monocode_core::accounts::supports_profiles(Kind::Codex));

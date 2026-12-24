@@ -297,6 +297,16 @@ fn complete_commands(
             "Export conversation",
             "Save a redacted Markdown + JSON copy under .monocode/exports/",
         ),
+        (
+            "delegate",
+            "Delegate task",
+            "Run a subtask on another provider/model: /delegate <provider> <model> <task> or /delegate @preset [model] <task>",
+        ),
+        (
+            "review",
+            "Review changes",
+            "Fresh read-only review by another provider: /review <provider> <model> [request]",
+        ),
     ]
     .into_iter()
     .enumerate()

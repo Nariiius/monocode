@@ -14,6 +14,8 @@ pub(super) enum LocalCommand<'a> {
     Compact,
     Retry,
     Export,
+    Delegate(&'a str),
+    Review(&'a str),
 }
 
 impl Conversation {
@@ -53,6 +55,12 @@ impl Conversation {
         }
         if text.eq_ignore_ascii_case("/export") {
             return Some(LocalCommand::Export);
+        }
+        if let Some(args) = monocode_core::composer::consume_command(text, "delegate") {
+            return Some(LocalCommand::Delegate(args));
+        }
+        if let Some(args) = monocode_core::composer::consume_command(text, "review") {
+            return Some(LocalCommand::Review(args));
         }
         text.eq_ignore_ascii_case("/compact")
             .then_some(LocalCommand::Compact)
@@ -105,6 +113,18 @@ impl Conversation {
             LocalCommand::Retry => self.retry_last_turn(cx),
             LocalCommand::Compact => self.compact_context(cx),
             LocalCommand::Export => self.export_conversation(cx),
+            LocalCommand::Delegate(args) => {
+                let args = args.to_owned();
+                if !self.input.read(cx).is_composing() {
+                    self.delegate_command(args, false, cx);
+                }
+            }
+            LocalCommand::Review(args) => {
+                let args = args.to_owned();
+                if !self.input.read(cx).is_composing() {
+                    self.delegate_command(args, true, cx);
+                }
+            }
         }
         true
     }
