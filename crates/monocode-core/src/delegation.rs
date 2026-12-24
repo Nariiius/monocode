@@ -89,6 +89,10 @@ pub struct DelegateRequest {
     /// Deterministic commands whose receipt is attached to the result.
     pub verify_commands: Vec<CommandSpec>,
     pub timeout_secs: Option<u64>,
+    /// Optional named preset supplying provider/model/mode defaults
+    /// (explicit fields win). Resolved by MonoCode before validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 /// One `review_changes` call: a fresh, read-only reviewer (optionally on a
@@ -105,6 +109,8 @@ pub struct ReviewRequest {
     pub files: Vec<String>,
     pub verify_commands: Vec<CommandSpec>,
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 /// A request after validation, with the model pinned and limits applied.

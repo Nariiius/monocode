@@ -32,6 +32,7 @@ enum State {
     Ready {
         reports: Vec<WorktreeReport>,
         recipes: Vec<Recipe>,
+        presets: Vec<monocode_core::presets::Preset>,
         server: Option<ServerState>,
         notice: Option<String>,
     },
@@ -240,7 +241,8 @@ impl ProjectView {
             let recipes = monocode_core::devserver::detect(&path);
             let backlog_path = path.join(".monocode").join("backlog.json");
             let backlog = BacklogQueue::load(&backlog_path, 1);
-            Ok::<_, String>((reports, recipes, backlog))
+            let presets = monocode_core::presets::load(&path);
+            Ok::<_, String>((reports, recipes, backlog, presets))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -249,11 +251,12 @@ impl ProjectView {
                     return;
                 }
                 this.state = match result {
-                    Ok((reports, recipes, backlog)) => {
+                    Ok((reports, recipes, backlog, presets)) => {
                         this.backlog = backlog;
                         State::Ready {
                             reports,
                             recipes,
+                            presets,
                             server: None,
                             notice: None,
                         }
@@ -434,6 +437,7 @@ impl Render for ProjectView {
             State::Ready {
                 reports,
                 recipes,
+                presets,
                 server,
                 notice,
             } => {
@@ -530,6 +534,18 @@ impl Render for ProjectView {
                         move |this, cx| this.run_recipe(run_name.clone(), cx),
                     ));
                     list = list.child(row);
+                }
+                list = list.child(section("Delegation presets"));
+                for preset in presets {
+                    list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(
+                        format!(
+                            "{} — {} · {} · {}",
+                            preset.name,
+                            preset.provider,
+                            preset.model.as_deref().unwrap_or("model from caller"),
+                            preset.mode.map(|m| m.id()).unwrap_or("read_only"),
+                        ),
+                    ));
                 }
                 list = list.child(section("Backlog"));
                 list = list.child(

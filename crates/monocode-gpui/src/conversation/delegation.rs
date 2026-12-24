@@ -311,14 +311,21 @@ impl Conversation {
         review: bool,
         cx: &mut Context<Self>,
     ) {
+        let presets = monocode_core::presets::load(std::path::Path::new(self.execution_cwd()));
         let parsed: Result<delegation::Validated, String> = if review {
             serde_json::from_value::<delegation::ReviewRequest>(call.input.clone())
                 .map_err(|e| format!("Invalid review_changes input: {e}"))
-                .and_then(|r| delegation::validate_review(&r))
+                .and_then(|mut r| {
+                    monocode_core::presets::resolve_review(&mut r, &presets)?;
+                    delegation::validate_review(&r)
+                })
         } else {
             serde_json::from_value::<delegation::DelegateRequest>(call.input.clone())
                 .map_err(|e| format!("Invalid delegate_task input: {e}"))
-                .and_then(|r| delegation::validate_delegate(&r))
+                .and_then(|mut r| {
+                    monocode_core::presets::resolve(&mut r, &presets)?;
+                    delegation::validate_delegate(&r)
+                })
         };
         let validated = match parsed {
             Ok(v) => v,

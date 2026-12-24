@@ -145,7 +145,7 @@ impl Server {
     }
 }
 
-pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?}  (model is pinned; never silently changed)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)
+pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?,preset?}  (model is pinned; never silently changed)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)
 steer_task {call_id?,text}  (send a follow-up message to a running delegate worker; call_id from its delegate_task result context, or omit when exactly one is running)\nNever print the inherited delegation credentials.\n";
 
 fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
@@ -347,6 +347,7 @@ pub fn mcp_stdio() -> Result<(), String> {
                         "files":{"type":"array","items":{"type":"string"},"description":"Project-relative file scopes the worker may touch"},
                         "verify_commands":{"type":"array","items":{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}}},"required":["argv"],"additionalProperties":false},"description":"Deterministic commands run after the worker; receipt attached"},
                         "timeout_secs":{"type":"integer","minimum":10,"maximum":1800},
+                        "preset":{"type":"string","description":"Named delegation preset supplying provider/model/mode defaults (explicit fields win). Builtins: review-kiro, worker-cursor, worker-codex, explore-opencode; project presets live in .monocode/delegation-presets.json"},
                     }),
                     &["provider", "model", "task"],
                 ),
@@ -362,6 +363,7 @@ pub fn mcp_stdio() -> Result<(), String> {
                         "files":{"type":"array","items":{"type":"string"}},
                         "verify_commands":{"type":"array","items":{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}}},"required":["argv"],"additionalProperties":false},"description":"Deterministic commands run before the reviewer; a failure forces FAIL"},
                         "timeout_secs":{"type":"integer","minimum":10,"maximum":1800},
+                        "preset":{"type":"string","description":"Named delegation preset supplying provider/model defaults (explicit fields win)"},
                     }),
                     &["provider", "model", "request"],
                 ),
