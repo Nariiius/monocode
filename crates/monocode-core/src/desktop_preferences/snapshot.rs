@@ -51,16 +51,72 @@ impl DesktopPreferences {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.to_string()),
         };
-        // Avoid including JSON input (potentially sensitive) in diagnostics.
-        let snapshot: Snapshot = serde_json::from_slice(&raw)
-            .map_err(|_| "Invalid desktop preference snapshot".to_owned())?;
-        if snapshot.version != 1 || snapshot.values.keys().any(|k| !k.starts_with("monocode")) {
-            return Err("Unsupported desktop preference snapshot".into());
-        }
+        let snapshot = parse_snapshot(&raw)?;
         Ok(Self {
             available: !snapshot.values.is_empty(),
             values: snapshot.values,
         })
+    }
+}
+
+fn parse_snapshot(raw: &[u8]) -> Result<Snapshot, String> {
+    // Avoid including JSON input (potentially sensitive) in diagnostics.
+    let snapshot: Snapshot = serde_json::from_slice(raw)
+        .map_err(|_| "Invalid desktop preference snapshot".to_owned())?;
+    if snapshot.version != 1 || snapshot.values.keys().any(|k| !k.starts_with("monocode")) {
+        return Err("Unsupported desktop preference snapshot".into());
+    }
+    Ok(snapshot)
+}
+
+impl DesktopPreferences {
+    /// Export the `monocode*` values to an arbitrary file (settings sync).
+    /// Refuses to overwrite unless `force`.
+    pub fn export_snapshot_file(&self, path: &Path, force: bool) -> Result<usize, String> {
+        if !self.available {
+            return Err("No desktop preferences are available to export".into());
+        }
+        let snapshot = Snapshot {
+            version: 1,
+            values: self
+                .values
+                .iter()
+                .filter(|(key, _)| key.starts_with("monocode"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        if force {
+            options.create(true).truncate(true);
+        } else {
+            options.create_new(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(snapshot.values.len())
+    }
+
+    /// Load and validate a settings-sync snapshot from an arbitrary file.
+    pub fn load_snapshot_from(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+        let snapshot = parse_snapshot(&raw)?;
+        Ok(Self {
+            available: !snapshot.values.is_empty(),
+            values: snapshot.values,
+        })
+    }
+
+    /// Sorted snapshot keys, for `settings-sync verify` reporting.
+    pub fn snapshot_keys(&self) -> Vec<&str> {
+        self.values.keys().map(String::as_str).collect()
     }
 }
 

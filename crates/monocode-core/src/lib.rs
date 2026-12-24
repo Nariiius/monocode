@@ -67,6 +67,7 @@ pub mod orchestration;
 pub mod skills;
 
 pub mod search;
+pub mod settings_sync;
 
 pub mod cli;
 pub mod mcp;
