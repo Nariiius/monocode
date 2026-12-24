@@ -20,6 +20,7 @@ enum DelegateUpdate {
         id: String,
         owner: String,
         status: String,
+        failed: bool,
     },
 }
 
@@ -291,6 +292,7 @@ impl Conversation {
                         verdict.id(),
                         receipt.commands.len()
                     ),
+                    failed: verdict == delegation::Verdict::Fail,
                 });
             })
             .detach();
@@ -408,6 +410,7 @@ impl Conversation {
                     ),
                     Err(e) => (format!("Delegation to {} failed: {e}", v.kind.label()), ()),
                 };
+                let failed = result.is_err();
                 match result {
                     Ok(value) => {
                         let _ = call.reply.send(Ok(value));
@@ -420,6 +423,7 @@ impl Conversation {
                     id: id.clone(),
                     owner: owner.clone(),
                     status,
+                    failed,
                 });
             })
             .detach();
@@ -436,11 +440,35 @@ impl Conversation {
             while let Ok(update) = receive.recv().await {
                 let done = matches!(update, DelegateUpdate::Done { .. });
                 let _ = this.update(cx, |this, cx| {
-                    let DelegateUpdate::Done { id, owner, status } = update;
+                    let DelegateUpdate::Done {
+                        id,
+                        owner,
+                        status,
+                        failed,
+                    } = update;
                     {
                         this.room.delegates.remove(&id);
                         this.room.delegate_controls.remove(&id);
                         this.room.file_claims.release_owner(&owner);
+                        this.room.delegate_outcomes.push_back(
+                            monocode_core::resilience::AttentionItem {
+                                id: format!("delegate:{id}"),
+                                kind: if failed {
+                                    monocode_core::resilience::AttentionKind::Failed
+                                } else {
+                                    monocode_core::resilience::AttentionKind::Finished
+                                },
+                                session_id: this.summary.id,
+                                provider: this.summary.provider.clone(),
+                                title: status.clone(),
+                                detail: format!("delegate {id}"),
+                                created_ms: monocode_core::time::now_ms() as i64,
+                                read: false,
+                            },
+                        );
+                        while this.room.delegate_outcomes.len() > 20 {
+                            this.room.delegate_outcomes.pop_front();
+                        }
                         this.status = status;
                     }
                     cx.notify();
@@ -513,6 +541,7 @@ impl Conversation {
                 "Resume-at-reset is armed for this session".into(),
             ));
         }
+        out.extend(self.room.delegate_outcomes.iter().cloned());
         out
     }
 

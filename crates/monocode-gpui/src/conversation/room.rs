@@ -27,6 +27,9 @@ pub(super) struct State {
     pub(super) delegates: HashMap<String, Arc<AtomicBool>>,
     pub(super) delegate_controls:
         HashMap<String, std::sync::mpsc::Sender<monocode_core::agent::Control>>,
+    /// Recent delegate/verify outcomes for the Needs You queue (capped).
+    pub(super) delegate_outcomes:
+        std::collections::VecDeque<monocode_core::resilience::AttentionItem>,
     pub(super) file_claims: monocode_core::delegation::Claims,
 }
 
