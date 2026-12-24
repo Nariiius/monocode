@@ -599,6 +599,20 @@ impl Conversation {
                             this.room.delegate_controls.remove(&id);
                             this.room.delegate_titles.remove(&id);
                             this.room.file_claims.release_owner(&owner);
+                            // Tern-style lens over the worker transcript:
+                            // surface structured findings (errors, warnings,
+                            // test counts) in the Needs You detail line.
+                            let lens_note = this
+                                .room
+                                .delegate_transcripts
+                                .get(&id)
+                                .map(|text| monocode_core::lenses::lens_output("delegate", text))
+                                .filter(|report| {
+                                    report.errors > 0
+                                        || report.warnings > 0
+                                        || report.tests_passed.is_some()
+                                })
+                                .map(|report| format!(" \u{00b7} {}", report.headline));
                             this.room.delegate_outcomes.push_back(
                                 monocode_core::resilience::AttentionItem {
                                     id: format!("delegate:{id}"),
@@ -610,7 +624,10 @@ impl Conversation {
                                     session_id: this.summary.id,
                                     provider: this.summary.provider.clone(),
                                     title: status.clone(),
-                                    detail: format!("delegate {id}"),
+                                    detail: match &lens_note {
+                                        Some(note) => format!("delegate {id}{note}"),
+                                        None => format!("delegate {id}"),
+                                    },
                                     created_ms: monocode_core::time::now_ms() as i64,
                                     read: false,
                                 },

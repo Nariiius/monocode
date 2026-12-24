@@ -31,6 +31,7 @@ pub mod goal;
 pub mod harness_updates;
 pub mod hibernation;
 pub mod inbox;
+pub mod lenses;
 pub mod mobile;
 pub mod mono;
 pub mod notes;
