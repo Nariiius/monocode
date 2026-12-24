@@ -347,7 +347,53 @@ struct State {
     workflow: Option<(Instant, Workflow)>,
     last_recording: Option<Workflow>,
     history: Vec<String>,
+    audit: Vec<AuditEntry>,
 }
+/// One append-only audit record for computer-use grants and actions,
+/// hash-chained to the previous entry (Ghostex audit pattern).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub at_ms: i64,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+    pub outcome: String,
+    pub prev_hash: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+}
+impl Default for AuditEntry {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            at_ms: 0,
+            actor: String::new(),
+            action: String::new(),
+            summary: String::new(),
+            outcome: String::new(),
+            prev_hash: GENESIS_HASH.into(),
+            hash: String::new(),
+        }
+    }
+}
+impl AuditEntry {
+    fn computed_hash(&self) -> String {
+        let mut body = self.clone();
+        body.hash.clear();
+        let text = serde_json::to_string(&body).unwrap_or_default();
+        sha2_hex(&text)
+    }
+}
+
+pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn sha2_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 pub struct Controller {
     root: PathBuf,
     enabled: AtomicBool,
@@ -356,6 +402,122 @@ pub struct Controller {
     state: Mutex<State>,
     demonstration: Mutex<Option<recording::Capture>>,
 }
+fn audit_file(root: &Path) -> PathBuf {
+    root.join("security").join("computer-use-audit.jsonl")
+}
+
+fn append_audit_line(path: &Path, entry: &AuditEntry) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    if let Ok(line) = serde_json::to_string(entry) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn verify_chain(entries: &[AuditEntry]) -> Result<(), String> {
+    let mut prev = GENESIS_HASH.to_string();
+    for entry in entries {
+        if entry.prev_hash != prev {
+            return Err(format!(
+                "audit chain broken at seq {}: prev_hash mismatch",
+                entry.seq
+            ));
+        }
+        if entry.computed_hash() != entry.hash {
+            return Err(format!(
+                "audit chain broken at seq {}: hash mismatch",
+                entry.seq
+            ));
+        }
+        prev = entry.hash.clone();
+    }
+    Ok(())
+}
+
+/// Load the valid prefix of the audit chain. A broken tail is quarantined
+/// to `computer-use-audit.jsonl.broken-<ts>` and a fresh chain starts with
+/// a `chain_reset` entry explaining what happened.
+fn load_audit_chain(root: &Path) -> Vec<AuditEntry> {
+    let path = audit_file(root);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<AuditEntry> = Vec::new();
+    let mut broken_at: Option<usize> = None;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<AuditEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => {
+                broken_at = Some(entries.len());
+                break;
+            }
+        }
+    }
+    if broken_at.is_none() {
+        if verify_chain(&entries).is_err() {
+            broken_at = Some(
+                entries
+                    .iter()
+                    .position(|e| {
+                        let idx = entries.iter().position(|x| x.seq == e.seq).unwrap_or(0);
+                        verify_chain(&entries[..=idx]).is_err()
+                    })
+                    .unwrap_or(0),
+            );
+        }
+    }
+    match broken_at {
+        None => entries,
+        Some(valid) => {
+            let stamp = crate::time::now_ms();
+            let quarantined = path.with_extension(format!("jsonl.broken-{stamp}"));
+            let _ = std::fs::rename(&path, &quarantined);
+            let mut kept: Vec<AuditEntry> = entries.into_iter().take(valid).collect();
+            let prev_hash = kept
+                .last()
+                .map(|e| e.hash.clone())
+                .unwrap_or_else(|| GENESIS_HASH.to_string());
+            let seq = kept.last().map(|e| e.seq + 1).unwrap_or(1);
+            let mut reset = AuditEntry {
+                seq,
+                at_ms: stamp as i64,
+                actor: "system".into(),
+                action: "chain_reset".into(),
+                summary: format!(
+                    "audit chain broken at entry {}; previous log quarantined",
+                    valid + 1
+                ),
+                outcome: "quarantined".into(),
+                prev_hash,
+                hash: String::new(),
+            };
+            reset.hash = reset.computed_hash();
+            append_audit_line(&path, &reset);
+            kept.push(reset);
+            kept
+        }
+    }
+}
+
 impl Controller {
     fn run(
         &self,
@@ -452,14 +614,75 @@ impl Controller {
         Ok(stdout)
     }
     pub fn new(root: PathBuf) -> Arc<Self> {
+        let audit = load_audit_chain(&root);
         Arc::new(Self {
             root,
             enabled: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             operation: Mutex::new(()),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                audit,
+                ..State::default()
+            }),
             demonstration: Mutex::new(None),
         })
+    }
+
+    fn audit_path(&self) -> PathBuf {
+        self.root.join("security").join("computer-use-audit.jsonl")
+    }
+
+    /// Append one chained audit entry (memory + file). Best-effort file
+    /// persistence: the in-memory chain stays authoritative for verify().
+    fn record_audit(&self, actor: &str, action: &str, summary: &str, outcome: &str) {
+        let entry = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let prev_hash = state
+                .audit
+                .last()
+                .map(|e| e.hash.clone())
+                .unwrap_or_else(|| GENESIS_HASH.to_string());
+            let seq = state.audit.last().map(|e| e.seq + 1).unwrap_or(1);
+            let mut entry = AuditEntry {
+                seq,
+                at_ms: crate::time::now_ms() as i64,
+                actor: actor.to_string(),
+                action: action.to_string(),
+                summary: crate::delegation::redact_secrets(summary)
+                    .chars()
+                    .take(240)
+                    .collect(),
+                outcome: crate::delegation::redact_secrets(outcome)
+                    .chars()
+                    .take(240)
+                    .collect(),
+                prev_hash,
+                hash: String::new(),
+            };
+            entry.hash = entry.computed_hash();
+            state.audit.push(entry.clone());
+            if state.audit.len() > 1000 {
+                let drop = state.audit.len() - 1000;
+                state.audit.drain(..drop);
+            }
+            entry
+        };
+        append_audit_line(&self.audit_path(), &entry);
+    }
+
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.state
+            .lock()
+            .map(|s| s.audit.clone())
+            .unwrap_or_default()
+    }
+
+    /// Walk the in-memory chain recomputing hashes; Ok(count) when intact.
+    pub fn verify_audit(&self) -> Result<usize, String> {
+        let entries = self.audit_entries();
+        verify_chain(&entries).map(|()| entries.len())
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -474,6 +697,7 @@ impl Controller {
             .map_err(|_| "Computer-use state unavailable")?
             .owner = Some(owner.into());
         self.enabled.store(true, Ordering::SeqCst);
+        self.record_audit(owner, "grant", "automation grant issued", "ok");
         Ok(())
     }
     pub fn grant_target(&self, owner: &str, target: GrantTarget) -> Result<(), String> {
@@ -576,10 +800,14 @@ impl Controller {
             if let Some((_, workflow)) = s.workflow.take() {
                 s.last_recording = Some(workflow);
             }
+            let actor = s.owner.clone().unwrap_or_else(|| "system".into());
             s.owner = None;
             s.target = None;
             s.refs.clear();
             s.history.push("Stopped; automation grant revoked".into());
+            drop(s);
+            self.record_audit(&actor, "stop", "automation stopped; grant revoked", "ok");
+            return;
         }
     }
     pub fn enabled(&self) -> bool {
@@ -813,6 +1041,15 @@ impl Controller {
         validate(&action)?;
         self.authorize_target(owner, &action)?;
         let result = self.perform(&action, epoch).map_err(|error| if action.class()=="credential"{"Secure text entry failed. Inspect the control and try again; application output is withheld.".into()}else{error});
+        self.record_audit(
+            owner,
+            action.class(),
+            &action.summary(),
+            match &result {
+                Ok(_) => "ok",
+                Err(error) => error.as_str(),
+            },
+        );
         self.check(owner, epoch)?;
         if let Ok(mut s) = self.state.lock() {
             let summary = format!(
@@ -1893,6 +2130,63 @@ mod tests {
         assert!(replay_window(&target, &[unrelated]).is_err());
         assert!(replay_window(&target, &[restarted.clone(), restarted]).is_err());
     }
+    #[test]
+    fn audit_chain_records_grants_actions_and_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::new(dir.path().to_path_buf());
+        controller.grant("agent").unwrap();
+        // A performed action against no windows fails cleanly — and is audited.
+        let denied = controller.execute(
+            "agent",
+            Action::Click {
+                pid: 999_999,
+                x: 1.0,
+                y: 1.0,
+            },
+        );
+        assert!(denied.is_err());
+        controller.stop();
+        let entries = controller.audit_entries();
+        assert!(entries.len() >= 3, "{entries:?}");
+        assert!(entries.iter().any(|e| e.action == "grant"), "{entries:?}");
+        assert!(entries.iter().any(|e| e.action == "stop"));
+        assert_eq!(controller.verify_audit().unwrap(), entries.len());
+        // Persisted file has one JSON line per entry.
+        let path = dir.path().join("security").join("computer-use-audit.jsonl");
+        let lines = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(lines.lines().count(), entries.len());
+        // Reload: chain survives restart.
+        let reloaded = Controller::new(dir.path().to_path_buf());
+        assert_eq!(reloaded.audit_entries().len(), entries.len());
+        assert!(reloaded.verify_audit().is_ok());
+    }
+
+    #[test]
+    fn audit_tampering_is_detected_and_quarantined_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::new(dir.path().to_path_buf());
+        controller.grant("agent").unwrap();
+        controller.stop();
+        let path = dir.path().join("security").join("computer-use-audit.jsonl");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("{\"seq\":999,\"tampered\":true}\n");
+        std::fs::write(&path, &text).unwrap();
+        let reloaded = Controller::new(dir.path().to_path_buf());
+        let entries = reloaded.audit_entries();
+        assert!(
+            entries.iter().any(|e| e.action == "chain_reset"),
+            "{entries:?}"
+        );
+        assert!(reloaded.verify_audit().is_ok());
+        let quarantined: Vec<_> = std::fs::read_dir(dir.path().join("security"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("broken"))
+            .collect();
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    }
+
     #[test]
     fn full_desktop_grant_is_explicit_and_stop_revokes_it() {
         let root = tempfile::tempdir().unwrap();

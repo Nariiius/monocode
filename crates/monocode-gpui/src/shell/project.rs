@@ -35,6 +35,7 @@ enum State {
         presets: Vec<monocode_core::presets::Preset>,
         memory: Vec<(String, String, String)>,
         beads: Vec<monocode_core::beads::Bead>,
+        todo: monocode_core::todo_board::TodoBoard,
         server: Option<ServerState>,
         notice: Option<String>,
     },
@@ -184,6 +185,45 @@ impl ProjectView {
         .detach();
     }
 
+    fn toggle_todo(&mut self, line: usize, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let work = cx.background_executor().spawn(async move {
+            let path = PathBuf::from(&root).join("TODO.md");
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let next = monocode_core::todo_board::toggle(&text, line)?;
+            std::fs::write(&path, next).map_err(|e| e.to_string())
+        });
+        let root_again = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = work.await;
+            let _ = this.update(cx, |this, cx| this.refresh(root_again, None, cx));
+        })
+        .detach();
+    }
+
+    fn move_todo_to_done(&mut self, line: usize, cx: &mut Context<Self>) {
+        let (board, lane) = match &self.state {
+            State::Ready { todo, .. } => match todo.done_lane() {
+                Some(index) => (todo.clone(), todo.lanes[index].clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        let root = self.root.clone();
+        let work = cx.background_executor().spawn(async move {
+            let path = PathBuf::from(&root).join("TODO.md");
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let next = monocode_core::todo_board::move_card(&text, line, &lane, &board)?;
+            std::fs::write(&path, next).map_err(|e| e.to_string())
+        });
+        let root_again = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = work.await;
+            let _ = this.update(cx, |this, cx| this.refresh(root_again, None, cx));
+        })
+        .detach();
+    }
+
     fn run_next_backlog(&mut self, cx: &mut Context<Self>) {
         let now = monocode_core::time::now_ms() as i64;
         let Some(task) = self.backlog.next_ready(now) else {
@@ -313,13 +353,14 @@ impl ProjectView {
             let backlog = BacklogQueue::load(&backlog_path, 1);
             let presets = monocode_core::presets::load(&path);
             let beads = monocode_core::beads::open_beads(&path);
+            let todo = monocode_core::todo_board::load(&path);
             let memory_plan = monocode_core::memory_sync::plan(&path);
             let memory = memory_plan
                 .targets
                 .iter()
                 .map(|t| (t.path.clone(), t.label.clone(), t.action.id().to_string()))
                 .collect::<Vec<_>>();
-            Ok::<_, String>((reports, recipes, backlog, presets, memory, beads))
+            Ok::<_, String>((reports, recipes, backlog, presets, memory, beads, todo))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -328,7 +369,7 @@ impl ProjectView {
                     return;
                 }
                 this.state = match result {
-                    Ok((reports, recipes, backlog, presets, memory, beads)) => {
+                    Ok((reports, recipes, backlog, presets, memory, beads, todo)) => {
                         this.backlog = backlog;
                         State::Ready {
                             reports,
@@ -336,6 +377,7 @@ impl ProjectView {
                             presets,
                             memory,
                             beads,
+                            todo,
                             server: None,
                             notice: None,
                         }
@@ -519,6 +561,7 @@ impl Render for ProjectView {
                 presets,
                 memory,
                 beads,
+                todo,
                 server,
                 notice,
             } => {
@@ -679,6 +722,63 @@ impl Render for ProjectView {
                                 move |this, cx| this.close_bead(bead_id.clone(), cx),
                             )),
                     );
+                }
+                list = list.child(section("Today board (TODO.md)"));
+                if todo.card_count() == 0 {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .child("No TODO.md cards found in this project."),
+                    );
+                }
+                let done_lane_index = todo.done_lane();
+                for (lane_index, lane) in todo.lanes.iter().enumerate() {
+                    if lane.cards.is_empty() {
+                        continue;
+                    }
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .pt(px(6.))
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(if lane.title.is_empty() {
+                                "Cards".to_string()
+                            } else {
+                                lane.title.clone()
+                            }),
+                    );
+                    for card in &lane.cards {
+                        let line = card.line;
+                        let mut row = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .child(div().text_size(px(12.)).flex_1().child(format!(
+                                "{} {}",
+                                if card.done { "☑" } else { "☐" },
+                                card.text
+                            )))
+                            .child(action_button(
+                                format!("project-todo-toggle-{line}"),
+                                if card.done { "Reopen" } else { "Done" },
+                                cx,
+                                move |this, cx| this.toggle_todo(line, cx),
+                            ));
+                        if Some(lane_index) != done_lane_index && done_lane_index.is_some() {
+                            row = row.child(action_button(
+                                format!("project-todo-move-{line}"),
+                                "→ Done lane",
+                                cx,
+                                move |this, cx| this.move_todo_to_done(line, cx),
+                            ));
+                        }
+                        list = list.child(row);
+                    }
                 }
                 list = list.child(section("Delegation presets"));
                 for preset in presets {

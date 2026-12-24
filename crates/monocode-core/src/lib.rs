@@ -50,6 +50,7 @@ pub mod session_title;
 pub mod store;
 pub mod task_board;
 pub mod time;
+pub mod todo_board;
 pub mod tool;
 pub mod transcript;
 pub mod usage;
