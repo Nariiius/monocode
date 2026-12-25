@@ -57,6 +57,7 @@ pub(super) struct Reference {
     pub role: String,
     pub label: String,
     pub secure: bool,
+    pub bounds: Option<[f64; 4]>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -407,6 +408,8 @@ pub struct Controller {
     operation: Mutex<()>,
     state: Mutex<State>,
     demonstration: Mutex<Option<recording::Capture>>,
+    backend: Mutex<crate::cua_backend::CuBackend>,
+    cua: Mutex<Option<crate::cua_backend::CuaClient>>,
 }
 fn audit_file(root: &Path) -> PathBuf {
     root.join("security").join("computer-use-audit.jsonl")
@@ -717,6 +720,7 @@ impl Controller {
             root
         };
         let audit = load_audit_chain(&root);
+        let backend = crate::cua_backend::load_backend(&root);
         Arc::new(Self {
             root,
             enabled: AtomicBool::new(false),
@@ -727,6 +731,8 @@ impl Controller {
                 ..State::default()
             }),
             demonstration: Mutex::new(None),
+            backend: Mutex::new(backend),
+            cua: Mutex::new(None),
         })
     }
 
@@ -1250,7 +1256,160 @@ impl Controller {
             .cloned()
             .ok_or_else(|| "Stale element reference. Inspect the app again.".into())
     }
+    pub fn backend(&self) -> crate::cua_backend::CuBackend {
+        *self.backend.lock().expect("backend lock")
+    }
+
+    pub fn set_backend(&self, backend: crate::cua_backend::CuBackend) {
+        *self.backend.lock().expect("backend lock") = backend;
+        *self.cua.lock().expect("cua lock") = None;
+        let _ = crate::cua_backend::save_backend(&self.root, backend);
+    }
+
+    pub fn cua_available(&self) -> bool {
+        crate::desktop_tools::detect().cua_driver.is_some()
+    }
+
+    fn cua_client(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<crate::cua_backend::CuaClient>>, String> {
+        let mut guard = self.cua.lock().map_err(|_| "State unavailable")?;
+        if guard.is_none() {
+            let binary = crate::desktop_tools::detect()
+                .cua_driver
+                .ok_or("cua-driver is not installed (install it from the Computer Use panel)")?;
+            *guard = Some(crate::cua_backend::CuaClient::spawn(&binary)?);
+        }
+        Ok(guard)
+    }
+
+    fn cua_perform(&self, action: &Action, epoch: u64) -> Result<Value, String> {
+        use crate::cua_backend::CuaClient;
+        let desktop = json!({"kind": "desktop", "display_id": "primary"});
+        let mut guard = self.cua_client()?;
+        let client: &mut CuaClient = guard.as_mut().expect("client just spawned");
+        let center = |bounds: Option<[f64; 4]>| -> Result<(f64, f64), String> {
+            let [x, y, w, h] =
+                bounds.ok_or("This node has no bounds for the Cua backend; use Native AX")?;
+            Ok((x + w / 2., y + h / 2.))
+        };
+        let _ = epoch;
+        match action {
+            Action::Screenshot { .. } => {
+                if !permissions().screen_recording {
+                    return Err("Enable Screen Recording for Monocode Preview in System Settings, then retry.".into());
+                }
+                let path = self.capture_path()?;
+                client.call(
+                    "get_desktop_state",
+                    json!({"session": "monocode", "screenshot_out_file": path.to_string_lossy()}),
+                )?;
+                Ok(json!({"path": path, "mime": "image/png", "backend": "cua"}))
+            }
+            Action::Press { node } => {
+                let r = self.reference(node)?;
+                let (x, y) = center(r.bounds)?;
+                client.call("click", json!({"target": desktop, "delivery_mode": "foreground", "x": x, "y": y, "button": "left"}))?;
+                client.last_x = x;
+                client.last_y = y;
+                Ok(json!({"pressed": node, "backend": "cua"}))
+            }
+            Action::SetText { node, text, secret } => {
+                let r = self.reference(node)?;
+                if r.secure && !*secret {
+                    return Err(
+                        "Use secure text entry for this field. Its contents will not be recorded."
+                            .into(),
+                    );
+                }
+                let (x, y) = center(r.bounds)?;
+                client.call("click", json!({"target": desktop, "delivery_mode": "foreground", "x": x, "y": y, "button": "left"}))?;
+                client.call("type_text", json!({"text": text}))?;
+                client.last_x = x;
+                client.last_y = y;
+                Ok(json!({"updated": node, "secret": secret, "backend": "cua"}))
+            }
+            Action::Key { key, modifiers, .. } => {
+                let mapped = match key.as_str() {
+                    "enter" => "return",
+                    "esc" => "escape",
+                    "delete" | "del" => "backspace",
+                    other => other,
+                };
+                client.call("press_key", json!({"key": mapped, "modifiers": modifiers}))?;
+                Ok(json!({"sent": true, "backend": "cua"}))
+            }
+            Action::TypeText { text, .. } => {
+                if text.len() > 4096 {
+                    return Err("Text exceeds 4096 bytes".into());
+                }
+                client.call("type_text", json!({"text": text}))?;
+                Ok(json!({"sent": true, "backend": "cua"}))
+            }
+            Action::Click { x, y, .. } => {
+                client.call("click", json!({"target": desktop, "delivery_mode": "background", "x": x, "y": y, "button": "left"}))?;
+                client.last_x = *x;
+                client.last_y = *y;
+                Ok(json!({"clicked": true, "backend": "cua"}))
+            }
+            Action::Pointer {
+                x, y, kind, button, ..
+            } => {
+                let button_name = match button {
+                    PointerButton::Left => "left",
+                    PointerButton::Right => "right",
+                    PointerButton::Middle => "middle",
+                };
+                match kind {
+                    PointerKind::Down => {
+                        client.call("click", json!({"target": desktop, "delivery_mode": "background", "x": x, "y": y, "button": button_name}))?;
+                    }
+                    PointerKind::Up => {}
+                    PointerKind::Drag => {
+                        client.call("drag", json!({"from_x": client.last_x, "from_y": client.last_y, "to_x": x, "to_y": y, "button": button_name}))?;
+                    }
+                }
+                client.last_x = *x;
+                client.last_y = *y;
+                Ok(json!({"sent": true, "backend": "cua"}))
+            }
+            Action::Scroll { lines, .. } => {
+                let (x, y) = if client.last_x == 0. && client.last_y == 0. {
+                    (960., 540.)
+                } else {
+                    (client.last_x, client.last_y)
+                };
+                client.call("scroll", json!({"target": desktop, "delivery_mode": "foreground", "x": x, "y": y, "direction": if *lines >= 0 { "down" } else { "up" }, "amount": (*lines).abs().clamp(1, 50), "by": "line"}))?;
+                Ok(json!({"scrolled": true, "backend": "cua"}))
+            }
+            _ => Err("Action not supported by the Cua backend".into()),
+        }
+    }
+
     fn perform(&self, action: &Action, epoch: u64) -> Result<Value, String> {
+        let use_cua = *self.backend.lock().expect("backend lock")
+            == crate::cua_backend::CuBackend::Cua
+            && matches!(
+                action,
+                Action::Screenshot { .. }
+                    | Action::Press { .. }
+                    | Action::SetText { .. }
+                    | Action::Key { .. }
+                    | Action::TypeText { .. }
+                    | Action::Pointer { .. }
+                    | Action::Click { .. }
+                    | Action::Scroll { .. }
+            );
+        if use_cua {
+            match self.cua_perform(action, epoch) {
+                Ok(value) => return Ok(value),
+                Err(_) => {} // fall through to the native driver
+            }
+        }
+        self.perform_native(action, epoch)
+    }
+
+    fn perform_native(&self, action: &Action, epoch: u64) -> Result<Value, String> {
         match action {
             Action::Windows => {
                 let windows = windows()?;
@@ -2514,6 +2673,7 @@ mod tests {
                 role: "AXButton".into(),
                 label: "OK".into(),
                 secure: false,
+                bounds: None,
             },
         );
         c.grant("agent").unwrap();

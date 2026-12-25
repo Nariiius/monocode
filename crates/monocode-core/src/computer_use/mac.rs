@@ -297,6 +297,7 @@ pub(super) fn inspect(pid: i32) -> Result<(Vec<Node>, HashMap<String, Reference>
                 role,
                 label,
                 secure,
+                bounds: geometry(element.0),
             },
         );
         if depth < 18 {

@@ -888,6 +888,101 @@ impl ComputerUse {
                 )),
             );
         }
+        {
+            let backend = self.controller.backend();
+            let cua_installed = tools.cua_driver.is_some();
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(12.))
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(content(0.5))
+                            .child("Backend:"),
+                    )
+                    .child(
+                        crate::theme::chip_button(
+                            "computer-backend-native",
+                            None,
+                            "Native AX",
+                            if backend == monocode_core::cua_backend::CuBackend::Native {
+                                crate::theme::Chip::Primary
+                            } else {
+                                crate::theme::Chip::Quiet
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller
+                                .set_backend(monocode_core::cua_backend::CuBackend::Native);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        crate::theme::chip_button(
+                            "computer-backend-cua",
+                            None,
+                            "Cua driver",
+                            if backend == monocode_core::cua_backend::CuBackend::Cua {
+                                crate::theme::Chip::Primary
+                            } else {
+                                crate::theme::Chip::Quiet
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller
+                                .set_backend(monocode_core::cua_backend::CuBackend::Cua);
+                            cx.notify();
+                        })),
+                    )
+                    .when(cua_installed, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(content(0.45))
+                                .child(
+                                    "Cua needs its own Accessibility + Screen Recording grants (System Settings → Privacy); until then actions use Native. Diagnose with: cua-driver doctor",
+                                ),
+                        )
+                    })
+                    .when(!cua_installed, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(content(0.45))
+                                .child("Cua actions fall back to Native until installed"),
+                        )
+                    }),
+            );
+            if !cua_installed {
+                panel = panel.child(
+                    crate::theme::chip_button(
+                        "computer-cua-install",
+                        None,
+                        "Install cua-driver (official installer)",
+                        crate::theme::Chip::Quiet,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.skills_status =
+                            Some("Installing cua-driver in the background… reopen this panel in a minute.".into());
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = std::process::Command::new("/bin/sh")
+                                    .args(["-c", monocode_core::desktop_tools::CUA_INSTALL_COMMAND])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status();
+                            })
+                            .detach();
+                        cx.notify();
+                    })),
+                );
+            }
+        }
         panel = row(
             panel,
             "SpaceO hidden screen",
