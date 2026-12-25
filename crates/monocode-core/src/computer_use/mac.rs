@@ -96,6 +96,63 @@ fn string(s: &str) -> Owned {
         CFStringCreateWithBytes(ptr::null(), s.as_ptr(), s.len() as isize, 0x08000100, false)
     })
 }
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCreateImage(screen: Ref, options: u32, window_id: u32, image_option: u32)
+        -> Ref;
+}
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageDestinationCreateWithURL(url: Ref, type_: Ref, count: usize, options: Ref) -> Ref;
+    fn CGImageDestinationAddImage(destination: Ref, image: Ref, properties: Ref);
+    fn CGImageDestinationFinalize(destination: Ref) -> bool;
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: Ref,
+        path: *const u8,
+        length: isize,
+        is_dir: bool,
+    ) -> Ref;
+}
+
+/// In-process window capture (no screencapture subprocess): the caller
+/// process is MonoCode itself, so this runs under MonoCode's own
+/// Screen Recording grant.
+pub(super) fn screenshot(window: u32, path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe {
+        // kCGWindowListOptionIncludingWindow (1<<3),
+        // kCGWindowImageBoundsIgnoreFraming (1<<0)
+        let image = CGWindowListCreateImage(ptr::null(), 1 << 3, window, 1 << 0);
+        if image.is_null() {
+            return Err("Window capture returned no image".into());
+        }
+        let image = Owned(image);
+        let path_bytes = path.as_os_str().as_bytes();
+        let url = CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            path_bytes.as_ptr(),
+            path_bytes.len() as isize,
+            false,
+        );
+        if url.is_null() {
+            return Err("Could not create capture URL".into());
+        }
+        let url = Owned(url);
+        let png_type = string("public.png");
+        let destination = CGImageDestinationCreateWithURL(url.0, png_type.0, 1, ptr::null());
+        if destination.is_null() {
+            return Err("Could not create PNG destination".into());
+        }
+        let destination = Owned(destination);
+        CGImageDestinationAddImage(destination.0, image.0, ptr::null());
+        if CGImageDestinationFinalize(destination.0) {
+            Ok(())
+        } else {
+            Err("PNG encode failed".into())
+        }
+    }
+}
+
 fn text(raw: Ref) -> Option<String> {
     if raw.is_null() || unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
         return None;

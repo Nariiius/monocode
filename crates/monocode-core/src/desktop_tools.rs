@@ -82,7 +82,18 @@ pub fn detect() -> DesktopTools {
     #[allow(deprecated)]
     let home = std::env::home_dir().unwrap_or_default();
     let path_env = std::env::var("PATH").unwrap_or_default();
-    detect_with(&home, &path_env)
+    let mut tools = detect_with(&home, &path_env);
+    // Bundled cua-driver (Contents/MacOS/cua-driver inside the app bundle)
+    // wins: it runs under MonoCode's own macOS permissions, so the user
+    // never grants a second binary.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bundled) = exe.parent().map(|dir| dir.join("cua-driver")) {
+            if bundled.is_file() {
+                tools.cua_driver = Some(bundled);
+            }
+        }
+    }
+    tools
 }
 
 /// Register the installed cua-driver as an MCP server named `cua` in

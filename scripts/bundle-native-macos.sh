@@ -122,7 +122,25 @@ cat > "$native_bundle/Contents/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+# Bundle cua-driver when present on the build machine so the app can run
+# it under MonoCode's own macOS permissions (no second grant needed for
+# the user). Signed with the bundle identity below.
+for cua_candidate in "$HOME/.local/bin/cua-driver" "$(command -v cua-driver 2>/dev/null || true)"; do
+  if [ -n "$cua_candidate" ] && [ -f "$cua_candidate" ]; then
+    cp "$cua_candidate" "$native_bundle/Contents/MacOS/cua-driver"
+    chmod +x "$native_bundle/Contents/MacOS/cua-driver"
+    break
+  fi
+done
 native_identity="${MONOCODE_NATIVE_SIGNING_IDENTITY:--}"
+if [ -f "$native_bundle/Contents/MacOS/cua-driver" ]; then
+  if [ "$native_identity" = - ]; then
+    codesign --force --sign - "$native_bundle/Contents/MacOS/cua-driver"
+  else
+    codesign --force --sign "$native_identity" --options runtime --timestamp \
+      "$native_bundle/Contents/MacOS/cua-driver"
+  fi
+fi
 if [ "$native_identity" = - ]; then
   codesign --force --sign - "$native_bundle"
 else

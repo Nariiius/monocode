@@ -286,6 +286,21 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         println!("{}", help());
         return Ok(());
     }
+    if args[0] == "cua-probe" {
+        let binary = crate::desktop_tools::detect()
+            .cua_driver
+            .ok_or("cua-driver not found (bundled or installed)")?;
+        let mut client = crate::cua_backend::CuaClient::spawn(&binary)?;
+        let result = client.call(
+            "get_desktop_state",
+            serde_json::json!({"metadata_only": "display"}),
+        )?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let profile = args
         .windows(2)
         .find(|w| w[0] == "--profile")

@@ -199,7 +199,9 @@ mod tests {
     fn real_outreach_db_lists_when_present() {
         // Live check against the user's outreach.db when present
         // (skips cleanly elsewhere).
-        let Some(home) = std::env::var_os("HOME") else { return };
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
         let path = PathBuf::from(home).join("Downloads/cold email/pipeline/state/outreach.db");
         if !path.exists() {
             return;
@@ -211,5 +213,4 @@ mod tests {
         let page = page(&path, &first.name, 0, 5).unwrap();
         assert!(page.total == first.rows || first.sql.contains("VIEW"));
     }
-
 }

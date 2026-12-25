@@ -1437,13 +1437,19 @@ impl Controller {
                     return Err("Window no longer exists; refresh the window list.".into());
                 }
                 let path = self.capture_path()?;
-                self.run(
-                    std::process::Command::new("/usr/sbin/screencapture")
-                        .args(["-x", "-o", "-l", &window.to_string()])
-                        .arg(&path),
-                    None,
-                    epoch,
-                )?;
+                #[cfg(target_os = "macos")]
+                let captured = mac::screenshot(*window, &path).is_ok();
+                #[cfg(not(target_os = "macos"))]
+                let captured = false;
+                if !captured {
+                    self.run(
+                        std::process::Command::new("/usr/sbin/screencapture")
+                            .args(["-x", "-o", "-l", &window.to_string()])
+                            .arg(&path),
+                        None,
+                        epoch,
+                    )?;
+                }
                 Ok(json!({"path":path,"mime":"image/png"}))
             }
             Action::Press { node } => {
