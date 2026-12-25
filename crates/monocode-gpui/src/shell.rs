@@ -31,6 +31,7 @@ mod orchestration;
 mod picker_preferences;
 mod pinned_tabs;
 mod project;
+mod project_float;
 mod project_rail;
 mod project_removal;
 mod project_settings;
@@ -922,10 +923,12 @@ pub(crate) struct Shell {
     autopilot_armed: bool,
     autopilot_last_check_ms: i64,
     autopilot_last_scan_ms: i64,
+    autopilot_assign: std::collections::HashMap<i64, i64>,
     remote_delivering: bool,
     remote_waiting_prev: std::collections::HashMap<i64, String>,
     hooks_started: std::collections::HashSet<i64>,
     floating_window: Option<gpui::WindowHandle<crate::floating_capture::FloatingButton>>,
+    project_window: Option<gpui::WindowHandle<project_float::ProjectFloat>>,
     capture_editor_window: Option<gpui::WindowHandle<crate::floating_capture::CaptureEditor>>,
     floating_hotkeys: Vec<crate::floating_capture::HotkeyRegistration>,
     floating_last_check_ms: i64,
@@ -1331,10 +1334,12 @@ impl Shell {
             autopilot_armed: false,
             autopilot_last_check_ms: 0,
             autopilot_last_scan_ms: 0,
+            autopilot_assign: std::collections::HashMap::new(),
             remote_delivering: false,
             remote_waiting_prev: std::collections::HashMap::new(),
             hooks_started: std::collections::HashSet::new(),
             floating_window: None,
+            project_window: None,
             capture_editor_window: None,
             floating_hotkeys: Vec::new(),
             floating_last_check_ms: 0,

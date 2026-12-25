@@ -910,7 +910,7 @@ impl Shell {
                             this.close_app_view(w, cx);
                         } else {
                             match view {
-                                workspace::AppView::Project => this.open_project_ops(w, cx),
+                                workspace::AppView::Project => this.open_project_float(w, cx),
                                 workspace::AppView::Graphify => this.open_graphify(w, cx),
                                 workspace::AppView::Attention => this.open_attention(w, cx),
                                 workspace::AppView::Inbox => this.open_inbox(w, cx),

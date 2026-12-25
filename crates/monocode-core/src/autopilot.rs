@@ -173,7 +173,7 @@ pub struct Planned {
     pub reason: String,
 }
 
-fn in_scope(settings: &Settings, health: &SessionHealth) -> bool {
+pub fn in_scope(settings: &Settings, health: &SessionHealth) -> bool {
     match &settings.scope {
         Scope::Every => true,
         Scope::Projects(projects) => projects.iter().any(|p| p == &health.cwd),

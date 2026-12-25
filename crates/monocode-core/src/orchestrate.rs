@@ -364,6 +364,83 @@ pub fn coordinator_prompt(
     prompt
 }
 
+/// Everything left to do in one project, for agents and the Project
+/// floating window: open beads, TODO cards, and pending Captain-plan
+/// tasks scoped to this cwd. One JSON shape for bridge, CLI and UI.
+pub fn project_tasks(root: &std::path::Path) -> serde_json::Value {
+    let root_str = root.display().to_string();
+    let beads: Vec<serde_json::Value> = crate::beads::list(root)
+        .into_iter()
+        .filter(|bead| bead.status != crate::beads::BeadStatus::Done)
+        .map(|bead| {
+            serde_json::json!({
+                "id": bead.id,
+                "title": bead.title,
+                "status": match bead.status {
+                    crate::beads::BeadStatus::Open => "open",
+                    crate::beads::BeadStatus::InProgress => "in_progress",
+                    crate::beads::BeadStatus::Blocked => "blocked",
+                    crate::beads::BeadStatus::Done => "done",
+                },
+                "priority": bead.priority,
+                "assignee": bead.assignee,
+            })
+        })
+        .collect();
+    let board = crate::todo_board::load(root);
+    let todo: Vec<serde_json::Value> = board
+        .lanes
+        .iter()
+        .filter(|lane| {
+            board.done_lane()
+                != Some(
+                    board
+                        .lanes
+                        .iter()
+                        .position(|candidate| core::ptr::eq(candidate, *lane))
+                        .unwrap_or(usize::MAX),
+                )
+        })
+        .flat_map(|lane| {
+            lane.cards
+                .iter()
+                .filter(|card| !card.done)
+                .map(move |card| serde_json::json!({"lane": lane.title, "text": card.text}))
+        })
+        .collect();
+    let plans: Vec<serde_json::Value> = load_plans(root)
+        .into_iter()
+        .filter(|plan| plan.cwd == root_str)
+        .map(|plan| {
+            let pending: Vec<serde_json::Value> = plan
+                .tasks
+                .iter()
+                .filter(|task| matches!(task.status, TaskStatus::Pending | TaskStatus::Running))
+                .map(|task| {
+                    serde_json::json!({
+                        "id": task.id,
+                        "title": task.title,
+                        "status": task.status.id(),
+                        "depends_on": task.depends_on,
+                    })
+                })
+                .collect();
+            serde_json::json!({"id": plan.id, "title": plan.title, "pending": pending})
+        })
+        .filter(|plan| {
+            plan.get("pending")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|pending| !pending.is_empty())
+        })
+        .collect();
+    serde_json::json!({
+        "project": root_str,
+        "beads": beads,
+        "todo": todo,
+        "plans": plans,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +564,45 @@ mod tests {
         };
         let levels = plan.step_levels();
         assert_eq!(levels.iter().map(Vec::len).sum::<usize>(), 2);
+    }
+    #[test]
+    fn project_tasks_collects_beads_todo_and_plans() {
+        let dir =
+            std::env::temp_dir().join(format!("monocode-project-tasks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".beads")).unwrap();
+        std::fs::write(
+            dir.join(".beads/issues.jsonl"),
+            "{\"id\":\"b1\",\"title\":\"fix login\",\"status\":\"open\",\"priority\":2}\n{\"id\":\"b2\",\"title\":\"old done\",\"status\":\"done\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("TODO.md"),
+            "## Backlog\n- [ ] write docs\n## Done\n- [x] shipped\n",
+        )
+        .unwrap();
+        let mut plan = Plan {
+            id: "p1".into(),
+            title: "Ship".into(),
+            goal: "g".into(),
+            coordinator_session: 0,
+            cwd: dir.display().to_string(),
+            tasks: vec![task("t1", &[])],
+            created_at: 0,
+            updated_at: 0,
+        };
+        plan.tasks[0].status = TaskStatus::Pending;
+        save_plans(&dir, &[plan]).unwrap();
+        let value = project_tasks(&dir);
+        let beads = value["beads"].as_array().unwrap();
+        assert_eq!(beads.len(), 1, "{value}");
+        assert_eq!(beads[0]["id"], "b1");
+        let todo = value["todo"].as_array().unwrap();
+        assert_eq!(todo.len(), 1, "{value}");
+        assert_eq!(todo[0]["text"], "write docs");
+        let plans = value["plans"].as_array().unwrap();
+        assert_eq!(plans.len(), 1, "{value}");
+        assert_eq!(plans[0]["pending"][0]["id"], "t1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

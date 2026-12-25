@@ -386,6 +386,7 @@ impl Conversation {
             "plan_create" => self.delegate_plan_create(call, cx),
             "plan_status" => self.delegate_plan_status(call, cx),
             "plan_complete" => self.delegate_plan_complete(call, cx),
+            "project_tasks" => self.delegate_project_tasks(call, cx),
             "delegate_task" => self.delegate_run(call, false, cx),
             "review_changes" => self.delegate_run(call, true, cx),
             _ => {
@@ -543,6 +544,59 @@ impl Conversation {
         self.dispatch_ready_plan(&plan, cx);
         self.conclude_plan_if_complete(&plan, cx);
         cx.notify();
+    }
+
+    fn delegate_project_tasks(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
+        let _ = cx;
+        let root = call
+            .input
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(self.execution_cwd()));
+        let _ = call
+            .reply
+            .send(Ok(monocode_core::orchestrate::project_tasks(&root)));
+    }
+
+    /// Project floating window: delegate one selected task to a fresh
+    /// worker in its own worktree; the outcome lands back in this chat.
+    pub(crate) fn float_delegate_task(&mut self, task_text: String, cx: &mut Context<Self>) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let call = delegation::bridge::Call {
+            actor: "float".into(),
+            id: format!("float-{}", monocode_core::time::now_ms()),
+            action: "delegate_task".into(),
+            input: json!({
+                "provider": self.summary.provider.clone(),
+                "model": self.settings.model.clone(),
+                "mode": "worktree",
+                "task": task_text,
+            }),
+            reply: reply_tx,
+        };
+        self.delegate_run(call, false, cx);
+        let waiting = cx
+            .background_executor()
+            .spawn(async move { reply_rx.recv() });
+        cx.spawn(async move |this, cx| {
+            let result = waiting.await;
+            let _ = this.update(cx, |this, cx| {
+                let text = match result {
+                    Ok(Ok(value)) => format!(
+                        "Project delegate finished:\n{}",
+                        value["answer"]
+                            .as_str()
+                            .or_else(|| value["outcome"].as_str())
+                            .unwrap_or("(no summary returned)")
+                    ),
+                    Ok(Err(error)) => format!("Project delegate failed: {error}"),
+                    Err(_) => "Project delegate channel closed".to_string(),
+                };
+                this.enqueue_prompt_from_shell(text, cx);
+            });
+        })
+        .detach();
     }
 
     /// Task Board: mark a task from the board, then dispatch what unblocked.

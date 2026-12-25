@@ -281,6 +281,7 @@ impl Shell {
                 );
             }
         }
+        self.auto_assign_project_task(&settings, &health, now, cx);
     }
 
     fn scan_remote(&mut self, cx: &mut Context<Self>) {
@@ -1715,6 +1716,338 @@ impl Shell {
                 view.update(cx, |view, cx| view.board_dispatch_plan(plan_id, cx));
             }
         }
+    }
+
+    /// Project floating window: per-project tasks; select a task to
+    /// delegate it to a worker or assign it to a session. Toggles.
+    pub(super) fn open_project_float(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.project_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            return;
+        }
+        let size = gpui::size(px(680.), px(600.));
+        let bounds = gpui::Bounds::centered(None, size, cx);
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                kind: gpui::WindowKind::PopUp,
+                titlebar: None,
+                is_resizable: false,
+                is_minimizable: false,
+                focus: true,
+                app_id: Some("dev.usemono.project-float".into()),
+                ..Default::default()
+            },
+            move |window, cx| {
+                #[cfg(all(target_os = "macos", not(test)))]
+                crate::traffic_lights::floating_panel(window, false);
+                cx.new(|cx| project_float::ProjectFloat::new(cx))
+            },
+        );
+        let Ok(handle) = opened else { return };
+        self.project_window = Some(handle);
+        if let Ok(view) = handle.update(cx, |_, _, cx| cx.entity()) {
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &project_float::Event, _window, cx| match event {
+                    project_float::Event::Close => {
+                        if let Some(handle) = this.project_window.take() {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                    }
+                    project_float::Event::Delegate(task) => {
+                        let task = task.clone();
+                        this.float_delegate(task, cx);
+                        this.float_seed(cx);
+                    }
+                    project_float::Event::Assign { session_id, task } => {
+                        let session_id = *session_id;
+                        let task = task.clone();
+                        this.float_assign(session_id, task, cx);
+                        this.float_seed(cx);
+                    }
+                    project_float::Event::MarkDone(task) => {
+                        let task = task.clone();
+                        this.float_mark_done(task, cx);
+                        this.float_seed(cx);
+                    }
+                },
+            ));
+        }
+        self.float_seed(cx);
+    }
+
+    fn float_seed(&mut self, cx: &mut Context<Self>) {
+        let project = std::path::PathBuf::from(self.workspace.project.clone());
+        let project_str = self.workspace.project.clone();
+        let root = self.mesh_root();
+        let mut ranked: Vec<(i64, String, bool)> = self
+            .session_summaries
+            .values()
+            .map(|session| {
+                (
+                    session.id,
+                    session.title.clone(),
+                    session.cwd == project_str,
+                )
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+        let sessions: Vec<(i64, String)> = ranked
+            .into_iter()
+            .take(12)
+            .map(|(id, title, _)| (id, title))
+            .collect();
+        if let Some(handle) = &self.project_window {
+            let _ = handle.update(cx, |view, _, cx| {
+                view.set_project(project.clone(), root.clone(), sessions.clone(), cx)
+            });
+        }
+    }
+
+    fn float_target_session(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Entity<crate::conversation::Conversation>> {
+        let active = self
+            .workspace
+            .active
+            .filter(|id| self.sessions.contains_key(id));
+        let loaded = self
+            .sessions
+            .keys()
+            .find(|id| {
+                self.session_summaries
+                    .get(*id)
+                    .is_some_and(|session| session.cwd == self.workspace.project)
+            })
+            .cloned();
+        let target = active.or(loaded).or_else(|| {
+            let summary = self
+                .session_summaries
+                .values()
+                .filter(|session| session.cwd == self.workspace.project)
+                .max_by_key(|session| session.id)
+                .cloned()?;
+            let id = summary.id;
+            self.add(summary, cx);
+            Some(id)
+        });
+        target.and_then(|id| self.sessions.get(&id).cloned())
+    }
+
+    fn float_move_todo(&self, lane_ix: usize, line: usize, done: bool) {
+        let root = std::path::PathBuf::from(self.workspace.project.clone());
+        let todo_path = root.join("TODO.md");
+        let Ok(text) = std::fs::read_to_string(&todo_path) else {
+            return;
+        };
+        let board = monocode_core::todo_board::parse(&text);
+        let target = if done {
+            board.done_lane()
+        } else {
+            board.lanes.iter().position(|lane| {
+                let title = lane.title.to_lowercase();
+                title.contains("progress")
+                    || title.contains("doing")
+                    || title.contains("active")
+                    || title.contains("wip")
+            })
+        };
+        let Some(target) = target else { return };
+        if !done && target == lane_ix {
+            return;
+        }
+        if let Some(lane) = board.lanes.get(target).cloned() {
+            if let Ok(updated) = monocode_core::todo_board::move_card(&text, line, &lane, &board) {
+                let _ = std::fs::write(&todo_path, updated);
+            }
+        }
+    }
+
+    fn float_mark_started(&self, task: &project_float::FloatTask) {
+        let root = std::path::PathBuf::from(self.workspace.project.clone());
+        match &task.task_ref {
+            project_float::TaskRef::Bead { id } => {
+                let _ = monocode_core::beads::set_status(
+                    &root,
+                    id,
+                    monocode_core::beads::BeadStatus::InProgress,
+                );
+            }
+            project_float::TaskRef::Todo { lane, line } => {
+                self.float_move_todo(*lane, *line, false)
+            }
+            project_float::TaskRef::Plan { .. } => {}
+        }
+    }
+
+    fn float_delegate(&mut self, task: project_float::FloatTask, cx: &mut Context<Self>) {
+        if let project_float::TaskRef::Plan { plan_id, .. } = &task.task_ref {
+            // Plan tasks run through their coordinator (step dispatch).
+            self.board_dispatch_plan(&plan_id.clone(), cx);
+            return;
+        }
+        if let Some(view) = self.float_target_session(cx) {
+            let brief = task.brief.clone();
+            view.update(cx, |view, cx| view.float_delegate_task(brief, cx));
+            self.float_mark_started(&task);
+        }
+    }
+
+    fn float_assign(
+        &mut self,
+        session_id: i64,
+        task: project_float::FloatTask,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sessions.contains_key(&session_id) {
+            if let Some(summary) = self.session_summaries.get(&session_id).cloned() {
+                self.add(summary, cx);
+            }
+        }
+        if let Some(view) = self.sessions.get(&session_id).cloned() {
+            let project = self.workspace.project.clone();
+            let brief = format!(
+                "[Project task] {}\n\nAssigned from the Project window for {project}. Work on it now; when finished, mark it done in the Project window or Task Board.",
+                task.brief
+            );
+            view.update(cx, |view, cx| view.enqueue_prompt_from_shell(brief, cx));
+            self.float_mark_started(&task);
+        }
+    }
+
+    fn float_mark_done(&mut self, task: project_float::FloatTask, cx: &mut Context<Self>) {
+        let root = std::path::PathBuf::from(self.workspace.project.clone());
+        match &task.task_ref {
+            project_float::TaskRef::Bead { id } => {
+                let _ = monocode_core::beads::set_status(
+                    &root,
+                    id,
+                    monocode_core::beads::BeadStatus::Done,
+                );
+            }
+            project_float::TaskRef::Todo { lane, line } => self.float_move_todo(*lane, *line, true),
+            project_float::TaskRef::Plan { plan_id, task_id } => {
+                let plan_id = plan_id.clone();
+                let task_id = task_id.clone();
+                self.board_mark_plan_task(&plan_id, &task_id, true, cx);
+            }
+        }
+    }
+
+    /// Autopilot project-task auto-assign: an idle, in-scope session
+    /// picks up the project's next open task (one per scan, 10-minute
+    /// per-session cooldown). Only ever runs with Autopilot enabled.
+    fn auto_assign_project_task(
+        &mut self,
+        settings: &monocode_core::autopilot::Settings,
+        health: &[monocode_core::autopilot::SessionHealth],
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        for session_health in health {
+            if session_health.busy
+                || session_health.pending_question
+                || session_health.usage_limited
+            {
+                continue;
+            }
+            if session_health.quiet_ms.is_none_or(|quiet| quiet < 60_000) {
+                continue;
+            }
+            if !monocode_core::autopilot::in_scope(settings, session_health) {
+                continue;
+            }
+            if self
+                .autopilot_assign
+                .get(&session_health.session_id)
+                .is_some_and(|last| now_ms - *last < 600_000)
+            {
+                continue;
+            }
+            let root = std::path::PathBuf::from(&session_health.cwd);
+            let tasks = monocode_core::orchestrate::project_tasks(&root);
+            let Some((brief, bead_id)) = Self::next_project_task(&root, &tasks) else {
+                continue;
+            };
+            let Some(view) = self.sessions.get(&session_health.session_id).cloned() else {
+                continue;
+            };
+            view.update(cx, |view, cx| view.enqueue_prompt_from_shell(brief, cx));
+            if let Some(id) = bead_id {
+                let _ = monocode_core::beads::set_status(
+                    &root,
+                    &id,
+                    monocode_core::beads::BeadStatus::InProgress,
+                );
+            }
+            self.autopilot_assign
+                .insert(session_health.session_id, now_ms);
+            return;
+        }
+    }
+
+    fn next_project_task(
+        root: &std::path::Path,
+        tasks: &serde_json::Value,
+    ) -> Option<(String, Option<String>)> {
+        let beads = tasks["beads"].as_array()?;
+        let empty = |value: &serde_json::Value| {
+            value
+                .get("assignee")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|assignee| assignee.is_empty())
+        };
+        let pick = beads
+            .iter()
+            .find(|bead| bead["status"] == "open" && empty(bead))
+            .or_else(|| beads.iter().find(|bead| bead["status"] == "open"));
+        let todo = tasks["todo"].as_array().cloned().unwrap_or_default();
+        let (title, bead_id) = match pick {
+            Some(bead) => (
+                bead["title"].as_str()?.to_string(),
+                bead["id"].as_str().map(str::to_string),
+            ),
+            None => {
+                let first = todo.first()?;
+                (first["text"].as_str()?.to_string(), None)
+            }
+        };
+        let mut remaining: Vec<String> = beads
+            .iter()
+            .filter_map(|bead| bead["title"].as_str().map(str::to_string))
+            .collect();
+        remaining.extend(
+            todo.iter()
+                .filter_map(|card| card["text"].as_str().map(str::to_string)),
+        );
+        let remaining_text = if remaining.len() > 1 {
+            format!(
+                "{} open tasks ({}…)",
+                remaining.len(),
+                remaining
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        } else {
+            "1 open task".to_string()
+        };
+        let done_hint = match &bead_id {
+            Some(id) => format!("When finished, mark it done: monocode-gpui beads --close {id}"),
+            None => "When finished, update TODO.md or the Task Board.".to_string(),
+        };
+        Some((
+            format!(
+                "[Autopilot · project tasks] Remaining in {}: {remaining_text}.\n\nYour task: {title}\n\nWork on it now. {done_hint} Then check what's left with `monocode-gpui delegate project_tasks`.",
+                root.display()
+            ),
+            bead_id,
+        ))
     }
 
     pub(super) fn open_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {

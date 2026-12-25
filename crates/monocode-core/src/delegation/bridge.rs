@@ -45,7 +45,9 @@ fn wait_for(action: &str) -> Duration {
         "delegate_task" => Duration::from_secs(1800),
         "steer_task" => Duration::from_secs(30),
         "message_agent" => Duration::from_secs(30),
-        "plan_create" | "plan_status" | "plan_complete" => Duration::from_secs(30),
+        "plan_create" | "plan_status" | "plan_complete" | "project_tasks" => {
+            Duration::from_secs(30)
+        }
         _ => Duration::from_secs(600),
     }
 }
@@ -152,7 +154,7 @@ steer_task {call_id?,text}  (send a follow-up message to a running delegate work
 message_agent {to,text}  (queue a message to another MonoCode session by title/provider/id, or @everyone for same-project broadcast; delivery is asynchronous)
 plan_create {title?,goal,tasks:[{id?,title,kind:{kind:delegate,provider,model,mode?}|{kind:session,session_id}|{kind:manual},depends_on?}]}  (coordinator: create a dispatch plan; ready delegate tasks start automatically in the app)
 plan_status {plan_id?}  (current plan board snapshot)
-plan_complete {plan_id?,task_id,success?,result?}  (mark a task finished; newly unblocked tasks dispatch)\nNever print the inherited delegation credentials.\n";
+plan_complete {plan_id?,task_id,success?,result?}  (mark a task finished; newly unblocked tasks dispatch)\nproject_tasks {cwd?}  (everything left in a project: open beads, TODO cards, pending plan tasks — check before picking work)\nNever print the inherited delegation credentials.\n";
 
 fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
     // Standalone CLI (no GPUI turn capability in env): execute locally
@@ -237,6 +239,14 @@ fn execute_local(action: &str, input: Value, id: &str) -> Result<Value, String> 
             "ok": true,
             "result": {"outcome": "queued", "message_id": msg.id, "to": to},
         }));
+    }
+    if action == "project_tasks" {
+        let root = input
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| cwd.clone());
+        return Ok(json!({"ok": true, "result": crate::orchestrate::project_tasks(&root)}));
     }
     if matches!(action, "plan_create" | "plan_status" | "plan_complete") {
         let root = crate::mesh::resolve_root(&cwd);
@@ -371,6 +381,7 @@ pub fn client(args: &[String]) -> Result<Value, String> {
             | "plan_create"
             | "plan_status"
             | "plan_complete"
+            | "project_tasks"
     ) {
         return Err(format!(
             "Unknown delegation action '{action}'; run `delegate help`"
@@ -600,6 +611,12 @@ pub fn mcp_stdio() -> Result<(), String> {
                         "result":{"type":"string"},
                     }),
                     &["task_id"],
+                ),
+                tool(
+                    "project_tasks",
+                    "List everything left in a project: open beads, TODO cards, and pending Captain-plan tasks for the cwd. Call this before picking work so sessions auto-discover what remains.",
+                    json!({"cwd":{"type":"string"}}),
+                    &[],
                 ),
                 tool(
                     "verify_changes",

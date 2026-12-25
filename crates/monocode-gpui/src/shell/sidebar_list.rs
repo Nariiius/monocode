@@ -827,7 +827,7 @@ impl Shell {
                             "Automations" => this.open_automations(window, cx),
                             "Needs You" => this.open_attention(window, cx),
                             "Graphify" => this.open_graphify(window, cx),
-                            "Project" => this.open_project_ops(window, cx),
+                            "Project" => this.open_project_float(window, cx),
                             _ => (),
                         }))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
