@@ -80,6 +80,7 @@ pub mod mcp;
 pub mod memory_sync;
 pub mod mesh;
 pub mod orchestrate;
+pub mod remote_control;
 
 pub mod worktree_cleanup;
 pub mod worktree_management;

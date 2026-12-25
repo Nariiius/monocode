@@ -138,7 +138,13 @@ impl Shell {
                     .timer(Duration::from_secs(10))
                     .await;
                 let alive = this
-                    .update(cx, |this, cx| this.deliver_pending_mesh(cx))
+                    .update(cx, |this, cx| {
+                        this.deliver_pending_mesh(cx);
+                        // Remote control rides this always-on loop: an idle
+                        // window may not render for minutes, but the loop
+                        // ticks regardless of how it was switched on.
+                        this.scan_remote(cx);
+                    })
                     .is_ok();
                 if !alive {
                     break;
@@ -275,6 +281,352 @@ impl Shell {
                 );
             }
         }
+    }
+
+    fn scan_remote(&mut self, cx: &mut Context<Self>) {
+        use monocode_core::remote_control::{self as rc, NoteKind};
+        let root = self.mesh_root();
+        if !rc::load_settings(&root).enabled {
+            self.remote_waiting_prev.clear();
+            return;
+        }
+        // An agent that starts waiting on the user pings their chat once.
+        let ids: Vec<i64> = self.sessions.keys().cloned().collect();
+        for id in ids {
+            let Some(view) = self.sessions.get(&id).cloned() else {
+                continue;
+            };
+            let health = view.read(cx).autopilot_health(cx);
+            let waiting = if health.pending_question {
+                "question"
+            } else if view.read(cx).autopilot_pending_approval().is_some() {
+                "approval"
+            } else {
+                ""
+            };
+            let prev = self
+                .remote_waiting_prev
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            if waiting == prev {
+                continue;
+            }
+            let title = self
+                .session_summaries
+                .get(&id)
+                .map(|session| session.title.clone())
+                .unwrap_or_else(|| format!("session #{id}"));
+            if waiting == "question" {
+                let prompt = view.read(cx).mobile_question(cx);
+                let asks: Vec<String> = prompt["questions"]
+                    .as_array()
+                    .map(|questions| {
+                        questions
+                            .iter()
+                            .filter_map(|question| question["prompt"].as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = if asks.is_empty() {
+                    format!("{title} is waiting for your answer in MonoCode")
+                } else {
+                    format!("{title} asks: {}", asks.join(" / "))
+                };
+                let _ = rc::queue_note(&root, NoteKind::Ask, &text, Some(id), false);
+            } else if waiting == "approval" {
+                let _ = rc::queue_note(
+                    &root,
+                    NoteKind::Blocked,
+                    &format!(
+                        "{title} is waiting for your approval in MonoCode (approvals stay in the app)"
+                    ),
+                    Some(id),
+                    false,
+                );
+            }
+            if waiting.is_empty() {
+                self.remote_waiting_prev.remove(&id);
+            } else {
+                self.remote_waiting_prev.insert(id, waiting.to_string());
+            }
+        }
+        self.remote_waiting_prev
+            .retain(|id, _| self.sessions.contains_key(id));
+        // Inbound commands from the user's chat bot.
+        for cmd in rc::drain_inbox(&root).into_iter().take(10) {
+            self.apply_remote_command(cmd, cx);
+        }
+        // Outbound notes: one delivery thread at a time (rate-limited inside).
+        if !self.remote_delivering && !rc::pending_notes(&root).is_empty() {
+            self.remote_delivering = true;
+            let delivery_root = root.clone();
+            let work = cx.background_executor().spawn(async move {
+                let _ = rc::deliver_pending(&delivery_root);
+            });
+            cx.spawn(async move |this, cx| {
+                let _ = work.await;
+                let _ = this.update(cx, |this, _cx| {
+                    this.remote_delivering = false;
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn remote_summary_pairs(&self) -> Vec<(i64, String)> {
+        self.session_summaries
+            .values()
+            .map(|session| (session.id, session.title.clone()))
+            .collect()
+    }
+
+    fn remote_view(
+        &mut self,
+        id: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Entity<crate::conversation::Conversation>> {
+        if let Some(view) = self.sessions.get(&id) {
+            return Some(view.clone());
+        }
+        let summary = self.session_summaries.get(&id)?.clone();
+        self.add(summary, cx);
+        self.sessions.get(&id).cloned()
+    }
+
+    fn apply_remote_command(
+        &mut self,
+        cmd: monocode_core::remote_control::Command,
+        cx: &mut Context<Self>,
+    ) {
+        use monocode_core::remote_control as rc;
+        let root = self.mesh_root();
+        let kind = cmd.kind.clone();
+        let target = cmd.target.clone().unwrap_or_default();
+        let text_in = cmd.text.clone().unwrap_or_default();
+        let (ok, text): (bool, String) = match kind.as_str() {
+            "check" => {
+                let mut ids: Vec<i64> = self.sessions.keys().cloned().collect();
+                ids.sort_unstable();
+                let mut lines: Vec<String> = Vec::new();
+                for id in &ids {
+                    let view = self.sessions[id].clone();
+                    let health = view.read(cx).autopilot_health(cx);
+                    let state = if health.pending_question {
+                        "waiting: question"
+                    } else if view.read(cx).autopilot_pending_approval().is_some() {
+                        "waiting: your approval"
+                    } else if health.busy {
+                        "working"
+                    } else {
+                        "idle"
+                    };
+                    let title = self
+                        .session_summaries
+                        .get(id)
+                        .map(|session| session.title.clone())
+                        .unwrap_or_default();
+                    lines.push(format!("#{id} {title} — {state}"));
+                }
+                let not_open = self.session_summaries.len().saturating_sub(ids.len());
+                if not_open > 0 {
+                    lines.push(format!(
+                        "...{not_open} more sessions not open here (send <ref> still reaches them)"
+                    ));
+                }
+                if lines.is_empty() {
+                    lines.push("No sessions open in MonoCode right now.".to_string());
+                }
+                (true, monocode_core::response::limit(&lines.join("\n"), 4000).to_string())
+            }
+            "sessions" => {
+                let mut pairs = self.remote_summary_pairs();
+                pairs.sort_by_key(|(id, _)| *id);
+                let mut lines: Vec<String> = pairs
+                    .iter()
+                    .take(60)
+                    .map(|(id, title)| {
+                        let open = if self.sessions.contains_key(id) {
+                            " (open)"
+                        } else {
+                            ""
+                        };
+                        format!("#{id} {title}{open}")
+                    })
+                    .collect();
+                if pairs.len() > 60 {
+                    lines.push(format!("...{} more", pairs.len() - 60));
+                }
+                (true, lines.join("\n"))
+            }
+            "send" => match rc::match_session(&target, &self.remote_summary_pairs()) {
+                Some(id) => match self.remote_view(id, cx) {
+                    Some(view) => {
+                        view.update(cx, |view, cx| {
+                            view.enqueue_prompt_from_shell(
+                                format!("[via your chat bot] {text_in}"),
+                                cx,
+                            )
+                        });
+                        (true, format!("sent to session #{id}"))
+                    }
+                    None => (false, format!("session #{id} could not be opened")),
+                },
+                None => (
+                    false,
+                    format!("no session matches '{target}' — try `sessions` for the list"),
+                ),
+            },
+            "answer" => match rc::match_session(&target, &self.remote_summary_pairs()) {
+                Some(id) => match self.remote_view(id, cx) {
+                    Some(view) => {
+                        match view.update(cx, |view, cx| view.remote_answer_question(&text_in, cx)) {
+                            Ok(description) => {
+                                (true, format!("answered session #{id}: {description}"))
+                            }
+                            Err(error) => {
+                                view.update(cx, |view, cx| {
+                                    view.enqueue_prompt_from_shell(
+                                        format!("[via your chat bot] {text_in}"),
+                                        cx,
+                                    )
+                                });
+                                (
+                                    true,
+                                    format!(
+                                        "session #{id} has no matching open question ({error}) — your words were sent as a message instead"
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    None => (false, format!("session #{id} could not be opened")),
+                },
+                None => (
+                    false,
+                    format!("no session matches '{target}' — try `sessions` for the list"),
+                ),
+            },
+            "approve" => (
+                false,
+                "Permission approvals stay in MonoCode — nothing was approved. Open the app to approve.".to_string(),
+            ),
+            "read" => match rc::match_session(&target, &self.remote_summary_pairs()) {
+                Some(id) => match self.remote_view(id, cx) {
+                    Some(view) => {
+                        let limit = cmd.limit.unwrap_or(10);
+                        let mut out = view.read(cx).remote_transcript(cx, limit);
+                        let prompt = view.read(cx).mobile_question(cx);
+                        if !prompt.is_null() {
+                            out.push_str("\n\nOpen question:");
+                            if let Some(questions) = prompt["questions"].as_array() {
+                                for question in questions {
+                                    let ask = question["prompt"].as_str().unwrap_or_default();
+                                    let options: Vec<&str> = question["options"]
+                                        .as_array()
+                                        .map(|options| {
+                                            options
+                                                .iter()
+                                                .filter_map(|option| option["label"].as_str())
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    out.push_str(&format!("\n- {ask}"));
+                                    if !options.is_empty() {
+                                        out.push_str(&format!(" (options: {})", options.join(" | ")));
+                                    }
+                                }
+                            }
+                        }
+                        if out.trim().is_empty() {
+                            out = format!("session #{id} has no messages yet");
+                        }
+                        (true, monocode_core::response::limit(&out, 6000).to_string())
+                    }
+                    None => (false, format!("session #{id} could not be opened")),
+                },
+                None => (
+                    false,
+                    format!("no session matches '{target}' — try `sessions` for the list"),
+                ),
+            },
+            "create" => {
+                let provider = cmd
+                    .provider
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| {
+                        self.session_summaries
+                            .values()
+                            .max_by_key(|session| session.id)
+                            .map(|session| session.provider.clone())
+                    });
+                let cwd = cmd.cwd.clone().unwrap_or_else(|| {
+                    self.session_summaries
+                        .values()
+                        .max_by_key(|session| session.id)
+                        .map(|session| session.cwd.clone())
+                        .unwrap_or_default()
+                });
+                let kind_id = monocode_core::provider::Kind::from_id(
+                    provider.as_deref().unwrap_or_default(),
+                )
+                .id()
+                .to_string();
+                let task = text_in.clone();
+                let cmd_id = cmd.id.clone();
+                let root2 = root.clone();
+                let store = self.store.clone();
+                let title = format!(
+                    "Remote · {}",
+                    task.chars().take(48).collect::<String>()
+                );
+                let work = cx.background_executor().spawn(async move {
+                    let store = locked(&store)?;
+                    let mut summary = store.create(&kind_id, &cwd)?;
+                    summary.title = title.clone();
+                    store.title(summary.id, &summary.title)?;
+                    store.save_agent_settings(summary.id, &monocode_core::agent::Settings::default())?;
+                    Ok::<_, String>(summary)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update_in(cx, |this, _window, cx| match result {
+                        Ok(summary) => {
+                            let id = summary.id;
+                            this.add(summary, cx);
+                            if let Some(view) = this.sessions.get(&id) {
+                                let view = view.clone();
+                                view.update(cx, |view, cx| {
+                                    view.enqueue_prompt_from_shell(task.clone(), cx)
+                                });
+                            }
+                            rc::append_reply(
+                                &root2,
+                                &cmd_id,
+                                Some("create"),
+                                true,
+                                &format!("created session #{id} and sent the task"),
+                            );
+                        }
+                        Err(error) => {
+                            rc::append_reply(&root2, &cmd_id, Some("create"), false, &error);
+                        }
+                    });
+                })
+                .detach();
+                (
+                    true,
+                    format!(
+                        "creating a session for: {}",
+                        monocode_core::response::limit(&text_in, 160)
+                    ),
+                )
+            }
+            other => (false, format!("unknown remote command kind '{other}'")),
+        };
+        rc::append_reply(&root, &cmd.id, Some(&kind), ok, &text);
     }
 
     fn execute_autopilot_plan(

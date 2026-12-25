@@ -251,6 +251,75 @@ impl Conversation {
         Ok(())
     }
 
+    /// Remote control: answer the front question with the user's words from
+    /// chat — typed text where the item allows it, else the option whose
+    /// label matches the words.
+    pub(crate) fn remote_answer_question(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let card = self
+            .questions
+            .front()
+            .map(|(card, _)| card.clone())
+            .ok_or("no open question")?;
+        let request_id = question_request_id(card.read(cx).id());
+        let items = card.read(cx).request().items.clone();
+        let mut answers = json!({});
+        let mut custom = json!({});
+        let mut described = Vec::new();
+        for (ix, item) in items.iter().enumerate() {
+            let id = item_id(item, ix);
+            if item.allow_custom {
+                custom[&id] = json!(text);
+                described.push(format!("{}: your words", item.prompt));
+            } else if let Some((oi, option)) =
+                item.options.iter().enumerate().find(|(_, option)| {
+                    let label = option.label.to_lowercase();
+                    let words = text.to_lowercase();
+                    label.contains(&words) || words.contains(&label)
+                })
+            {
+                answers[&id] = json!([option_id(option, oi)]);
+                described.push(format!("{}: {}", item.prompt, option.label));
+            } else {
+                return Err(format!(
+                    "no option of \"{}\" matches \"{}\"",
+                    item.prompt, text
+                ));
+            }
+        }
+        let reply = json!({"kind": "answered", "answers": answers, "custom": custom});
+        self.mobile_answer_question(request_id, Some(&reply), cx)?;
+        Ok(described.join("; "))
+    }
+
+    /// Remote control: the latest `limit` chat turns as plain text.
+    pub(crate) fn remote_transcript(&self, cx: &gpui::App, limit: usize) -> String {
+        let transcript = self.transcript.read(cx);
+        let mut picked: Vec<String> = Vec::new();
+        for row in transcript.source_rows().iter().rev() {
+            if !row.first {
+                continue;
+            }
+            let text = row.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            picked.push(format!(
+                "{}: {}",
+                row.role,
+                monocode_core::response::limit(text, 600)
+            ));
+            if picked.len() >= limit.max(1) {
+                break;
+            }
+        }
+        picked.reverse();
+        picked.join("\n")
+    }
+
     pub(crate) fn mobile_waiting(&self, cx: &gpui::App) -> Option<Waiting> {
         let inputs = self.pending_notification_inputs(cx);
         if inputs.iter().any(|input| input.kind == InputKind::Approval) {

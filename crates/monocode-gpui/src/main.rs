@@ -374,6 +374,14 @@ fn main() {
         }
         return;
     }
+    if cli_args.first().is_some_and(|a| a == "remote-control") {
+        let root = monocode_core::mesh::resolve_root(&data_dir());
+        if let Err(error) = monocode_core::remote_control::cli(&cli_args[1..], &root) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cli_args.first().is_some_and(|a| a == "mesh") {
         if let Err(error) = monocode_core::mesh::cli(&cli_args[1..]) {
             eprintln!("{error}");

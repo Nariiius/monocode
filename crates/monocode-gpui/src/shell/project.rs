@@ -81,6 +81,7 @@ pub(crate) struct ProjectView {
     connectors: std::cell::RefCell<Option<Vec<ConnectorRow>>>,
     connector_feedback: std::cell::RefCell<Option<String>>,
     orch_plans: std::cell::RefCell<Option<Vec<monocode_core::orchestrate::Plan>>>,
+    remote_cache: std::cell::RefCell<Option<monocode_core::remote_control::Settings>>,
     custom_name_input: gpui::Entity<Input>,
     custom_url_input: gpui::Entity<Input>,
     plugin_name_input: gpui::Entity<Input>,
@@ -136,6 +137,7 @@ impl ProjectView {
             connectors: std::cell::RefCell::new(None),
             connector_feedback: std::cell::RefCell::new(None),
             orch_plans: std::cell::RefCell::new(None),
+            remote_cache: std::cell::RefCell::new(None),
             custom_name_input: cx.new(|cx| {
                 Input::field(
                     "Custom MCP name",
@@ -512,6 +514,20 @@ impl ProjectView {
             let _ = monocode_core::orchestrate::update_plan(&root, &plan);
         }
         *self.orch_plans.borrow_mut() = None;
+        cx.notify();
+    }
+
+    fn remote_settings(&self) -> monocode_core::remote_control::Settings {
+        if self.remote_cache.borrow().is_none() {
+            *self.remote_cache.borrow_mut() = Some(monocode_core::remote_control::load_settings(
+                &self.orch_root(),
+            ));
+        }
+        self.remote_cache.borrow().clone().unwrap_or_default()
+    }
+
+    fn remote_changed(&mut self, cx: &mut Context<Self>) {
+        *self.remote_cache.borrow_mut() = None;
         cx.notify();
     }
 
@@ -1327,6 +1343,142 @@ impl Render for ProjectView {
                             move |this, cx| this.scaffold_plugin(cx),
                         )),
                 );
+                list = list.child(section("Remote control (chat bot)"));
+                {
+                    use monocode_core::remote_control::Sends;
+                    let settings = self.remote_settings();
+                    let root = self.orch_root();
+                    let pending = monocode_core::remote_control::pending_notes(&root).len();
+                    list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(
+                        format!(
+                            "{} · {} · sends: {} · {} note{} waiting",
+                            if settings.enabled { "On" } else { "Off" },
+                            if settings.webhook_url.is_some() {
+                                "chat connected"
+                            } else {
+                                "no chat connected"
+                            },
+                            settings.sends.label(),
+                            pending,
+                            if pending == 1 { "" } else { "s" },
+                        ),
+                    ));
+                    let mut row = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .py(px(2.));
+                    row = row.child(action_button(
+                        if settings.enabled {
+                            "project-remote-off".to_string()
+                        } else {
+                            "project-remote-on".to_string()
+                        },
+                        if settings.enabled {
+                            "Turn off"
+                        } else {
+                            "Turn on"
+                        },
+                        cx,
+                        |this, cx| {
+                            let on = !this.remote_settings().enabled;
+                            let _ =
+                                monocode_core::remote_control::set_enabled(&this.orch_root(), on);
+                            this.remote_changed(cx);
+                        },
+                    ));
+                    for mode in [Sends::Asks, Sends::AsksAndBlockers, Sends::Everything] {
+                        let active = settings.sends == mode;
+                        let label = if active {
+                            format!("{} ●", mode.label())
+                        } else {
+                            mode.label().to_string()
+                        };
+                        row = row.child(action_button(
+                            format!("project-remote-sends-{}", mode.id()),
+                            &label,
+                            cx,
+                            move |this, cx| {
+                                let _ = monocode_core::remote_control::set_sends(
+                                    &this.orch_root(),
+                                    mode,
+                                );
+                                this.remote_changed(cx);
+                            },
+                        ));
+                    }
+                    row = row.child(action_button(
+                        "project-remote-brief".to_string(),
+                        "Copy bot brief",
+                        cx,
+                        |_this, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                monocode_core::remote_control::BRIEF.to_string(),
+                            ));
+                        },
+                    ));
+                    row = row.child(action_button(
+                        "project-remote-instructions".to_string(),
+                        "Copy bot setup text",
+                        cx,
+                        |_this, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                monocode_core::remote_control::INSTRUCTIONS.to_string(),
+                            ));
+                        },
+                    ));
+                    if settings.webhook_url.is_some() {
+                        row = row.child(action_button(
+                            "project-remote-disconnect".to_string(),
+                            "Disconnect chat",
+                            cx,
+                            |this, cx| {
+                                let _ =
+                                    monocode_core::remote_control::disconnect(&this.orch_root());
+                                this.remote_changed(cx);
+                            },
+                        ));
+                    }
+                    list = list.child(row);
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                            .child(
+                                "Once, paste the setup text into your chat bot and connect its webhook \
+                                 (monocode remote-control connect). Then chat: \u{201c}check my agents\u{201d}, \
+                                 \u{201c}tell #3 to run the tests\u{201d}. Agents ping you here only when they \
+                                 need a decision. Approvals stay in MonoCode.",
+                            ),
+                    );
+                    for reply in monocode_core::remote_control::recent_replies(&root, 2) {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .text_size(px(11.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child(format!(
+                                    "[{}] {}",
+                                    if reply.ok { "ok" } else { "failed" },
+                                    monocode_core::response::limit(&reply.text, 160)
+                                )),
+                        );
+                    }
+                    if let Some(error) = &settings.last_error {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .text_size(px(11.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child(format!("last send error: {error}")),
+                        );
+                    }
+                }
                 list = list.child(section("Orchestration plans"));
                 {
                     let plans = self.orch_rows();
