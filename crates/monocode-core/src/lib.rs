@@ -16,6 +16,7 @@ pub mod conflict;
 pub mod context;
 pub mod delegation;
 pub mod desktop_preferences;
+pub mod desktop_tools;
 pub mod devserver;
 pub mod diagnostics;
 pub mod diff;

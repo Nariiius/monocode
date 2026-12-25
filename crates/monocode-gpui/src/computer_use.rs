@@ -37,6 +37,7 @@ pub(crate) struct ComputerUse {
     permissions_open: bool,
     permissions_slide: Option<PaneSlide>,
     permissions: Permissions,
+    skills_status: Option<String>,
     windows: Vec<WindowInfo>,
     selected_window: Option<WindowInfo>,
     nodes: Vec<Node>,
@@ -105,6 +106,7 @@ impl ComputerUse {
             permissions_open: false,
             permissions_slide: None,
             permissions: service::permissions(),
+            skills_status: None,
             windows: vec![],
             selected_window: None,
             nodes: vec![],
@@ -790,6 +792,127 @@ fn computer_action_row() -> gpui::Div {
 }
 
 impl ComputerUse {
+    /// External desktop-control drivers (Ghostex parity): cua-driver,
+    /// SpaceO hidden screen, OpenCode Browse — detection status plus
+    /// copyable official installers and guidance-skill installation.
+    fn desktop_tools_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let tools = monocode_core::desktop_tools::detect();
+        let perms = &self.permissions;
+        let perm_note = |label: &str, granted: bool| {
+            format!(
+                "{label}: {}",
+                if granted {
+                    "granted"
+                } else {
+                    "missing (System Settings > Privacy & Security)"
+                }
+            )
+        };
+        let mut panel = computer_panel()
+            .debug_selector(|| "computer-desktop-tools".into())
+            .child(computer_section_title("Desktop control tools"))
+            .child(computer_hint(
+                "Optional external drivers agents can use alongside MonoCode's built-in browser and computer use. Built-in embedded browser needs no setup.",
+            ));
+        let row = |panel: gpui::Div,
+                   name: &str,
+                   status: String,
+                   note: String,
+                   install: Option<&'static str>|
+         -> gpui::Div {
+            let mut row = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(content(0.92))
+                            .child(name.to_string()),
+                    )
+                    .child(computer_hint(status))
+                    .child(computer_hint(note)),
+            );
+            if let Some(command) = install {
+                row = row.child(
+                    button(
+                        format!("computer-tool-install-{name}"),
+                        "Copy install command",
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_string()));
+                    })),
+                );
+            }
+            row
+        };
+        panel = row(
+            panel,
+            "Fast Computer Use (cua-driver)",
+            match &tools.cua_driver {
+                Some(path) => format!("Installed: {}", path.display()),
+                None => "Not installed".to_string(),
+            },
+            format!(
+                "{} · {}",
+                perm_note("Accessibility", perms.accessibility),
+                perm_note("Screen Recording", perms.screen_recording)
+            ),
+            Some(monocode_core::desktop_tools::CUA_INSTALL_COMMAND),
+        );
+        panel = row(
+            panel,
+            "SpaceO hidden screen",
+            match &tools.spaceo {
+                Some(path) => format!(
+                    "Installed: {}{}",
+                    path.display(),
+                    if tools.spaceo_daemon_installed {
+                        " (daemon installed)"
+                    } else {
+                        " (daemon not installed)"
+                    }
+                ),
+                None => "Not installed (Apple Silicon, macOS 14+)".to_string(),
+            },
+            "Runs Mac apps on hidden virtual displays so your screen stays untouched.".to_string(),
+            Some(monocode_core::desktop_tools::SPACEO_INSTALL_COMMAND),
+        );
+        panel = row(
+            panel,
+            "OpenCode Browse (your Chrome)",
+            match &tools.opencode_browse {
+                Some(path) => format!("Installed: {}", path.display()),
+                None => {
+                    "Not detected — MonoCode's embedded browser works without setup".to_string()
+                }
+            },
+            "Drives your real signed-in Chrome in background tabs via its extension.".to_string(),
+            None,
+        );
+        panel = panel.child(
+            button("computer-install-skills", "Install guidance skills").on_click(cx.listener(
+                |this, _, _, cx| {
+                    #[allow(deprecated)]
+                    let home = std::env::home_dir().unwrap_or_default();
+                    this.skills_status =
+                        Some(match monocode_core::desktop_tools::install_skills(&home) {
+                            Ok(written) => {
+                                format!("Installed {} guidance skill files", written.len())
+                            }
+                            Err(error) => format!("Skill install failed: {error}"),
+                        });
+                    cx.notify();
+                },
+            )),
+        );
+        if let Some(status) = &self.skills_status {
+            panel = panel.child(computer_hint(status.clone()));
+        }
+        panel
+    }
+
     fn access_panel(&self, enabled: bool, cx: &mut Context<Self>) -> gpui::Div {
         let is_desktop = self.tab == Tab::Desktop;
         let (title, hint) = if enabled {
@@ -1694,6 +1817,9 @@ impl gpui::Render for ComputerUse {
         }
         if self.tab != Tab::Workflows && !permitted {
             body = body.child(self.access_panel(enabled, cx));
+        }
+        if self.tab == Tab::Desktop {
+            body = body.child(self.desktop_tools_panel(cx));
         }
         if permitted && self.tab != Tab::Workflows {
             body = body.child(
