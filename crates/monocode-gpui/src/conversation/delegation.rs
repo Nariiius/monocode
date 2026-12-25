@@ -180,7 +180,7 @@ impl Conversation {
         }
     }
 
-    fn delegate_profile(
+    pub(super) fn delegate_profile(
         &self,
         _kind: Kind,
         account: &Option<String>,

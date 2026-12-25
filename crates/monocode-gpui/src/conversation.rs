@@ -179,6 +179,8 @@ pub(crate) struct Conversation {
     draft_has_value: bool,
     folder_selected: bool,
     follow_ups: follow_up::FollowUps,
+    /// When the user last pressed Stop (autopilot grace window).
+    last_user_stop_ms: i64,
     background: background_tasks::BackgroundTasks,
     changes: changes_shelf::ChangesShelf,
     attachments: Vec<std::path::PathBuf>,
@@ -669,6 +671,7 @@ impl Conversation {
             draft_has_value: false,
             folder_selected: false,
             follow_ups: Default::default(),
+            last_user_stop_ms: 0,
             background: Default::default(),
             changes: Default::default(),
             attachments: Vec::new(),
@@ -3414,7 +3417,134 @@ impl Conversation {
             self.stop(cx);
         }
     }
+    /// Health snapshot for the autopilot evaluator (Shell ticker).
+    pub(crate) fn autopilot_health(
+        &self,
+        cx: &gpui::App,
+    ) -> monocode_core::autopilot::SessionHealth {
+        let now = monocode_core::time::now_ms() as i64;
+        let rows = self.transcript.read(cx).source_rows();
+        let last_row_activity = rows.iter().rev().find_map(|row| row.sent_at).unwrap_or(0) as i64;
+        let updated = self.summary.updated_at.min(i64::MAX as u64) as i64;
+        let last_activity = last_row_activity.max(updated);
+        let quiet_ms = (self.busy && last_activity > 0).then_some(now - last_activity);
+        let pending_question = !self.questions.is_empty();
+        let question_recommended = self.questions.front().and_then(|(card, _)| {
+            let request = card.read(cx).request();
+            request.items.first().and_then(|item| {
+                item.options
+                    .iter()
+                    .find(|option| {
+                        option.label.to_lowercase().contains("recommend")
+                            || option.description.to_lowercase().contains("recommend")
+                    })
+                    .map(|option| option.label.clone())
+            })
+        });
+        let blank_since =
+            (self.loaded && self.summary.has_messages && rows.is_empty() && !self.busy)
+                .then_some(updated)
+                .filter(|at| *at > 0);
+        // No `loaded` gate: unopened sessions have no in-memory rows, so
+        // the last-row test already excludes them.
+        let needs_carry_on = !self.busy
+            && rows
+                .last()
+                .is_some_and(|row| matches!(row.role.as_str(), "user" | "tool" | "error"));
+        monocode_core::autopilot::SessionHealth {
+            session_id: self.summary.id,
+            cwd: self.execution_cwd().to_string(),
+            busy: self.busy,
+            quiet_ms,
+            pending_question,
+            question_recommended,
+            question_since: pending_question.then_some(updated).filter(|at| *at > 0),
+            usage_limited: self.settings.usage_limit.is_some(),
+            usage_resume_due: self
+                .settings
+                .usage_limit
+                .as_ref()
+                .is_some_and(|limit| limit.resume_due(now, self.busy)),
+            user_stopped_at: (self.last_user_stop_ms > 0).then_some(self.last_user_stop_ms),
+            blank_since,
+            needs_carry_on,
+            ended: false,
+        }
+    }
+
+    /// Interrupt a hung turn and immediately carry on with a fresh prompt.
+    pub(crate) fn autopilot_interrupt_carry_on(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.stop(cx);
+        self.stopping = false;
+        self.follow_ups.state.paused = false;
+        self.follow_ups.state.user_paused = false;
+        self.enqueue_follow_up(prompt, None, cx);
+    }
+
+    /// Move to the next account with room (usage-limit failover).
+    pub(crate) fn autopilot_switch_account(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(accounts) = crate::accounts::get(cx) else {
+            return false;
+        };
+        let kind = monocode_core::provider::Kind::from_id(&self.summary.provider);
+        let current = self.settings.account.id.clone();
+        let exhausted = std::collections::HashSet::from([current.clone()]);
+        let Some(next) = accounts
+            .read(cx)
+            .book
+            .next_account(kind, &current, &exhausted)
+        else {
+            return false;
+        };
+        let Ok(profile) = self.delegate_profile(kind, &Some(next.id.clone())) else {
+            return false;
+        };
+        self.settings.account = profile;
+        if let Ok(store) = crate::runtime::locked(&self.store) {
+            let _ = store.save_agent_settings(self.summary.id, &self.settings.clone());
+        }
+        true
+    }
+
+    /// Supervisor escalation surface: a Blocked Needs You item.
+    pub(crate) fn autopilot_escalate(&mut self, reason: &str, cx: &mut Context<Self>) {
+        let now = monocode_core::time::now_ms() as i64;
+        self.room
+            .delegate_outcomes
+            .push_back(monocode_core::resilience::AttentionItem {
+                id: format!("autopilot:{}:{now}", self.summary.id),
+                kind: monocode_core::resilience::AttentionKind::Blocked,
+                session_id: self.summary.id,
+                provider: self.summary.provider.clone(),
+                title: format!("Autopilot supervisor: {reason}"),
+                detail: "Autopilot escalated this session for your decision".into(),
+                created_ms: now,
+                read: false,
+            });
+        while self.room.delegate_outcomes.len() > 20 {
+            self.room.delegate_outcomes.pop_front();
+        }
+        cx.notify();
+    }
+
+    /// Front approval (id, title+detail) for hard-limit classification.
+    pub(crate) fn autopilot_pending_approval(&self) -> Option<(String, String)> {
+        self.approvals.front().map(|approval| {
+            (
+                approval.id.clone(),
+                format!("{} {}", approval.title, approval.detail),
+            )
+        })
+    }
+
+    pub(crate) fn autopilot_decline_approval(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.decide_notification_request(id, monocode_core::agent::Decision::Deny, cx);
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            self.last_user_stop_ms = monocode_core::time::now_ms() as i64;
+        }
         self.stop_room(cx);
         self.cancel_delegates();
         self.queue_native_goal_pause();

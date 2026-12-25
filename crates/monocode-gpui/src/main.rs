@@ -349,6 +349,13 @@ fn main() {
         }
         return;
     }
+    if cli_args.first().is_some_and(|a| a == "autopilot") {
+        if let Err(error) = monocode_core::autopilot::cli(&cli_args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cli_args.first().is_some_and(|a| a == "mesh") {
         if let Err(error) = monocode_core::mesh::cli(&cli_args[1..]) {
             eprintln!("{error}");

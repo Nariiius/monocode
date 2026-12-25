@@ -909,6 +909,9 @@ pub(crate) struct Shell {
     /// Agent-mesh delivery ticker armed + last arm check (ms).
     mesh_armed: bool,
     mesh_last_check_ms: i64,
+    autopilot_armed: bool,
+    autopilot_last_check_ms: i64,
+    autopilot_last_scan_ms: i64,
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
     pub(crate) render_passes: usize,
@@ -1304,6 +1307,9 @@ impl Shell {
             pending_lens_open: None,
             mesh_armed: false,
             mesh_last_check_ms: 0,
+            autopilot_armed: false,
+            autopilot_last_check_ms: 0,
+            autopilot_last_scan_ms: 0,
             observations: vec![
                 git_observation,
                 git_changes,
@@ -9443,6 +9449,7 @@ impl Render for Shell {
             self.open_file_link(cwd, path, location, window, cx);
         }
         self.arm_mesh_delivery(cx);
+        self.arm_autopilot(cx);
         if self.workspace.active.is_some()
             && let Some(view) = self.pending_tool_open.take()
         {

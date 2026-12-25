@@ -51,6 +51,8 @@ pub(crate) struct ProjectView {
     backlog: BacklogQueue,
     backlog_input: gpui::Entity<Input>,
     beads_input: gpui::Entity<Input>,
+    autopilot: std::cell::RefCell<Option<monocode_core::autopilot::Settings>>,
+    autopilot_log: std::cell::RefCell<Vec<monocode_core::autopilot::Decision>>,
     backlog_provider: String,
 }
 
@@ -81,7 +83,102 @@ impl ProjectView {
             beads_input: cx.new(|cx| {
                 Input::field("Bead title", "Bead title…", gpui::hsla(0., 0., 0.4, 1.), cx)
             }),
+            autopilot: std::cell::RefCell::new(None),
+            autopilot_log: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    fn autopilot_root(&self) -> PathBuf {
+        monocode_core::mesh::resolve_root(&crate::data_dir())
+    }
+
+    fn autopilot_settings(&self) -> monocode_core::autopilot::Settings {
+        if self.autopilot.borrow().is_none() {
+            let root = self.autopilot_root();
+            *self.autopilot.borrow_mut() = Some(monocode_core::autopilot::load_settings(&root));
+            *self.autopilot_log.borrow_mut() = monocode_core::autopilot::recent_log(&root, 8);
+        }
+        self.autopilot.borrow().clone().unwrap_or_default()
+    }
+
+    fn save_autopilot(
+        &mut self,
+        settings: monocode_core::autopilot::Settings,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.autopilot_root();
+        let _ = monocode_core::autopilot::save_settings(&root, &settings);
+        *self.autopilot.borrow_mut() = Some(settings);
+        *self.autopilot_log.borrow_mut() = monocode_core::autopilot::recent_log(&root, 8);
+        cx.notify();
+    }
+
+    fn toggle_autopilot(&mut self, cx: &mut Context<Self>) {
+        let mut settings = self.autopilot_settings();
+        settings.enabled = !settings.enabled;
+        settings.updated_at = monocode_core::time::now_ms() as i64;
+        let root = self.autopilot_root();
+        let _ = monocode_core::autopilot::log_decision(
+            &root,
+            &monocode_core::autopilot::Decision {
+                at_ms: settings.updated_at,
+                session_id: 0,
+                action: if settings.enabled {
+                    "Enabled".into()
+                } else {
+                    "Disabled".into()
+                },
+                reason: "user toggle (Project panel)".into(),
+                outcome: "user".into(),
+            },
+        );
+        self.save_autopilot(settings, cx);
+    }
+
+    fn cycle_autopilot_questions(&mut self, cx: &mut Context<Self>) {
+        use monocode_core::autopilot::QuestionPolicy;
+        let mut settings = self.autopilot_settings();
+        settings.question_policy = match settings.question_policy {
+            QuestionPolicy::Wait => QuestionPolicy::Immediately,
+            QuestionPolicy::Immediately => QuestionPolicy::RecommendedAfter(5),
+            QuestionPolicy::RecommendedAfter(_) => QuestionPolicy::Wait,
+        };
+        settings.updated_at = monocode_core::time::now_ms() as i64;
+        self.save_autopilot(settings, cx);
+    }
+
+    fn cycle_autopilot_scope(&mut self, cx: &mut Context<Self>) {
+        let mut settings = self.autopilot_settings();
+        settings.scope = match &settings.scope {
+            monocode_core::autopilot::Scope::Every => {
+                monocode_core::autopilot::Scope::Projects(vec![self.root.clone()])
+            }
+            _ => monocode_core::autopilot::Scope::Every,
+        };
+        settings.updated_at = monocode_core::time::now_ms() as i64;
+        self.save_autopilot(settings, cx);
+    }
+
+    fn toggle_hard_limit(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut settings = self.autopilot_settings();
+        match id {
+            "push_branch" => settings.hard_limits.push_branch = !settings.hard_limits.push_branch,
+            "push_main" => settings.hard_limits.push_main = !settings.hard_limits.push_main,
+            "merge_pr" => settings.hard_limits.merge_pr = !settings.hard_limits.merge_pr,
+            "finish_release" => {
+                settings.hard_limits.finish_release = !settings.hard_limits.finish_release
+            }
+            "delete_outside" => {
+                settings.hard_limits.delete_outside = !settings.hard_limits.delete_outside
+            }
+            "edit_outside" => {
+                settings.hard_limits.edit_outside = !settings.hard_limits.edit_outside
+            }
+            "post_public" => settings.hard_limits.post_public = !settings.hard_limits.post_public,
+            _ => {}
+        }
+        settings.updated_at = monocode_core::time::now_ms() as i64;
+        self.save_autopilot(settings, cx);
     }
 
     fn backlog_path(&self) -> PathBuf {
@@ -675,6 +772,108 @@ impl Render for ProjectView {
                     cx,
                     move |this, cx| this.sync_memory(cx),
                 ));
+                list = list.child(section("Autopilot"));
+                {
+                    let settings = self.autopilot_settings();
+                    let scope_label = match &settings.scope {
+                        monocode_core::autopilot::Scope::Every => "every session",
+                        monocode_core::autopilot::Scope::Projects(_) => "this project",
+                        monocode_core::autopilot::Scope::Sessions(_) => "picked sessions",
+                    };
+                    list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(
+                        format!(
+                            "{} · scope: {scope_label} · questions: {}",
+                            if settings.enabled { "on" } else { "off" },
+                            settings.question_policy.id()
+                        ),
+                    ));
+                    list = list.child(action_button(
+                        "project-autopilot-toggle".into(),
+                        if settings.enabled {
+                            "Turn autopilot off"
+                        } else {
+                            "Turn autopilot on"
+                        },
+                        cx,
+                        move |this, cx| this.toggle_autopilot(cx),
+                    ));
+                    list = list.child(action_button(
+                        "project-autopilot-questions".into(),
+                        "Questions policy: cycle",
+                        cx,
+                        move |this, cx| this.cycle_autopilot_questions(cx),
+                    ));
+                    list = list.child(action_button(
+                        "project-autopilot-scope".into(),
+                        "Scope: cycle Every/This project",
+                        cx,
+                        move |this, cx| this.cycle_autopilot_scope(cx),
+                    ));
+                    for (id, label, on) in [
+                        (
+                            "push_branch",
+                            "Block git push (branch)",
+                            settings.hard_limits.push_branch,
+                        ),
+                        (
+                            "push_main",
+                            "Block push to main",
+                            settings.hard_limits.push_main,
+                        ),
+                        (
+                            "merge_pr",
+                            "Block merging pull requests",
+                            settings.hard_limits.merge_pr,
+                        ),
+                        (
+                            "finish_release",
+                            "Block finishing a release",
+                            settings.hard_limits.finish_release,
+                        ),
+                        (
+                            "delete_outside",
+                            "Block deleting outside the project",
+                            settings.hard_limits.delete_outside,
+                        ),
+                        (
+                            "edit_outside",
+                            "Block edits outside the project",
+                            settings.hard_limits.edit_outside,
+                        ),
+                        (
+                            "post_public",
+                            "Block posting publicly",
+                            settings.hard_limits.post_public,
+                        ),
+                    ] {
+                        list = list.child(action_button(
+                            format!("project-autopilot-limit-{id}").into(),
+                            &format!("{label}: {}", if on { "ON" } else { "off" }),
+                            cx,
+                            move |this, cx| this.toggle_hard_limit(id, cx),
+                        ));
+                    }
+                    if self.autopilot_log.borrow().is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(2.))
+                                .text_size(px(12.))
+                                .child("No autopilot decisions yet."),
+                        );
+                    }
+                    for decision in self.autopilot_log.borrow().iter() {
+                        list = list.child(div().px(px(12.)).py(px(1.)).text_size(px(11.)).child(
+                            format!(
+                                "{} · session {} · {} → {}",
+                                decision.at_ms,
+                                decision.session_id,
+                                decision.action,
+                                decision.outcome
+                            ),
+                        ));
+                    }
+                }
                 list = list.child(section("Beads board (.beads/issues.jsonl)"));
                 list = list.child(
                     div()

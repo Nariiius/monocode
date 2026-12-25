@@ -70,6 +70,7 @@ pub mod skills;
 pub mod search;
 pub mod settings_sync;
 
+pub mod autopilot;
 pub mod cli;
 pub mod mcp;
 pub mod memory_sync;

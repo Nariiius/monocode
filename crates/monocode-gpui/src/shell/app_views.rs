@@ -182,6 +182,166 @@ impl Shell {
         }
     }
 
+    /// Arm the autopilot ticker lazily from render (throttled check);
+    /// the loop itself re-reads settings each scan and idles while off.
+    pub(super) fn arm_autopilot(&mut self, cx: &mut Context<Self>) {
+        if self.autopilot_armed {
+            return;
+        }
+        let now = monocode_core::time::now_ms() as i64;
+        if now - self.autopilot_last_check_ms < 10_000 {
+            return;
+        }
+        self.autopilot_last_check_ms = now;
+        if !monocode_core::autopilot::load_settings(&self.mesh_root()).enabled {
+            return;
+        }
+        self.autopilot_armed = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let alive = this.update(cx, |this, cx| this.scan_autopilot(cx)).is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn scan_autopilot(&mut self, cx: &mut Context<Self>) {
+        use monocode_core::autopilot::{self, Action};
+        let root = self.mesh_root();
+        let settings = autopilot::load_settings(&root);
+        if !settings.enabled {
+            return;
+        }
+        let now = monocode_core::time::now_ms() as i64;
+        if now - self.autopilot_last_scan_ms < autopilot::SCAN_INTERVAL_MS {
+            return;
+        }
+        self.autopilot_last_scan_ms = now;
+        let health: Vec<autopilot::SessionHealth> = self
+            .sessions
+            .values()
+            .map(|view| view.read(cx).autopilot_health(cx))
+            .collect();
+        for plan in autopilot::evaluate(&settings, &health, now) {
+            let outcome = self.execute_autopilot_plan(&plan, cx);
+            let action = match &plan.action {
+                Action::CarryOn => "CarryOn",
+                Action::InterruptCarryOn => "InterruptCarryOn",
+                Action::SwitchAccount => "SwitchAccount",
+                Action::ResumeAfterReset => "ResumeAfterReset",
+                Action::RestartTerminal => "RestartTerminal",
+                Action::AnswerRecommended(_) => "AnswerRecommended",
+                Action::Escalate => "Escalate",
+            };
+            let _ = autopilot::log_decision(
+                &root,
+                &autopilot::Decision {
+                    at_ms: now,
+                    session_id: plan.session_id,
+                    action: action.to_string(),
+                    reason: plan.reason.clone(),
+                    outcome,
+                },
+            );
+        }
+        // Hard-limit approvals: decline prompts crossing an ON switch.
+        let ids: Vec<i64> = self.sessions.keys().cloned().collect();
+        for id in ids {
+            let Some(view) = self.sessions.get(&id).cloned() else {
+                continue;
+            };
+            let Some((approval_id, text)) = view.read(cx).autopilot_pending_approval() else {
+                continue;
+            };
+            if let Some(limit) = autopilot::crossed_hard_limit(&text, &settings.hard_limits) {
+                view.update(cx, |view, cx| {
+                    view.autopilot_decline_approval(&approval_id, cx)
+                });
+                let _ = autopilot::log_decision(
+                    &root,
+                    &autopilot::Decision {
+                        at_ms: now,
+                        session_id: id,
+                        action: format!("DeclineHardLimit:{}", limit.id()),
+                        reason: text.chars().take(160).collect(),
+                        outcome: "denied".into(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn execute_autopilot_plan(
+        &mut self,
+        plan: &monocode_core::autopilot::Planned,
+        cx: &mut Context<Self>,
+    ) -> String {
+        use monocode_core::autopilot::Action;
+        let Some(view) = self.sessions.get(&plan.session_id).cloned() else {
+            return "session-gone".into();
+        };
+        match &plan.action {
+            Action::CarryOn | Action::RestartTerminal => {
+                view.update(cx, |view, cx| {
+                    view.enqueue_prompt_from_shell(
+                        "Continue the task you were working on — autopilot carry-on after your last turn stopped early.".into(),
+                        cx,
+                    )
+                });
+                "enqueued".into()
+            }
+            Action::ResumeAfterReset => {
+                view.update(cx, |view, cx| {
+                    view.enqueue_prompt_from_shell(
+                        "Your usage limit has reset — continue the task you were working on."
+                            .into(),
+                        cx,
+                    )
+                });
+                "enqueued".into()
+            }
+            Action::InterruptCarryOn => {
+                view.update(cx, |view, cx| {
+                    view.autopilot_interrupt_carry_on(
+                        "Continue the task you were working on — autopilot interrupted a hung turn (no output for 8 minutes).".into(),
+                        cx,
+                    )
+                });
+                "interrupted+enqueued".into()
+            }
+            Action::SwitchAccount => {
+                let switched = view.update(cx, |view, cx| view.autopilot_switch_account(cx));
+                if switched {
+                    view.update(cx, |view, cx| {
+                        view.enqueue_prompt_from_shell(
+                            "Switched to an account with usage room — continue the task you were working on.".into(),
+                            cx,
+                        )
+                    });
+                    "switched+enqueued".into()
+                } else {
+                    "no-account-available".into()
+                }
+            }
+            Action::AnswerRecommended(answer) => {
+                let answer = answer.clone();
+                view.update(cx, |view, cx| view.enqueue_prompt_from_shell(answer, cx));
+                "answered".into()
+            }
+            Action::Escalate => {
+                let reason = plan.reason.clone();
+                view.update(cx, |view, cx| view.autopilot_escalate(&reason, cx));
+                "escalated".into()
+            }
+        }
+    }
+
     /// Lend the browser tab to a session picked in the BrowserLend menu:
     /// the browser records the lease + security-log line, and the target
     /// conversation gets a message naming the tab and its claim owner.
@@ -1465,6 +1625,73 @@ impl Shell {
 #[cfg(test)]
 mod tool_navigation_tests {
     use super::*;
+    #[gpui::test]
+    fn autopilot_carries_on_stalled_session_and_logs(cx: &mut gpui::TestAppContext) {
+        let (window, other, _active) = crate::shell::tests::window(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let root = shell.mesh_root();
+                // Seed: target session's last row is a user message (turn
+                // stopped mid-task) so health reports needs_carry_on.
+                let target = shell.sessions.get(&other).expect("target view").clone();
+                target.update(cx, |view, cx| {
+                    let at = view.transcript.read(cx).source_rows().len();
+                    view.transcript.update(cx, |transcript, cx| {
+                        transcript.patch(
+                            at,
+                            vec![monocode_core::transcript::Row {
+                                role: "user".into(),
+                                text: "fix the remaining tests".into(),
+                                first: true,
+                                sent_at: Some(monocode_core::time::now_ms()),
+                            }],
+                            cx,
+                        )
+                    });
+                });
+                monocode_core::autopilot::save_settings(
+                    &root,
+                    &monocode_core::autopilot::Settings {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                shell.scan_autopilot(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                let root = shell.mesh_root();
+                let saved = locked(&shell.store)
+                    .and_then(|store| store.follow_ups(other))
+                    .unwrap_or_default();
+                let log = monocode_core::autopilot::recent_log(&root, 10);
+                // Leave the shared ephemeral root disabled for other tests.
+                monocode_core::autopilot::save_settings(
+                    &root,
+                    &monocode_core::autopilot::Settings::default(),
+                )
+                .unwrap();
+                assert!(
+                    saved
+                        .messages
+                        .iter()
+                        .any(|message| message.text.contains("autopilot carry-on")),
+                    "carry-on enqueued: {saved:?}"
+                );
+                assert!(
+                    log.iter().any(
+                        |decision| decision.session_id == other && decision.action == "CarryOn"
+                    ),
+                    "decision logged: {log:?}"
+                );
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn mesh_message_delivers_to_mentioned_session(cx: &mut gpui::TestAppContext) {
         let (window, other, active) = crate::shell::tests::window(cx);
