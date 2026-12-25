@@ -141,6 +141,14 @@ pub(crate) struct SessionChanged;
 pub(crate) struct MeshRoute {
     pub text: String,
 }
+/// `/captain <goal>`: Shell starts a coordinator session for the goal.
+#[derive(Clone)]
+pub(crate) struct CaptainRequested {
+    pub goal: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub cwd: String,
+}
 #[derive(Clone, Copy)]
 pub(crate) struct UsageUpdated;
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
@@ -1766,6 +1774,7 @@ impl Conversation {
 
 impl EventEmitter<SessionChanged> for Conversation {}
 impl EventEmitter<MeshRoute> for Conversation {}
+impl EventEmitter<CaptainRequested> for Conversation {}
 impl EventEmitter<UsageUpdated> for Conversation {}
 impl EventEmitter<ChooseFolder> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}

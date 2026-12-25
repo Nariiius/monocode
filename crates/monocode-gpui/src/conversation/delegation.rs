@@ -370,7 +370,7 @@ impl Conversation {
             if !call.input.is_object() {
                 return Err("Delegation input must be an object".into());
             }
-            if (!self.busy && call.actor != "command") || self.stopping {
+            if (!self.busy && call.actor != "command" && call.actor != "plan") || self.stopping {
                 return Err("This delegation capability belongs to an inactive turn".into());
             }
             Ok(())
@@ -383,6 +383,9 @@ impl Conversation {
             "steer_task" => self.delegate_steer(call, cx),
             "verify_changes" => self.delegate_verify(call, cx),
             "message_agent" => self.delegate_mesh_message(call, cx),
+            "plan_create" => self.delegate_plan_create(call, cx),
+            "plan_status" => self.delegate_plan_status(call, cx),
+            "plan_complete" => self.delegate_plan_complete(call, cx),
             "delegate_task" => self.delegate_run(call, false, cx),
             "review_changes" => self.delegate_run(call, true, cx),
             _ => {
@@ -395,6 +398,263 @@ impl Conversation {
 
     /// Agent-to-agent mesh message: append to the durable mailbox; the
     /// Shell delivery ticker routes it to the target session(s).
+    fn plan_root(&self) -> std::path::PathBuf {
+        let root = crate::runtime::locked(&self.store)
+            .map(|store| store.discovery_data_dir())
+            .unwrap_or_default();
+        monocode_core::mesh::resolve_root(&root)
+    }
+
+    fn delegate_plan_create(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
+        let result: Result<monocode_core::orchestrate::Plan, String> = (|| {
+            let goal = call
+                .input
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title = call
+                .input
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tasks: Vec<monocode_core::orchestrate::PlanTask> = serde_json::from_value(
+                call.input
+                    .get("tasks")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            )
+            .map_err(|e| format!("Invalid plan tasks: {e}"))?;
+            monocode_core::orchestrate::create_plan(
+                &self.plan_root(),
+                &title,
+                &goal,
+                self.summary.id,
+                self.execution_cwd(),
+                tasks,
+            )
+        })();
+        match result {
+            Ok(plan) => {
+                let dispatched = self.dispatch_ready_plan(&plan, cx);
+                let _ = call.reply.send(Ok(json!({
+                    "plan": plan,
+                    "dispatched": dispatched,
+                })));
+            }
+            Err(error) => {
+                let _ = call.reply.send(Err(error));
+            }
+        }
+        cx.notify();
+    }
+
+    fn delegate_plan_status(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
+        let plans = monocode_core::orchestrate::load_plans(&self.plan_root());
+        let wanted = call.input.get("plan_id").and_then(|v| v.as_str());
+        let task_id = call.input.get("task_id").and_then(|v| v.as_str());
+        let plan = plans.iter().rev().find(|plan| {
+            (wanted.is_none_or(|want| plan.id == want))
+                && (task_id.is_none_or(|task| plan.tasks.iter().any(|t| t.id == task)))
+                && plan.coordinator_session == self.summary.id
+        });
+        match plan {
+            Some(plan) => {
+                let _ = call.reply.send(Ok(json!({"plan": plan})));
+            }
+            None => {
+                let _ = call
+                    .reply
+                    .send(Err("No such orchestration plan for this session".into()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn delegate_plan_complete(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
+        let task_id = call
+            .input
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if task_id.is_empty() {
+            let _ = call
+                .reply
+                .send(Err("plan_complete requires task_id".into()));
+            return;
+        }
+        let success = call
+            .input
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let result = call
+            .input
+            .get("result")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let root = self.plan_root();
+        let mut plans = monocode_core::orchestrate::load_plans(&root);
+        let wanted = call.input.get("plan_id").and_then(|v| v.as_str());
+        let Some(plan) = plans.iter_mut().rev().find(|plan| {
+            (wanted.is_none_or(|want| plan.id == want))
+                && plan.coordinator_session == self.summary.id
+                && plan.tasks.iter().any(|task| task.id == task_id)
+        }) else {
+            let _ = call
+                .reply
+                .send(Err("No orchestration plan contains that task".into()));
+            return;
+        };
+        plan.complete(&task_id, success, result);
+        let plan = plan.clone();
+        let _ = monocode_core::orchestrate::update_plan(&root, &plan);
+        let dispatched = self.dispatch_ready_plan(&plan, cx);
+        self.conclude_plan_if_complete(&plan, cx);
+        let _ = call
+            .reply
+            .send(Ok(json!({"plan": plan, "dispatched": dispatched})));
+        cx.notify();
+    }
+
+    /// Mark a dispatched delegate task finished, persist, dispatch
+    /// newly-ready tasks, and prompt the coordinator when the plan ends.
+    fn finish_plan_task(
+        &mut self,
+        plan_id: &str,
+        task_id: &str,
+        success: bool,
+        result: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.plan_root();
+        let mut plans = monocode_core::orchestrate::load_plans(&root);
+        let Some(plan) = plans.iter_mut().find(|plan| plan.id == plan_id) else {
+            return;
+        };
+        plan.complete(task_id, success, result);
+        let plan = plan.clone();
+        let _ = monocode_core::orchestrate::update_plan(&root, &plan);
+        self.dispatch_ready_plan(&plan, cx);
+        self.conclude_plan_if_complete(&plan, cx);
+        cx.notify();
+    }
+
+    fn conclude_plan_if_complete(
+        &mut self,
+        plan: &monocode_core::orchestrate::Plan,
+        cx: &mut Context<Self>,
+    ) {
+        if plan.is_complete() {
+            let text = format!(
+                "Orchestration plan \"{}\" finished. Board:\n{}",
+                plan.title,
+                plan.summary()
+            );
+            self.enqueue_prompt_from_shell(text, cx);
+        }
+    }
+
+    /// Dispatch every ready task in the plan; returns dispatched task ids.
+    fn dispatch_ready_plan(
+        &mut self,
+        plan: &monocode_core::orchestrate::Plan,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        use monocode_core::orchestrate::{PlanTask, TaskKind, TaskStatus};
+        let root = self.plan_root();
+        let mut dispatched = Vec::new();
+        for task in plan.ready() {
+            let task: &PlanTask = task;
+            match &task.kind {
+                TaskKind::Delegate {
+                    provider,
+                    model,
+                    mode,
+                } => {
+                    let mut updated = plan.clone();
+                    if !updated.mark_running(&task.id) {
+                        continue;
+                    }
+                    let _ = monocode_core::orchestrate::update_plan(&root, &updated);
+                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                    let mode = if mode.trim().is_empty() {
+                        "shared".to_string()
+                    } else {
+                        mode.clone()
+                    };
+                    let call = delegation::bridge::Call {
+                        actor: "plan".into(),
+                        id: task.id.clone(),
+                        action: "delegate_task".into(),
+                        input: json!({
+                            "provider": provider,
+                            "model": model,
+                            "mode": mode,
+                            "task": format!("{}\n\nGoal: {}", task.title, plan.goal),
+                        }),
+                        reply: reply_tx,
+                    };
+                    self.delegate_run(call, false, cx);
+                    let plan_id = plan.id.clone();
+                    let task_id = task.id.clone();
+                    let waiting = cx
+                        .background_executor()
+                        .spawn(async move { reply_rx.recv() });
+                    cx.spawn(async move |this, cx| {
+                        let result = waiting.await;
+                        let _ = this.update(cx, |this, cx| {
+                            let (success, text) = match result {
+                                Ok(Ok(value)) => (
+                                    true,
+                                    value["answer"]
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .or_else(|| value["outcome"].as_str().map(str::to_string)),
+                                ),
+                                Ok(Err(error)) => (false, Some(error)),
+                                Err(_) => (false, Some("delegate channel closed".to_string())),
+                            };
+                            this.finish_plan_task(&plan_id, &task_id, success, text, cx);
+                        });
+                    })
+                    .detach();
+                    dispatched.push(task.id.clone());
+                }
+                TaskKind::Session { session_id } => {
+                    let mut updated = plan.clone();
+                    if !updated.mark_running(&task.id) {
+                        continue;
+                    }
+                    let _ = monocode_core::orchestrate::update_plan(&root, &updated);
+                    let msg = monocode_core::mesh::Message {
+                        id: monocode_core::mesh::new_message_id(
+                            monocode_core::time::now_ms() as i64
+                        ),
+                        from_session: self.summary.id,
+                        from_label: self.summary.title.clone(),
+                        to_query: session_id.to_string(),
+                        text: format!(
+                            "Orchestration task {}: {}\n\nGoal: {}\nWhen done, message_agent back to session {} with your result.",
+                            task.id, task.title, plan.goal, self.summary.id
+                        ),
+                        created_at: monocode_core::time::now_ms() as i64,
+                    };
+                    let _ = monocode_core::mesh::send(&root, &msg);
+                    dispatched.push(task.id.clone());
+                }
+                TaskKind::Manual => {}
+            }
+            let _ = TaskStatus::Pending;
+        }
+        dispatched
+    }
+
     fn delegate_mesh_message(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
         let result: Result<monocode_core::mesh::Message, String> = (|| {
             let to = call

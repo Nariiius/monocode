@@ -65,7 +65,7 @@ mod window_chrome;
 mod worktrees;
 
 use crate::{
-    conversation::{Conversation, MeshRoute, SessionChanged},
+    conversation::{CaptainRequested, Conversation, MeshRoute, SessionChanged},
     input,
     notes::Notes,
     pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
@@ -1637,6 +1637,12 @@ impl Shell {
             .push(cx.subscribe(&view, move |this, _, event: &MeshRoute, cx| {
                 this.route_mesh_mentions(id, event.text.clone(), cx);
             }));
+        self.observations.push(cx.subscribe(
+            &view,
+            move |this, _, event: &CaptainRequested, cx| {
+                this.start_captain_session(event.clone(), cx);
+            },
+        ));
         self.observations
             .push(cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
                 let Some(view) = this.sessions.get(&id) else {

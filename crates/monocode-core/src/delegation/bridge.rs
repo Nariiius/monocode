@@ -45,6 +45,7 @@ fn wait_for(action: &str) -> Duration {
         "delegate_task" => Duration::from_secs(1800),
         "steer_task" => Duration::from_secs(30),
         "message_agent" => Duration::from_secs(30),
+        "plan_create" | "plan_status" | "plan_complete" => Duration::from_secs(30),
         _ => Duration::from_secs(600),
     }
 }
@@ -148,7 +149,10 @@ impl Server {
 
 pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?,preset?}  (model is pinned; never silently changed)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)
 steer_task {call_id?,text}  (send a follow-up message to a running delegate worker; call_id from its delegate_task result context, or omit when exactly one is running)
-message_agent {to,text}  (queue a message to another MonoCode session by title/provider/id, or @everyone for same-project broadcast; delivery is asynchronous)\nNever print the inherited delegation credentials.\n";
+message_agent {to,text}  (queue a message to another MonoCode session by title/provider/id, or @everyone for same-project broadcast; delivery is asynchronous)
+plan_create {title?,goal,tasks:[{id?,title,kind:{kind:delegate,provider,model,mode?}|{kind:session,session_id}|{kind:manual},depends_on?}]}  (coordinator: create a dispatch plan; ready delegate tasks start automatically in the app)
+plan_status {plan_id?}  (current plan board snapshot)
+plan_complete {plan_id?,task_id,success?,result?}  (mark a task finished; newly unblocked tasks dispatch)\nNever print the inherited delegation credentials.\n";
 
 fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
     // Standalone CLI (no GPUI turn capability in env): execute locally
@@ -234,6 +238,79 @@ fn execute_local(action: &str, input: Value, id: &str) -> Result<Value, String> 
             "result": {"outcome": "queued", "message_id": msg.id, "to": to},
         }));
     }
+    if matches!(action, "plan_create" | "plan_status" | "plan_complete") {
+        let root = crate::mesh::resolve_root(&cwd);
+        let plans = crate::orchestrate::load_plans(&root);
+        let find_plan = |input: &Value,
+                         plans: &[crate::orchestrate::Plan]|
+         -> Option<crate::orchestrate::Plan> {
+            let wanted = input.get("plan_id").and_then(|v| v.as_str());
+            plans
+                .iter()
+                .rev()
+                .find(|plan| {
+                    wanted.is_none_or(|want| plan.id == want)
+                        || plan.tasks.iter().any(|t| {
+                            Some(t.id.as_str()) == input.get("task_id").and_then(|v| v.as_str())
+                        })
+                })
+                .cloned()
+        };
+        return match action {
+            "plan_create" => {
+                let goal = input
+                    .get("goal")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let title = input
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let tasks: Vec<crate::orchestrate::PlanTask> = serde_json::from_value(
+                    input.get("tasks").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| format!("Invalid plan tasks: {e}"))?;
+                let plan = crate::orchestrate::create_plan(
+                    &root,
+                    &title,
+                    &goal,
+                    0,
+                    &cwd.to_string_lossy(),
+                    tasks,
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "result": {"plan": plan, "note": "Standalone CLI created the plan; task execution runs inside the MonoCode app."},
+                }))
+            }
+            "plan_status" => match find_plan(&input, &plans) {
+                Some(plan) => Ok(json!({"ok": true, "result": {"plan": plan}})),
+                None => Err("No such orchestration plan".into()),
+            },
+            _ => {
+                // plan_complete (standalone: mark only, no dispatch)
+                let task_id = input
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("plan_complete requires task_id")?
+                    .to_string();
+                let mut plan = find_plan(&input, &plans).ok_or("No such orchestration plan")?;
+                let success = input
+                    .get("success")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let result = input
+                    .get("result")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                plan.complete(&task_id, success, result);
+                crate::orchestrate::update_plan(&root, &plan)?;
+                Ok(json!({"ok": true, "result": {"plan": plan}}))
+            }
+        };
+    }
     let review = action == "review_changes";
     let presets = crate::presets::load(&cwd);
     let validated = if review {
@@ -287,7 +364,13 @@ pub fn client(args: &[String]) -> Result<Value, String> {
     }
     if !matches!(
         action,
-        "delegate_task" | "review_changes" | "verify_changes" | "message_agent"
+        "delegate_task"
+            | "review_changes"
+            | "verify_changes"
+            | "message_agent"
+            | "plan_create"
+            | "plan_status"
+            | "plan_complete"
     ) {
         return Err(format!(
             "Unknown delegation action '{action}'; run `delegate help`"
@@ -490,6 +573,33 @@ pub fn mcp_stdio() -> Result<(), String> {
                         "text":{"type":"string","description":"Message text delivered to the target session"},
                     }),
                     &["to", "text"],
+                ),
+                tool(
+                    "plan_create",
+                    "Coordinator: create an orchestration plan from a goal. Tasks dispatch automatically when their dependencies finish (delegate tasks run as workers; session tasks are messaged). Returns the plan snapshot.",
+                    json!({
+                        "title":{"type":"string"},
+                        "goal":{"type":"string"},
+                        "tasks":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string","enum":["delegate","session","manual"]},"provider":{"type":"string"},"model":{"type":"string"},"mode":{"type":"string","enum":["shared","worktree","read_only"]},"session_id":{"type":"integer"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"]}},
+                    }),
+                    &["goal", "tasks"],
+                ),
+                tool(
+                    "plan_status",
+                    "Coordinator: read the current orchestration plan board (task states, dependencies, results).",
+                    json!({"plan_id":{"type":"string"}}),
+                    &[],
+                ),
+                tool(
+                    "plan_complete",
+                    "Coordinator: mark a plan task finished (session/manual tasks complete here; delegate tasks complete automatically). Newly unblocked tasks dispatch immediately.",
+                    json!({
+                        "plan_id":{"type":"string"},
+                        "task_id":{"type":"string"},
+                        "success":{"type":"boolean"},
+                        "result":{"type":"string"},
+                    }),
+                    &["task_id"],
                 ),
                 tool(
                     "verify_changes",

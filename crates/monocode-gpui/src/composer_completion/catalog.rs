@@ -308,6 +308,11 @@ fn complete_commands(
             "Fresh read-only review by another provider: /review <provider> <model> [request]",
         ),
         (
+            "captain",
+            "Captain orchestrator",
+            "Start a coordinator session for a goal: /captain <goal> — it plans tasks and dispatches specialist agents",
+        ),
+        (
             "send-at",
             "Send later",
             "Queue this message for later: /send-at +30m <message>, /send-at 18:30 <message>, or /send-at 2026-01-02 09:00 <message>",

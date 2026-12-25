@@ -80,6 +80,7 @@ pub(crate) struct ProjectView {
     plan_missing: bool,
     connectors: std::cell::RefCell<Option<Vec<ConnectorRow>>>,
     connector_feedback: std::cell::RefCell<Option<String>>,
+    orch_plans: std::cell::RefCell<Option<Vec<monocode_core::orchestrate::Plan>>>,
     custom_name_input: gpui::Entity<Input>,
     custom_url_input: gpui::Entity<Input>,
     plugin_name_input: gpui::Entity<Input>,
@@ -134,6 +135,7 @@ impl ProjectView {
             plan_missing: false,
             connectors: std::cell::RefCell::new(None),
             connector_feedback: std::cell::RefCell::new(None),
+            orch_plans: std::cell::RefCell::new(None),
             custom_name_input: cx.new(|cx| {
                 Input::field(
                     "Custom MCP name",
@@ -472,6 +474,44 @@ impl ProjectView {
             Ok(message) => message,
             Err(error) => error,
         });
+        cx.notify();
+    }
+
+    fn orch_root(&self) -> PathBuf {
+        monocode_core::mesh::resolve_root(&crate::data_dir())
+    }
+
+    fn orch_rows(&self) -> Vec<monocode_core::orchestrate::Plan> {
+        if self.orch_plans.borrow().is_none() {
+            *self.orch_plans.borrow_mut() =
+                Some(monocode_core::orchestrate::load_plans(&self.orch_root()));
+        }
+        self.orch_plans.borrow().clone().unwrap_or_default()
+    }
+
+    fn mark_plan_task(
+        &mut self,
+        plan_id: String,
+        task_id: String,
+        success: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.orch_root();
+        let mut plans = monocode_core::orchestrate::load_plans(&root);
+        if let Some(plan) = plans.iter_mut().find(|plan| plan.id == plan_id) {
+            plan.complete(
+                &task_id,
+                success,
+                Some(if success {
+                    "marked done from Project panel".to_string()
+                } else {
+                    "marked failed from Project panel".to_string()
+                }),
+            );
+            let plan = plan.clone();
+            let _ = monocode_core::orchestrate::update_plan(&root, &plan);
+        }
+        *self.orch_plans.borrow_mut() = None;
         cx.notify();
     }
 
@@ -1287,6 +1327,91 @@ impl Render for ProjectView {
                             move |this, cx| this.scaffold_plugin(cx),
                         )),
                 );
+                list = list.child(section("Orchestration plans"));
+                {
+                    let plans = self.orch_rows();
+                    if plans.is_empty() {
+                        list =
+                            list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(
+                                "No orchestration plans yet — try /captain <goal> in a chat.",
+                            ));
+                    }
+                    for plan in plans.iter().rev().take(3) {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .pt(px(6.))
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child(format!("{} — {}", plan.title, plan.goal)),
+                        );
+                        for task in &plan.tasks {
+                            let mut row = div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .child(format!("[{}] {}", task.status.id(), task.title)),
+                                );
+                            if matches!(
+                                task.status,
+                                monocode_core::orchestrate::TaskStatus::Pending
+                                    | monocode_core::orchestrate::TaskStatus::Running
+                            ) {
+                                let plan_id = plan.id.clone();
+                                let task_id = task.id.clone();
+                                row = row.child(action_button(
+                                    format!("project-plan-done-{}", task.id),
+                                    "Done",
+                                    cx,
+                                    move |this, cx| {
+                                        this.mark_plan_task(
+                                            plan_id.clone(),
+                                            task_id.clone(),
+                                            true,
+                                            cx,
+                                        )
+                                    },
+                                ));
+                                let plan_id = plan.id.clone();
+                                let task_id = task.id.clone();
+                                row = row.child(action_button(
+                                    format!("project-plan-fail-{}", task.id),
+                                    "Fail",
+                                    cx,
+                                    move |this, cx| {
+                                        this.mark_plan_task(
+                                            plan_id.clone(),
+                                            task_id.clone(),
+                                            false,
+                                            cx,
+                                        )
+                                    },
+                                ));
+                            }
+                            list = list.child(row);
+                            if let Some(result) = &task.result {
+                                list = list.child(
+                                    div()
+                                        .px(px(12.))
+                                        .text_size(px(11.))
+                                        .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                        .child(format!(
+                                            "result: {}",
+                                            monocode_core::response::limit(result, 160)
+                                        )),
+                                );
+                            }
+                        }
+                    }
+                }
                 list = list.child(section("Plan review (Markdown)"));
                 list = list.child(
                     div()

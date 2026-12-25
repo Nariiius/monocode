@@ -1155,6 +1155,64 @@ impl Shell {
         self.show_app_view(AppView::Notes, window, cx);
     }
 
+    /// `/captain <goal>`: spawn a coordinator session on the sender's
+    /// provider/model, seed it with the orchestration prompt + roster,
+    /// and activate it. The coordinator dispatches via plan_create /
+    /// delegate_task / message_agent from its own turn.
+    pub(super) fn start_captain_session(
+        &mut self,
+        request: crate::conversation::CaptainRequested,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = request.cwd.clone();
+        let kind = monocode_core::provider::Kind::from_id(&request.provider);
+        let settings = monocode_core::agent::Settings {
+            model: request.model.clone(),
+            ..Default::default()
+        };
+        let store = self.store.clone();
+        let goal = request.goal.clone();
+        let goal_for_prompt = goal.clone();
+        let work = cx.background_executor().spawn(async move {
+            let store = locked(&store)?;
+            let mut summary = store.create(kind.id(), &cwd)?;
+            summary.title = format!("Captain · {}", goal.chars().take(48).collect::<String>());
+            store.title(summary.id, &summary.title)?;
+            store.save_agent_settings(summary.id, &settings)?;
+            Ok::<_, String>(summary)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(summary) => {
+                    let id = summary.id;
+                    this.add(summary, cx);
+                    let roster: Vec<(i64, String, String)> = this
+                        .session_summaries
+                        .values()
+                        .filter(|s| s.id != id)
+                        .map(|s| (s.id, s.title.clone(), s.provider.clone()))
+                        .collect();
+                    let prompt = monocode_core::orchestrate::coordinator_prompt(
+                        &goal_for_prompt,
+                        id,
+                        &roster,
+                    );
+                    if let Some(view) = this.sessions.get(&id) {
+                        let view = view.clone();
+                        view.update(cx, |view, cx| view.enqueue_prompt_from_shell(prompt, cx));
+                    }
+                    this.activate_session(id, window, cx);
+                }
+                Err(error) => {
+                    this.error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_app_view(window, cx);
         self.ensure_background_inbox(window, cx);

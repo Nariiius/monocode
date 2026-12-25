@@ -16,6 +16,7 @@ pub(super) enum LocalCommand<'a> {
     Export,
     Delegate(&'a str),
     Review(&'a str),
+    Captain(&'a str),
     SendAt(&'a str),
     SendList,
     SendCancel(&'a str),
@@ -64,6 +65,11 @@ impl Conversation {
         }
         if let Some(args) = monocode_core::composer::consume_command(text, "review") {
             return Some(LocalCommand::Review(args));
+        }
+        if let Some(goal) = monocode_core::composer::consume_command(text, "captain")
+            .or_else(|| monocode_core::composer::consume_command(text, "orchestrate"))
+        {
+            return Some(LocalCommand::Captain(goal));
         }
         if let Some(args) = monocode_core::composer::consume_command(text, "send-at") {
             return Some(LocalCommand::SendAt(args));
@@ -135,6 +141,20 @@ impl Conversation {
                 let args = args.to_owned();
                 if !self.input.read(cx).is_composing() {
                     self.delegate_command(args, true, cx);
+                }
+            }
+            LocalCommand::Captain(goal) => {
+                let goal = goal.trim().to_owned();
+                if goal.is_empty() {
+                    self.status = "Usage: /captain <goal> — starts a coordinator session that plans and dispatches specialist agents".into();
+                    cx.notify();
+                } else {
+                    cx.emit(CaptainRequested {
+                        goal,
+                        provider: self.summary.provider.clone(),
+                        model: self.settings.model.clone(),
+                        cwd: self.execution_cwd().to_string(),
+                    });
                 }
             }
             LocalCommand::SendAt(args) => {
