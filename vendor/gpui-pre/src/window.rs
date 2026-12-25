@@ -3066,6 +3066,14 @@ impl Window {
         self.platform_window.start_window_move()
     }
 
+    /// Move/resize this window to `bounds` (same screen-local space as
+    /// [`Window::bounds`]). Used by floating panels that dock to a screen
+    /// edge, following the frame-setting approach MonoCode borrowed from
+    /// Ghostex's capture windows. No-op where unsupported.
+    pub fn set_window_frame(&self, bounds: Bounds<Pixels>) {
+        self.platform_window.set_window_frame(bounds);
+    }
+
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);

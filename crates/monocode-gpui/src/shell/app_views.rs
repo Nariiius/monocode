@@ -1725,8 +1725,65 @@ impl Shell {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
             return;
         }
-        let size = gpui::size(px(680.), px(600.));
-        let bounds = gpui::Bounds::centered(None, size, cx);
+        // Ghostex placement pattern: restore per-screen saved frame/dock,
+        // else float near the right edge a little below middle.
+        let root = self.mesh_root();
+        let state = monocode_core::float_state::load(&root);
+        let (disp_w, disp_h, disp_key) = match cx.primary_display() {
+            Some(display) => {
+                let size = display.bounds().size;
+                let key = display
+                    .uuid()
+                    .map(|uuid| uuid.to_string())
+                    .unwrap_or_else(|_| format!("{:?}", display.id()));
+                (f32::from(size.width), f32::from(size.height), key)
+            }
+            None => (1920., 1080., "primary".to_string()),
+        };
+        use monocode_core::float_state::{DockEdge, TAB_HEIGHT, TAB_WIDTH};
+        let placement = state.placements.get(&disp_key).copied();
+        let (layout, mut frame) = match placement.and_then(|placement| placement.dock) {
+            Some(edge) => {
+                let x = match edge {
+                    DockEdge::Left => 0.,
+                    DockEdge::Right => disp_w - TAB_WIDTH,
+                };
+                let y = placement
+                    .map(|placement| placement.y)
+                    .unwrap_or(disp_h * 0.5);
+                (
+                    project_float::FloatLayout::Docked(edge),
+                    (x, y, TAB_WIDTH, TAB_HEIGHT),
+                )
+            }
+            None => {
+                let saved = state
+                    .frame
+                    .as_ref()
+                    .filter(|frame| frame.display == disp_key);
+                let frame = match saved {
+                    Some(frame) => (
+                        frame.x,
+                        frame.y,
+                        frame.width.max(340.),
+                        frame.height.max(280.),
+                    ),
+                    None => (disp_w - 680. - 72., (disp_h - 600.) * 0.62, 680., 600.),
+                };
+                (project_float::FloatLayout::Floating, frame)
+            }
+        };
+        let (x, y) = monocode_core::float_state::clamp_origin(
+            (frame.0, frame.1),
+            (frame.2, frame.3),
+            (0., 0., disp_w, disp_h),
+        );
+        frame.0 = x;
+        frame.1 = y;
+        let bounds = gpui::Bounds::new(
+            gpui::point(px(frame.0), px(frame.1)),
+            gpui::size(px(frame.2), px(frame.3)),
+        );
         let opened = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -1775,13 +1832,11 @@ impl Shell {
                 },
             ));
         }
-        self.float_seed(cx);
+        self.float_open_seed(layout, cx);
     }
 
-    fn float_seed(&mut self, cx: &mut Context<Self>) {
-        let project = std::path::PathBuf::from(self.workspace.project.clone());
+    fn float_sessions_snapshot(&self) -> Vec<(i64, String)> {
         let project_str = self.workspace.project.clone();
-        let root = self.mesh_root();
         let mut ranked: Vec<(i64, String, bool)> = self
             .session_summaries
             .values()
@@ -1794,14 +1849,29 @@ impl Shell {
             })
             .collect();
         ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
-        let sessions: Vec<(i64, String)> = ranked
+        ranked
             .into_iter()
             .take(12)
             .map(|(id, title, _)| (id, title))
-            .collect();
+            .collect()
+    }
+
+    fn float_open_seed(&mut self, layout: project_float::FloatLayout, cx: &mut Context<Self>) {
+        let project = std::path::PathBuf::from(self.workspace.project.clone());
+        let root = self.mesh_root();
+        let sessions = self.float_sessions_snapshot();
         if let Some(handle) = &self.project_window {
             let _ = handle.update(cx, |view, _, cx| {
-                view.set_project(project.clone(), root.clone(), sessions.clone(), cx)
+                view.set_project(project.clone(), root.clone(), sessions.clone(), layout, cx)
+            });
+        }
+    }
+
+    fn float_seed(&mut self, cx: &mut Context<Self>) {
+        let sessions = self.float_sessions_snapshot();
+        if let Some(handle) = &self.project_window {
+            let _ = handle.update(cx, |view, _, cx| {
+                view.refresh_sessions(sessions.clone(), cx)
             });
         }
     }

@@ -1,10 +1,19 @@
-//! Project floating window: one project's tasks (beads, TODO cards,
-//! Captain-plan tasks) in a floating panel. Select a task, then either
-//! delegate it to a fresh worker (own worktree workspace) or assign it
-//! to a session. Per-project: everything here is scoped to one cwd.
+//! Project floating window (Ghostex floating-window pattern borrowed):
+//! a per-project task panel that floats anywhere, docks to a screen
+//! edge as a thin tab when dropped near it (snap range 28px, tab 24px),
+//! expands on hover (and collapses 350ms after the pointer leaves),
+//! and remembers its place per screen in `project-float.json`.
+//! Drag the header to move it; drop near an edge to dock.
 use super::*;
-use gpui::EventEmitter;
+use gpui::{EventEmitter, MouseButton, MouseDownEvent, MouseMoveEvent};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatLayout {
+    Floating,
+    Docked(monocode_core::float_state::DockEdge),
+    DockedOpen(monocode_core::float_state::DockEdge),
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum TaskRef {
@@ -30,12 +39,26 @@ pub(crate) enum Event {
     MarkDone(FloatTask),
 }
 
+const FULL_W: f32 = 680.;
+const FULL_H: f32 = 600.;
+
+struct Drag {
+    start_pos: gpui::Point<gpui::Pixels>,
+    start_origin: gpui::Point<gpui::Pixels>,
+    rel_offset: gpui::Point<gpui::Pixels>,
+    moved: bool,
+}
+
 pub(crate) struct ProjectFloat {
     project: PathBuf,
     plans_root: PathBuf,
     tasks: Vec<FloatTask>,
     sessions: Vec<(i64, String)>,
     selected: Option<usize>,
+    layout: FloatLayout,
+    drag: Option<Drag>,
+    hovered: bool,
+    hover_generation: u64,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -169,6 +192,10 @@ impl ProjectFloat {
             tasks: Vec::new(),
             sessions: Vec::new(),
             selected: None,
+            layout: FloatLayout::Floating,
+            drag: None,
+            hovered: false,
+            hover_generation: 0,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         }
@@ -179,10 +206,20 @@ impl ProjectFloat {
         project: PathBuf,
         plans_root: PathBuf,
         sessions: Vec<(i64, String)>,
+        layout: FloatLayout,
         cx: &mut Context<Self>,
     ) {
         self.project = project;
         self.plans_root = plans_root;
+        self.layout = layout;
+        self.refresh_sessions(sessions, cx);
+    }
+
+    pub(crate) fn refresh_sessions(
+        &mut self,
+        sessions: Vec<(i64, String)>,
+        cx: &mut Context<Self>,
+    ) {
         self.sessions = sessions;
         self.reload(cx);
     }
@@ -198,6 +235,225 @@ impl ProjectFloat {
     fn selected_task(&self) -> Option<FloatTask> {
         self.selected.and_then(|ix| self.tasks.get(ix)).cloned()
     }
+
+    fn display_key(&self, window: &Window, cx: &App) -> String {
+        match window.display(cx) {
+            Some(display) => display
+                .uuid()
+                .map(|uuid| uuid.to_string())
+                .unwrap_or_else(|_| format!("{:?}", display.id())),
+            None => "primary".to_string(),
+        }
+    }
+
+    fn display_size(&self, window: &Window, cx: &App) -> (f32, f32) {
+        match window.display(cx) {
+            Some(display) => {
+                let size = display.bounds().size;
+                (f32::from(size.width), f32::from(size.height))
+            }
+            None => (1920., 1080.),
+        }
+    }
+
+    fn persist(
+        &self,
+        window: &Window,
+        cx: &App,
+        dock: Option<monocode_core::float_state::DockEdge>,
+    ) {
+        if self.plans_root.as_os_str().is_empty() {
+            return;
+        }
+        let key = self.display_key(window, cx);
+        let bounds = window.bounds();
+        let mut state = monocode_core::float_state::load(&self.plans_root);
+        state.display = Some(key.clone());
+        state.placements.insert(
+            key.clone(),
+            monocode_core::float_state::SavedPlacement {
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                dock,
+            },
+        );
+        if dock.is_none() {
+            state.frame = Some(monocode_core::float_state::SavedWindowFrame {
+                display: key,
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+            });
+        }
+        let _ = monocode_core::float_state::save(&self.plans_root, &state);
+    }
+
+    fn frame_for(
+        &self,
+        window: &Window,
+        cx: &App,
+        layout: FloatLayout,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        use monocode_core::float_state::{DockEdge, TAB_HEIGHT, TAB_WIDTH};
+        let current = window.bounds();
+        let (disp_w, disp_h) = self.display_size(window, cx);
+        let cur_x = f32::from(current.origin.x);
+        let cur_y = f32::from(current.origin.y);
+        let cur_h = f32::from(current.size.height);
+        let center_y = cur_y + cur_h / 2.;
+        let (x, y, w, h) = match layout {
+            FloatLayout::Docked(edge) => {
+                let x = match edge {
+                    DockEdge::Left => 0.,
+                    DockEdge::Right => disp_w - TAB_WIDTH,
+                };
+                (x, center_y - TAB_HEIGHT / 2., TAB_WIDTH, TAB_HEIGHT)
+            }
+            FloatLayout::DockedOpen(edge) => {
+                let x = match edge {
+                    DockEdge::Left => 0.,
+                    DockEdge::Right => disp_w - FULL_W,
+                };
+                (x, center_y - FULL_H / 2., FULL_W, FULL_H)
+            }
+            FloatLayout::Floating => (cur_x, cur_y, f32::from(current.size.width), cur_h),
+        };
+        let (x, y) =
+            monocode_core::float_state::clamp_origin((x, y), (w, h), (0., 0., disp_w, disp_h));
+        gpui::Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(w), px(h)))
+    }
+
+    fn apply_layout(&mut self, window: &mut Window, cx: &mut Context<Self>, layout: FloatLayout) {
+        self.layout = layout;
+        let frame = self.frame_for(window, cx, layout);
+        let resized = window.bounds().size != frame.size;
+        window.set_window_frame(frame);
+        if resized {
+            window.bounds_changed(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_drag_start(&mut self, event: &MouseDownEvent, window: &Window) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let origin = window.bounds().origin;
+        self.drag = Some(Drag {
+            start_pos: event.position,
+            start_origin: origin,
+            rel_offset: gpui::point(event.position.x - origin.x, event.position.y - origin.y),
+            moved: false,
+        });
+        self.hover_generation += 1;
+    }
+
+    fn on_drag_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        let delta_x = f32::from(event.position.x - drag.start_pos.x);
+        let delta_y = f32::from(event.position.y - drag.start_pos.y);
+        if !drag.moved && delta_x.abs() < 3. && delta_y.abs() < 3. {
+            return;
+        }
+        let was_docked = matches!(
+            self.layout,
+            FloatLayout::Docked(_) | FloatLayout::DockedOpen(_)
+        );
+        drag.moved = true;
+        if was_docked {
+            // Undock into a full floating panel, cursor keeping its grip spot.
+            self.layout = FloatLayout::Floating;
+            let origin = gpui::point(
+                event.position.x - drag.rel_offset.x,
+                event.position.y - drag.rel_offset.y,
+            );
+            let frame = gpui::Bounds::new(origin, gpui::size(px(FULL_W), px(FULL_H)));
+            window.set_window_frame(frame);
+            window.bounds_changed(cx);
+            drag.start_origin = origin;
+            drag.start_pos = event.position;
+            cx.notify();
+            return;
+        }
+        let origin = gpui::point(
+            drag.start_origin.x + px(delta_x),
+            drag.start_origin.y + px(delta_y),
+        );
+        let size = window.bounds().size;
+        window.set_window_frame(gpui::Bounds::new(origin, size));
+    }
+
+    fn on_drag_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else { return };
+        if !drag.moved {
+            return;
+        }
+        let bounds = window.bounds();
+        let (disp_w, disp_h) = self.display_size(window, cx);
+        let edge = monocode_core::float_state::dock_edge_for(
+            disp_w,
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+        );
+        match edge {
+            Some(edge) => {
+                self.apply_layout(window, cx, FloatLayout::Docked(edge));
+                self.persist(window, cx, Some(edge));
+            }
+            None => {
+                self.layout = FloatLayout::Floating;
+                let (x, y) = monocode_core::float_state::clamp_origin(
+                    (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                    (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                    (0., 0., disp_w, disp_h),
+                );
+                if x != f32::from(bounds.origin.x) || y != f32::from(bounds.origin.y) {
+                    window.set_window_frame(gpui::Bounds::new(
+                        gpui::point(px(x), px(y)),
+                        bounds.size,
+                    ));
+                }
+                self.persist(window, cx, None);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_hover(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.hovered = hovered;
+        self.hover_generation += 1;
+        if hovered {
+            if let FloatLayout::Docked(edge) = self.layout {
+                self.apply_layout(window, cx, FloatLayout::DockedOpen(edge));
+            }
+            return;
+        }
+        // Collapse back to the tab after a short grace (Ghostex: 350ms).
+        let generation = self.hover_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    monocode_core::float_state::DOCK_CLOSE_DELAY_MS,
+                ))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.hover_generation == generation && !this.hovered && this.drag.is_none() {
+                    if let FloatLayout::DockedOpen(edge) = this.layout {
+                        this.apply_layout(window, cx, FloatLayout::Docked(edge));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 impl EventEmitter<Event> for ProjectFloat {}
@@ -209,6 +465,69 @@ impl Focusable for ProjectFloat {
 
 impl Render for ProjectFloat {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Docked tab: thin rail at the screen edge.
+        if let FloatLayout::Docked(edge) = self.layout {
+            use monocode_core::float_state::DockEdge;
+            let initial = self
+                .project
+                .file_name()
+                .map(|name| {
+                    name.to_string_lossy()
+                        .chars()
+                        .next()
+                        .unwrap_or('P')
+                        .to_ascii_uppercase()
+                })
+                .unwrap_or('P');
+            let open_count = self.tasks.len();
+            let chevron = match edge {
+                DockEdge::Left => "›",
+                DockEdge::Right => "‹",
+            };
+            return div()
+                .id("project-float-tab")
+                .key_context("ProjectFloat")
+                .track_focus(&self.focus)
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .pt(px(10.))
+                .bg(background_base())
+                .text_color(content(0.85))
+                .border_color(content(0.15))
+                .when(edge == DockEdge::Left, |div| div.border_r_1())
+                .when(edge == DockEdge::Right, |div| div.border_l_1())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event, window, _cx| this.on_drag_start(event, window)),
+                )
+                .on_mouse_move(
+                    cx.listener(|this, event, window, cx| this.on_drag_move(event, window, cx)),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.on_drag_end(window, cx)),
+                )
+                .on_hover(
+                    cx.listener(|this, hovered, window, cx| this.on_hover(*hovered, window, cx)),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(initial.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(content(0.6))
+                        .child(open_count.to_string()),
+                )
+                .child(div().text_size(px(14.)).child(chevron))
+                .into_any_element();
+        }
         let project_name = self
             .project
             .file_name()
@@ -223,38 +542,51 @@ impl Render for ProjectFloat {
             .flex()
             .flex_col()
             .bg(background_base())
-            .text_color(content(0.85));
-        ui = ui.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px(px(12.))
-                .py(px(10.))
-                .border_b_1()
-                .border_color(content(0.08))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(format!("Project · {project_name}")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(content(0.5))
-                        .child(self.project.display().to_string()),
-                )
-                .child(mini_button(
-                    cx,
-                    "project-float-close".to_string(),
-                    "Close".to_string(),
-                    |_this, cx| cx.emit(Event::Close),
-                )),
-        );
+            .text_color(content(0.85))
+            .on_mouse_move(
+                cx.listener(|this, event, window, cx| this.on_drag_move(event, window, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.on_drag_end(window, cx)),
+            )
+            .on_hover(cx.listener(|this, hovered, window, cx| this.on_hover(*hovered, window, cx)));
+        // Draggable header (Ghostex-style press-and-drag from the header).
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(content(0.08))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, window, _cx| this.on_drag_start(event, window)),
+            );
+        header = header
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(format!("Project · {project_name}")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(content(0.5))
+                    .child(self.project.display().to_string()),
+            )
+            .child(mini_button(
+                cx,
+                "project-float-close".to_string(),
+                "Close".to_string(),
+                |_this, cx| cx.emit(Event::Close),
+            ));
+        ui = ui.child(header);
         let mut body = div()
             .id("project-float-scroll")
             .flex_1()

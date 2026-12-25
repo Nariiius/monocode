@@ -1197,6 +1197,31 @@ impl MacWindowState {
         }
     }
 
+    fn set_window_frame(&self, bounds: Bounds<Pixels>) {
+        unsafe {
+            let screen = NSWindow::screen(self.native_window);
+            if screen == nil {
+                return;
+            }
+            let screen_frame = NSScreen::frame(screen);
+            // Inverse of bounds(): GPUI coords are screen-local with a
+            // top-left origin; NSWindow frames are global, bottom-left.
+            let rect = NSRect::new(
+                NSPoint::new(
+                    screen_frame.origin.x + bounds.origin.x.as_f32() as f64,
+                    screen_frame.origin.y + screen_frame.size.height
+                        - bounds.origin.y.as_f32() as f64
+                        - bounds.size.height.as_f32() as f64,
+                ),
+                NSSize::new(
+                    bounds.size.width.as_f32() as f64,
+                    bounds.size.height.as_f32() as f64,
+                ),
+            );
+            let () = msg_send![self.native_window, setFrame: rect display: YES];
+        }
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         let mut window_frame = unsafe { NSWindow::frame(self.native_window) };
         let screen = unsafe { NSWindow::screen(self.native_window) };
@@ -1787,6 +1812,10 @@ impl PlatformWindow for MacWindow {
 
     fn window_bounds(&self) -> WindowBounds {
         self.0.as_ref().lock().window_bounds()
+    }
+
+    fn set_window_frame(&self, bounds: Bounds<Pixels>) {
+        self.0.as_ref().lock().set_window_frame(bounds);
     }
 
     fn is_maximized(&self) -> bool {

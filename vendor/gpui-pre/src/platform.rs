@@ -1323,6 +1323,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn request_decorations(&self, _decorations: WindowDecorations) {}
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
+    /// Move/resize the native window to `bounds` in the same screen-local
+    /// space [`PlatformWindow::bounds`] returns. Default: unsupported.
+    fn set_window_frame(&self, _bounds: Bounds<Pixels>) {}
     fn can_start_external_drag(&self) -> bool {
         false
     }
