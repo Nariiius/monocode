@@ -174,6 +174,8 @@ pub fn lens_output(command: &str, output: &str) -> LensReport {
     };
     let mut urls_seen: BTreeSet<String> = BTreeSet::new();
     let mut git_changes = 0usize;
+    let mut kubectl_status_col: Option<usize> = None;
+    let mut docker_table = false;
 
     let push = |report: &mut LensReport, entry: LensEntry| {
         if report.entries.len() < MAX_ENTRIES {
@@ -271,6 +273,64 @@ pub fn lens_output(command: &str, output: &str) -> LensReport {
             continue;
         }
 
+        // kubectl tables (`kubectl get pods|nodes|svc`): header carries
+        // the STATUS column position; bad statuses become findings.
+        if trimmed.starts_with("NAME") && trimmed.contains("STATUS") {
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            kubectl_status_col = cols.iter().position(|col| *col == "STATUS");
+            continue;
+        }
+        if let Some(status_col) = kubectl_status_col {
+            match parse_kubectl_row(trimmed, status_col) {
+                Some(Some(entry)) => {
+                    if entry.kind == LensKind::Error {
+                        report.errors += 1;
+                    } else {
+                        report.warnings += 1;
+                    }
+                    push(&mut report, entry);
+                    continue;
+                }
+                Some(None) => continue, // healthy row; table continues
+                None => kubectl_status_col = None, // table ended; fall through
+            }
+        }
+
+        // docker ps tables: STATUS is found by scanning for its keywords
+        // (COMMAND contains spaces, so fixed columns do not work).
+        if trimmed.starts_with("CONTAINER ID") {
+            docker_table = true;
+            continue;
+        }
+        if docker_table {
+            match parse_docker_row(trimmed) {
+                Some(Some(entry)) => {
+                    if entry.kind == LensKind::Error {
+                        report.errors += 1;
+                    } else {
+                        report.warnings += 1;
+                    }
+                    push(&mut report, entry);
+                    continue;
+                }
+                Some(None) => continue, // running row; table continues
+                None => docker_table = false,
+            }
+        }
+
+        // terraform plan summary: `Plan: 3 to add, 1 to change, 0 to destroy.`
+        if trimmed.starts_with("Plan:") && trimmed.contains("to add") {
+            push(
+                &mut report,
+                LensEntry {
+                    kind: LensKind::Summary,
+                    text: trimmed.trim_start_matches("Plan:").trim().to_string(),
+                    target: None,
+                },
+            );
+            continue;
+        }
+
         // git status --porcelain lines.
         if let Some((word, path)) = is_git_porcelain(line) {
             git_changes += 1;
@@ -320,6 +380,65 @@ pub fn lens_output(command: &str, output: &str) -> LensReport {
     report
 }
 
+/// Outer None: not a table row (table ended). Inner None: healthy row.
+fn parse_kubectl_row(line: &str, status_col: usize) -> Option<Option<LensEntry>> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let status = fields.get(status_col)?;
+    let name = fields.first()?;
+    let kind = match *status {
+        "CrashLoopBackOff" | "Error" | "ImagePullBackOff" | "ErrImagePull" | "Failed"
+        | "Unknown" | "NotReady" | "Evicted" => LensKind::Error,
+        "Pending" => LensKind::Warning,
+        _ => return Some(None),
+    };
+    Some(Some(LensEntry {
+        kind,
+        text: format!("{name}: {status}"),
+        target: None,
+    }))
+}
+
+/// Outer None: not a table row. Inner None: running container.
+fn parse_docker_row(line: &str) -> Option<Option<LensEntry>> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() < 3 {
+        return None;
+    }
+    let name = *fields.last()?;
+    let status_at = fields.iter().position(|f| {
+        matches!(
+            *f,
+            "Up" | "Exited" | "Created" | "Restarting" | "Paused" | "Dead"
+        )
+    })?;
+    let status_word = fields[status_at];
+    if status_word == "Up" {
+        return Some(None);
+    }
+    let detail = if status_word == "Exited" {
+        match fields.get(status_at + 1) {
+            Some(paren) if paren.starts_with('(') => format!("exited {paren}"),
+            _ => "exited".to_string(),
+        }
+    } else {
+        status_word.to_lowercase()
+    };
+    let kind = if status_word == "Exited"
+        && fields
+            .get(status_at + 1)
+            .is_some_and(|p| !p.contains("(0)"))
+    {
+        LensKind::Error
+    } else {
+        LensKind::Warning
+    };
+    Some(Some(LensEntry {
+        kind,
+        text: format!("container {name}: {detail}"),
+        target: None,
+    }))
+}
+
 fn add_counts(report: &mut LensReport, line: &str) {
     if let Some(passed) = parse_count(line, "passed") {
         report.tests_passed = Some(report.tests_passed.unwrap_or(0) + passed);
@@ -356,6 +475,14 @@ fn headline(command: &str, report: &LensReport, git_changes: usize) -> String {
             ));
         }
         return format!("{name}: {}", parts.join(", "));
+    }
+    if let Some(plan) = report
+        .entries
+        .iter()
+        .find(|entry| entry.kind == LensKind::Summary)
+        .map(|entry| entry.text.as_str())
+    {
+        return format!("{name}: {plan}");
     }
     if git_changes > 0 {
         return format!("{name}: {git_changes} changed file{}", plural(git_changes));
@@ -508,6 +635,46 @@ mod tests {
         assert!(report.truncated);
         assert_eq!(report.lines_scanned, MAX_LINES);
         assert_eq!(report.entries.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn kubectl_bad_pod_statuses_become_errors() {
+        let output = "NAME            READY   STATUS             RESTARTS   AGE\nweb-7d9c       1/1     Running            0          2d\napi-55f          0/1     CrashLoopBackOff   4          3m\njob-x            0/1     Pending            0          12s\n";
+        let report = lens_output("kubectl get pods", output);
+        assert_eq!(report.errors, 1, "{report:?}");
+        assert_eq!(report.warnings, 1, "{report:?}");
+        assert!(report
+            .entries
+            .iter()
+            .any(|e| e.text == "api-55f: CrashLoopBackOff"));
+        assert!(report.entries.iter().any(|e| e.text == "job-x: Pending"));
+    }
+
+    #[test]
+    fn docker_exited_containers_are_findings() {
+        let output = "CONTAINER ID   IMAGE          COMMAND       CREATED        STATUS          PORTS     NAMES\nabc123         nginx          \"nginx\"       2 hours ago    Up 2 hours      80/tcp    web\ndead42         redis          \"redis-server\" 2 hours ago    Exited (1) 1h ago             cache\nold7           busybox        \"sleep 1\"     3 days ago     Exited (0) 2 days ago         once\n";
+        let report = lens_output("docker ps -a", output);
+        assert_eq!(report.errors, 1, "{report:?}");
+        assert_eq!(report.warnings, 1, "{report:?}");
+        assert!(report
+            .entries
+            .iter()
+            .any(|e| e.text == "container cache: exited (1)"));
+        assert!(report
+            .entries
+            .iter()
+            .any(|e| e.text == "container once: exited (0)"));
+    }
+
+    #[test]
+    fn terraform_plan_summary_drives_headline() {
+        let output = "Terraform will perform the following actions:\n\nPlan: 3 to add, 1 to change, 0 to destroy.\n";
+        let report = lens_output("terraform plan", output);
+        assert_eq!(
+            report.headline,
+            "terraform plan: 3 to add, 1 to change, 0 to destroy."
+        );
+        assert!(report.entries.iter().any(|e| e.kind == LensKind::Summary));
     }
 
     #[test]
