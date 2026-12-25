@@ -1080,7 +1080,7 @@ impl Completion {
             self.active =
                 (self.active as isize + delta).rem_euclid(self.choices.len() as isize) as usize;
             self.scroll
-                .scroll_to_item(self.active, ScrollStrategy::Nearest);
+                .scroll_to_item(self.active / 2, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
@@ -1163,70 +1163,108 @@ impl Completion {
         window.focus(&self.input.focus_handle(cx), cx);
         cx.notify();
     }
-    fn choice_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// One completion as a small outline card (theme: hairline border,
+    /// soft fill, accent border when active). Cards render two-abreast
+    /// via `choice_pair_row` so the popup reads as a grid, not a list.
+    fn choice_card(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let choice = &self.choices[ix];
         let (icon_path, icon_color) = choice.icon();
+        let selected = ix == self.active;
+        let border = if selected {
+            gpui::Hsla {
+                a: 0.55,
+                ..accent_color()
+            }
+        } else {
+            content(0.08)
+        };
         div()
             .id(("completion-row", ix))
             .debug_selector(move || format!("completion-row-{ix}"))
             .role(Role::ListItem)
             .aria_label(choice.label.clone())
-            .px_3()
-            .py_1p5()
-            .line_height(px(16.))
-            .rounded_md()
+            .aria_selected(selected)
+            .flex_1()
+            .min_w_0()
+            .h(px(64.))
             .flex()
-            .items_center()
-            .gap_2()
-            .bg(if ix == self.active {
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(if selected {
                 content(0.1)
             } else {
-                content(0.)
+                content(0.04)
             })
+            .cursor_pointer()
             .hover(|s| s.bg(content(0.08)))
             .child(
                 div()
-                    .size(px(30.))
-                    .flex_shrink_0()
-                    .rounded(px(6.))
-                    .bg(content(0.05))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .child(if choice.file {
-                        crate::file_icons::file_type_icon(
-                            &choice.label,
-                            choice.detail.ends_with('/'),
-                            false,
-                            16.,
-                        )
-                    } else {
-                        icon(icon_path, 16.)
-                            .text_color(icon_color)
-                            .into_any_element()
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
+                    .gap_2()
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .truncate()
-                            .child(choice.label.clone()),
+                            .size(px(28.))
+                            .flex_shrink_0()
+                            .rounded(px(6.))
+                            .bg(content(0.05))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if choice.file {
+                                crate::file_icons::file_type_icon(
+                                    &choice.label,
+                                    choice.detail.ends_with('/'),
+                                    false,
+                                    15.,
+                                )
+                            } else {
+                                icon(icon_path, 15.)
+                                    .text_color(icon_color)
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(content(0.45))
+                            .flex_1()
+                            .min_w_0()
                             .truncate()
-                            .child(choice.detail.clone()),
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(choice.label.clone()),
                     ),
             )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(content(0.5))
+                    .child(choice.detail.clone()),
+            )
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
             .into_any_element()
+    }
+
+    /// One grid row: two cards side by side (second slot is a spacer on
+    /// odd counts). Uniform-list rows stay virtualized; keyboard order
+    /// remains the flat choice order (`step` scrolls to `active / 2`).
+    fn choice_pair_row(&self, pair_ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let left = pair_ix * 2;
+        let mut row = div().flex().gap_2().px_1().py_1().w_full();
+        row = row.child(self.choice_card(left, cx));
+        if left + 1 < self.choices.len() {
+            row = row.child(self.choice_card(left + 1, cx));
+        } else {
+            row = row.child(div().flex_1());
+        }
+        row.into_any_element()
     }
 }
 impl Render for Completion {
@@ -1351,10 +1389,12 @@ impl Render for Completion {
                                 d.child(
                                     uniform_list(
                                         "composer-completion-rows",
-                                        self.choices.len(),
+                                        self.choices.len().div_ceil(2),
                                         move |range, _, cx| {
                                             entity.update(cx, |this, cx| {
-                                                range.map(|ix| this.choice_row(ix, cx)).collect()
+                                                range
+                                                    .map(|ix| this.choice_pair_row(ix, cx))
+                                                    .collect()
                                             })
                                         },
                                     )
@@ -1661,11 +1701,11 @@ mod tests {
                         "/visualize",
                         "/export",
                         "/delegate",
-                        "/captain",
+                        "/review",
                         "/add-tasks",
                         "/promote-queue",
                         "/add-agent",
-                        "/review",
+                        "/captain",
                         "/send-at",
                         "/send-list",
                         "/send-cancel",
