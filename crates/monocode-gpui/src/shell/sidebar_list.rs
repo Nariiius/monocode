@@ -709,138 +709,144 @@ impl Shell {
                         ),
                 )
             })
-            .children(
-                [
-                    ("New", "square-plus"),
-                    ("Issues", "circle-dot"),
-                    ("Notes", "note"),
-                    ("Automations", "zap"),
-                    ("Needs You", "alert-circle"),
-                    ("Graphify", "network"),
-                    ("Project", "hammer"),
-                    ("Kanban", "dashboard"),
-                    ("Task Board", "square-kanban"),
-                    ("Annotate", "pen-line"),
-                    ("System Monitor", "gauge"),
-                ]
-                .into_iter()
-                .filter(|(label, _)| match *label {
-                    // Only the Focused layout lists New here.
-                    "New" => focused,
-                    "Notes" => {
-                        self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
-                    }
-                    "Automations" => self.workspace.sidebar_automations_visible,
-                    "Issues" => self.workspace.sidebar_inbox_visible,
-                    _ => true,
-                })
-                .map(|(label, glyph)| {
-                    let glyph = if self.workspace.classic_layout && label == "Notes" {
-                        "file"
-                    } else {
-                        glyph
-                    };
-                    let selected = if label == "New" {
-                        blank_session
-                    } else {
-                        self.app_view_label() == Some(label)
-                    };
-                    let unread = label == "Issues"
-                        && self
-                            .inbox
-                            .as_ref()
-                            .is_some_and(|inbox| inbox.read(cx).unread_count() > 0);
-                    div()
-                        .id(label)
-                        .debug_selector(move || format!("sidebar-navigation-{label}"))
-                        .role(Role::Button)
-                        .aria_label(if unread { "Issues, new items" } else { label })
-                        .aria_selected(selected)
-                        .cursor_pointer()
-                        .group("rail-action")
-                        .h(px(32.))
-                        .px_2()
-                        .rounded_md()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(content(if selected || self.sidebar_hover == Some(label) {
-                            1.
+            .child(
+                div().flex().flex_wrap().gap(px(4.)).children(
+                    [
+                        ("New", "square-plus"),
+                        ("Issues", "circle-dot"),
+                        ("Notes", "note"),
+                        ("Automations", "zap"),
+                        ("Needs You", "alert-circle"),
+                        ("Graphify", "network"),
+                        ("Project", "hammer"),
+                        ("Kanban", "dashboard"),
+                        ("Task Board", "square-kanban"),
+                        ("Annotate", "pen-line"),
+                        ("System Monitor", "gauge"),
+                    ]
+                    .into_iter()
+                    .filter(|(label, _)| match *label {
+                        // Only the Focused layout lists New here.
+                        "New" => focused,
+                        "Notes" => {
+                            self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
+                        }
+                        "Automations" => self.workspace.sidebar_automations_visible,
+                        "Issues" => self.workspace.sidebar_inbox_visible,
+                        _ => true,
+                    })
+                    .map(|(label, glyph)| {
+                        let glyph = if self.workspace.classic_layout && label == "Notes" {
+                            "file"
                         } else {
-                            0.5
-                        }))
-                        .when(selected, |d| d.bg(content(0.1)))
-                        .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-                        .child(icon(glyph, 16.).text_color(content(if selected {
-                            0.7
+                            glyph
+                        };
+                        let selected = if label == "New" {
+                            blank_session
                         } else {
-                            0.35
-                        })))
-                        .child(div().flex_1().child(label))
-                        .when_some(
-                            match label {
-                                "New" => Some(format!("{MOD}T").into_any_element()),
-                                "Notes" => self
-                                    .note_count
-                                    .map(|count| count.to_string().into_any_element()),
-                                "Issues" if unread => Some(
-                                    div()
-                                        .flex_shrink_0()
-                                        .size(px(if self.workspace.classic_layout {
-                                            8.
-                                        } else {
-                                            6.
-                                        }))
-                                        .rounded_full()
-                                        .bg(accent_color())
-                                        .into_any_element(),
-                                ),
-                                _ => None,
-                            },
-                            // One column for hints, counts and the unread dot,
-                            // centred under the section buttons' icons below.
-                            |row, trailing| {
-                                row.child(
-                                    div()
-                                        .debug_selector(move || {
-                                            format!("sidebar-navigation-trailing-{label}")
-                                        })
-                                        .w(px(TRAILING_SLOT))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_center()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(content(0.35))
-                                        .child(trailing),
-                                )
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| match label {
-                            "New" => this.new_chat(cx),
-                            "Issues" => this.open_inbox(window, cx),
-                            "Kanban" => this.open_kanban(window, cx),
-                            "Task Board" => this.open_task_board(window, cx),
-                            "Annotate" => this.open_annotate(window, cx),
-                            "System Monitor" => this.open_monitor(window, cx),
-                            "Notes" => this.open_notes(window, cx),
-                            "Automations" => this.open_automations(window, cx),
-                            "Needs You" => this.open_attention(window, cx),
-                            "Graphify" => this.open_graphify(window, cx),
-                            "Project" => this.open_project_float(window, cx),
-                            _ => (),
-                        }))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.sidebar_hover = Some(label);
-                            } else if this.sidebar_hover == Some(label) {
-                                this.sidebar_hover = None;
-                            }
-                            this.notify_navigation(cx);
-                        }))
-                }),
+                            self.app_view_label() == Some(label)
+                        };
+                        let unread = label == "Issues"
+                            && self
+                                .inbox
+                                .as_ref()
+                                .is_some_and(|inbox| inbox.read(cx).unread_count() > 0);
+                        div()
+                            .id(label)
+                            .debug_selector(move || format!("sidebar-navigation-{label}"))
+                            .role(Role::Button)
+                            .aria_label(if unread { "Issues, new items" } else { label })
+                            .aria_selected(selected)
+                            .cursor_pointer()
+                            .group("rail-action")
+                            .h(px(32.))
+                            .when(label == "New", |d| d.w_full())
+                            .when(label != "New", |d| {
+                                d.flex_basis(px(0.)).flex_grow(1.).min_w(px(108.))
+                            })
+                            .px_2()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(content(if selected || self.sidebar_hover == Some(label) {
+                                1.
+                            } else {
+                                0.5
+                            }))
+                            .when(selected, |d| d.bg(content(0.1)))
+                            .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
+                            .child(icon(glyph, 16.).text_color(content(if selected {
+                                0.7
+                            } else {
+                                0.35
+                            })))
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .when_some(
+                                match label {
+                                    "New" => Some(format!("{MOD}T").into_any_element()),
+                                    "Notes" => self
+                                        .note_count
+                                        .map(|count| count.to_string().into_any_element()),
+                                    "Issues" if unread => Some(
+                                        div()
+                                            .flex_shrink_0()
+                                            .size(px(if self.workspace.classic_layout {
+                                                8.
+                                            } else {
+                                                6.
+                                            }))
+                                            .rounded_full()
+                                            .bg(accent_color())
+                                            .into_any_element(),
+                                    ),
+                                    _ => None,
+                                },
+                                // One column for hints, counts and the unread dot,
+                                // centred under the section buttons' icons below.
+                                |row, trailing| {
+                                    row.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("sidebar-navigation-trailing-{label}")
+                                            })
+                                            .w(px(TRAILING_SLOT))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(content(0.35))
+                                            .child(trailing),
+                                    )
+                                },
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| match label {
+                                "New" => this.new_chat(cx),
+                                "Issues" => this.open_inbox(window, cx),
+                                "Kanban" => this.open_kanban(window, cx),
+                                "Task Board" => this.open_task_board(window, cx),
+                                "Annotate" => this.open_annotate(window, cx),
+                                "System Monitor" => this.open_monitor(window, cx),
+                                "Notes" => this.open_notes(window, cx),
+                                "Automations" => this.open_automations(window, cx),
+                                "Needs You" => this.open_attention(window, cx),
+                                "Graphify" => this.open_graphify(window, cx),
+                                "Project" => this.open_project_float(window, cx),
+                                _ => (),
+                            }))
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                if *hovered {
+                                    this.sidebar_hover = Some(label);
+                                } else if this.sidebar_hover == Some(label) {
+                                    this.sidebar_hover = None;
+                                }
+                                this.notify_navigation(cx);
+                            }))
+                    }),
+                ),
             )
             .into_any()
     }
