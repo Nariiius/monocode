@@ -126,6 +126,7 @@ impl ResourceMonitor {
             usage: resources::Usage {
                 cpu_percent: Some(97.),
                 memory_pressure: Some(4),
+                disk_free_bytes: None,
             },
             stall_share: 0.,
         };
@@ -829,6 +830,7 @@ mod tests {
                     usage: Usage {
                         cpu_percent: Some(97.),
                         memory_pressure: Some(4),
+                        disk_free_bytes: None,
                     },
                     stall_share: 0.,
                 };

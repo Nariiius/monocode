@@ -14,7 +14,12 @@ unsafe extern "C" {
 pub struct Usage {
     pub cpu_percent: Option<f64>,
     pub memory_pressure: Option<u32>,
+    pub disk_free_bytes: Option<u64>,
 }
+
+/// Free disk below this counts as disk pressure (Ghostex computer-load
+/// threshold).
+pub const LOW_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
@@ -28,6 +33,7 @@ pub enum Reason {
     Cpu,
     Memory,
     Stalls,
+    Disk,
 }
 impl Reason {
     pub fn label(self) -> &'static str {
@@ -35,8 +41,25 @@ impl Reason {
             Reason::Cpu => "High CPU usage",
             Reason::Memory => "Low available memory",
             Reason::Stalls => "Slow response",
+            Reason::Disk => "Low free disk space",
         }
     }
+}
+
+/// Free bytes on the filesystem containing `path` (unix statvfs).
+#[cfg(unix)]
+pub fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_bsize as u64))
+}
+
+#[cfg(not(unix))]
+pub fn free_disk_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,6 +68,7 @@ pub struct Pressure {
     high: u32,
     low: u32,
     last_notice: Option<Instant>,
+    active_since: Option<Instant>,
     pub reasons: Vec<Reason>,
 }
 impl Pressure {
@@ -52,15 +76,20 @@ impl Pressure {
     pub fn sample(&mut self, sample: Sample, now: Instant) {
         let cpu = sample.usage.cpu_percent.unwrap_or(0.);
         let memory = sample.usage.memory_pressure.unwrap_or(0);
+        let disk_low = sample
+            .usage
+            .disk_free_bytes
+            .is_some_and(|free| free < LOW_DISK_BYTES);
         let reasons: Vec<_> = [
             (cpu >= 85.).then_some(Reason::Cpu),
             (memory >= 2).then_some(Reason::Memory),
             (sample.stall_share >= 0.1).then_some(Reason::Stalls),
+            disk_low.then_some(Reason::Disk),
         ]
         .into_iter()
         .flatten()
         .collect();
-        let healthy = cpu < 65. && memory < 2 && sample.stall_share < 0.03;
+        let healthy = cpu < 65. && memory < 2 && sample.stall_share < 0.03 && !disk_low;
         self.high = if reasons.is_empty() { 0 } else { self.high + 1 };
         self.low = if healthy { self.low + 1 } else { 0 };
         let cooled = self
@@ -68,16 +97,28 @@ impl Pressure {
             .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60));
         if !self.active && self.high >= 3 && cooled {
             self.active = true;
+            self.active_since = Some(now);
             self.last_notice = Some(now);
             self.reasons = reasons;
         } else if self.active && self.low >= 6 {
             self.active = false;
+            self.active_since = None;
             self.high = 0;
             self.reasons.clear();
         } else if self.active && !reasons.is_empty() {
             self.reasons = reasons;
         }
     }
+    /// Ghostex-style sustained-episode notice: pressure has held active
+    /// continuously for 5 minutes (brief spikes never reach here because
+    /// activation itself needs 3 high samples).
+    pub fn sustained_notice_due(&self, now: Instant) -> bool {
+        self.active
+            && self
+                .active_since
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(300))
+    }
+
     /// A hidden window's timers stall by design; start counting afresh.
     pub fn pause(&mut self) {
         self.high = 0;
@@ -177,6 +218,7 @@ pub fn usage() -> Usage {
         Usage {
             cpu_percent,
             memory_pressure: ok.then_some(pressure),
+            disk_free_bytes: free_disk_bytes(std::path::Path::new("/")),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -395,9 +437,38 @@ mod tests {
             usage: Usage {
                 cpu_percent: Some(95.),
                 memory_pressure: Some(1),
+                disk_free_bytes: None,
             },
             stall_share: 0.,
         }
+    }
+
+    #[test]
+    fn disk_pressure_alone_activates_and_sustained_notice_needs_five_minutes() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let low_disk = Sample {
+            usage: Usage {
+                cpu_percent: Some(10.),
+                memory_pressure: Some(0),
+                disk_free_bytes: Some(LOW_DISK_BYTES - 1),
+            },
+            stall_share: 0.,
+        };
+        let mut pressure = Pressure::default();
+        for s in [0u64, 3, 6] {
+            pressure.sample(low_disk, at(s));
+        }
+        assert!(pressure.active);
+        assert_eq!(pressure.reasons, [Reason::Disk]);
+        assert!(!pressure.sustained_notice_due(at(6 + 299)));
+        assert!(pressure.sustained_notice_due(at(6 + 300)));
+        // Recovery clears the sustained clock.
+        for s in 0..6 {
+            pressure.sample(Sample::default(), at(400 + s * 3));
+        }
+        assert!(!pressure.active);
+        assert!(!pressure.sustained_notice_due(at(1000)));
     }
 
     #[test]
@@ -416,6 +487,7 @@ mod tests {
             usage: Usage {
                 cpu_percent: Some(70.),
                 memory_pressure: None,
+                disk_free_bytes: None,
             },
             stall_share: 0.,
         };

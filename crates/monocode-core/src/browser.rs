@@ -280,6 +280,52 @@ pub fn address(input: &str) -> Result<String, String> {
     }
     Ok(parsed.to_string())
 }
+/// Host portion of a URL for security-log lines (empty when unparsable).
+pub fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .unwrap_or_default()
+}
+
+/// Append one line to the browser agent security log
+/// (`<root>/security/browser-agents.jsonl`, 0700 dir / 0600 file on unix).
+/// Borrowed from Ghostex's browser agent limits: every agent open,
+/// navigation, lend and take-back is recorded with its outcome.
+pub fn append_browser_security_log(root: &std::path::Path, event: &str, detail: &str) {
+    use std::io::Write as _;
+    let path = root.join("security").join("browser-agents.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let detail: String = detail.chars().take(2000).collect();
+    let line = serde_json::json!({
+        "ts": crate::time::now_ms(),
+        "event": event,
+        "detail": detail,
+    });
+    if let Ok(line) = serde_json::to_string(&line) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 pub fn annotations_text(notes: &[Annotation], detail: bool) -> String {
     let mut text = String::from("Page annotations\n");
     for n in notes {
@@ -690,6 +736,26 @@ mod tests {
             assert_eq!(ctx.eval::<String,_>("JSON.stringify(hits)").unwrap(),"[\"one\"]");
         });
     }
+    #[test]
+    fn security_log_appends_json_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        append_browser_security_log(
+            dir.path(),
+            "agent-open",
+            "example.com https://example.com/x",
+        );
+        append_browser_security_log(dir.path(), "lend", "Agent 7 owner=session:7");
+        let text =
+            std::fs::read_to_string(dir.path().join("security/browser-agents.jsonl")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "agent-open");
+        assert_eq!(first["detail"], "example.com https://example.com/x");
+        assert_eq!(host_of("https://example.com:8443/x"), "example.com");
+        assert_eq!(host_of("not a url"), "");
+    }
+
     #[test]
     fn addresses_restrict_schemes_and_keep_loopback_local() {
         assert_eq!(

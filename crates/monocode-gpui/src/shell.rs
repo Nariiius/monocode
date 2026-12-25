@@ -418,6 +418,8 @@ pub(crate) enum MenuTarget {
     Actions,
     /// The title strip's new-tab button, when terminals open in the title bar.
     NewTab,
+    /// The browser's "Lend to Agent…" session picker.
+    BrowserLend,
 }
 pub(crate) struct ShellMenu {
     pub(crate) target: MenuTarget,
@@ -6608,6 +6610,36 @@ impl Shell {
                 228.,
                 MenuStyle::Filter,
             ),
+            MenuTarget::BrowserLend => {
+                let mut sessions: Vec<&Session> = self
+                    .session_summaries
+                    .values()
+                    .filter(|session| session.cwd == self.workspace.project)
+                    .collect();
+                sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+                let mut items: Vec<MenuItem> = sessions
+                    .into_iter()
+                    .take(12)
+                    .map(|session| {
+                        let provider = monocode_core::provider::Kind::parse(&session.provider)
+                            .map(|kind| kind.label().to_string())
+                            .unwrap_or_else(|| session.provider.clone());
+                        MenuAction::new(
+                            session.id.to_string(),
+                            format!("{} · {provider}", title(&session.id, cx)),
+                        )
+                        .into()
+                    })
+                    .collect();
+                if items.is_empty() {
+                    items.push(
+                        MenuAction::new("noop", "No sessions in this project")
+                            .disabled(true)
+                            .into(),
+                    );
+                }
+                ("Lend browser tab".into(), items, 260., MenuStyle::Explorer)
+            }
             MenuTarget::SidebarOptions => (
                 "Sidebar options".into(),
                 self.sidebar_options_menu_items(),
@@ -6915,6 +6947,7 @@ impl Shell {
                 self.set_dock_side(side, cx);
             }
             MenuTarget::SessionFilter => self.change_session_filter(action, cx),
+            MenuTarget::BrowserLend => self.lend_browser_to(action, window, cx),
             MenuTarget::SidebarOptions => self.change_sidebar_option(action, cx),
             MenuTarget::Tab(id) => {
                 self.run_title_tab_menu(TitleTab::Session(id), action, window, cx)

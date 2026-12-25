@@ -46,9 +46,17 @@ impl Shell {
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
-                |this, browser, event: &crate::browser::Event, _, cx| match event {
+                |this, browser, event: &crate::browser::Event, window, cx| match event {
                     crate::browser::Event::Annotation { payload, paths } => {
                         this.browser_context(browser.clone(), payload.clone(), paths.clone(), cx)
+                    }
+                    crate::browser::Event::LendRequested { position } => {
+                        this.open_menu(
+                            MenuTarget::BrowserLend,
+                            Anchor::Point(*position),
+                            window,
+                            cx,
+                        );
                     }
                 },
             ));
@@ -59,6 +67,40 @@ impl Shell {
         }
         self.show_app_view(AppView::Browser, window, cx);
     }
+    /// Lend the browser tab to a session picked in the BrowserLend menu:
+    /// the browser records the lease + security-log line, and the target
+    /// conversation gets a message naming the tab and its claim owner.
+    pub(super) fn lend_browser_to(
+        &mut self,
+        action: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(id) = action.parse::<i64>() else {
+            return;
+        };
+        let Some(browser) = self.browser.clone() else {
+            return;
+        };
+        let label = self.session_metadata(id, cx).display_title();
+        let owner = format!("session:{id}");
+        let (tab_title, tab_url) = browser.read(cx).lent_tab_info();
+        browser.update(cx, |browser, cx| {
+            browser.lend_to(owner.clone(), label.clone(), cx)
+        });
+        if let Some(view) = self.sessions.get(&id) {
+            let view = view.clone();
+            let message = format!(
+                "Browser tab lent to this session: \"{tab_title}\" ({tab_url}). \
+                 Drive it with Embedded Browser Use — claim the page with owner \
+                 \"{owner}\" (your actions renew the lease). The user can take \
+                 it back anytime."
+            );
+            view.update(cx, |view, cx| view.enqueue_prompt_from_shell(message, cx));
+        }
+        cx.notify();
+    }
+
     pub(super) fn route_web_link(
         &mut self,
         action: &crate::web_links::Open,

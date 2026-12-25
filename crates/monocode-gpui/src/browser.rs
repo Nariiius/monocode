@@ -25,6 +25,9 @@ pub(crate) enum Event {
         payload: String,
         paths: Vec<PathBuf>,
     },
+    /// The user picked "Lend to Agent…" in the browser menu; Shell opens
+    /// the session picker anchored at the click position.
+    LendRequested { position: gpui::Point<gpui::Pixels> },
 }
 pub(crate) struct Browser {
     cwd: String,
@@ -82,6 +85,9 @@ pub(crate) struct Browser {
     picking: bool,
     downloads: Vec<Download>,
     lease: Option<(String, Instant)>,
+    /// Tab lent to an agent session (owner, display label), Ghostex-style:
+    /// only the user lends/takes back; the lent agent drives this tab.
+    lent_to: Option<(String, String)>,
     bridge: Option<browser::Bridge>,
     bridge_task: Option<Task<()>>,
     pending: usize,
@@ -348,6 +354,7 @@ impl Browser {
             picking: false,
             downloads: vec![],
             lease: None,
+            lent_to: None,
             bridge: None,
             bridge_task: None,
             pending: 0,
@@ -700,6 +707,49 @@ impl Browser {
             *self.save_snapshot.borrow_mut() = Some((self.directory.clone(), bytes));
         }
     }
+    fn security_log(&self, event: &str, detail: &str) {
+        browser::append_browser_security_log(&self.root, event, detail);
+    }
+
+    /// (title, url) of the selected tab, for the lend chat message.
+    pub(crate) fn lent_tab_info(&self) -> (String, String) {
+        let tab = &self.profiles[self.profile].tabs[self.profiles[self.profile].selected];
+        (tab.title.clone(), tab.url.clone())
+    }
+
+    /// Lend the current tab to an agent session (user-initiated only):
+    /// the session becomes lease owner and other owners are refused
+    /// until the user takes the tab back.
+    pub(crate) fn lend_to(&mut self, owner: String, label: String, cx: &mut Context<Self>) {
+        self.lent_to = Some((owner.clone(), label.clone()));
+        self.lease = Some((owner.clone(), Instant::now() + Duration::from_secs(60)));
+        self.update_owner(cx);
+        let (title, url) = self.lent_tab_info();
+        self.security_log(
+            "lend",
+            &format!(
+                "{label} owner={owner} tab={} url={}",
+                self.selected_id().unwrap_or_default(),
+                url
+            ),
+        );
+        self.status = Some(format!("Browser lent to {label}: {title}"));
+        cx.notify();
+    }
+
+    fn take_back(&mut self, cx: &mut Context<Self>) {
+        let Some((owner, label)) = self.lent_to.take() else {
+            return;
+        };
+        if self.active_lease() == Some(owner.as_str()) {
+            self.lease = None;
+            self.update_owner(cx);
+        }
+        self.security_log("takeback", &format!("{label} owner={owner}"));
+        self.status = Some(format!("Browser taken back from {label}"));
+        cx.notify();
+    }
+
     fn update_owner(&self, cx: &mut Context<Self>) {
         let locked = self.active_lease().is_some() || self.tool_drag.is_some();
         if let Some(p) = &self.remote_page {
@@ -1027,6 +1077,12 @@ impl Browser {
                 let _ = reply.send(Err("Another worker owns this page".into()));
                 return;
             }
+            if let Some((lent_owner, lent_label)) = &self.lent_to {
+                if lent_owner != owner {
+                    let _ = reply.send(Err(format!("Browser is lent to {lent_label}")));
+                    return;
+                }
+            }
             self.lease = Some((owner.into(), Instant::now() + Duration::from_secs(60)));
             self.update_owner(cx);
             let _ = reply.send(Ok(json!({"owner":owner,"leaseSeconds":60})));
@@ -1103,6 +1159,25 @@ impl Browser {
             }
         }
         if self.chromium_engine.is_some() && matches!(action, "open" | "close") {
+            if action == "open" {
+                let raw = input["url"].as_str().unwrap_or("about:blank");
+                match browser::address(raw) {
+                    Ok(url) => {
+                        self.security_log(
+                            "agent-open",
+                            &format!("{} {}", browser::host_of(&url), url),
+                        );
+                    }
+                    Err(error) => {
+                        self.security_log(
+                            "agent-open-refused",
+                            &format!("{} {error}", browser::host_of(raw)),
+                        );
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                }
+            }
             let command = if action == "open" {
                 json!({"action":"new-tab","url":input["url"]})
             } else {
@@ -1124,9 +1199,25 @@ impl Browser {
             return;
         }
         match action {
-            "open" => {
-                self.new_tab(input["url"].as_str().unwrap_or("about:blank"), cx);
-                let _ = reply.send(Ok(json!({"tab":self.selected_id()})));
+            "open" | "new-tab" => {
+                let raw = input["url"].as_str().unwrap_or("about:blank");
+                match browser::address(raw) {
+                    Ok(url) => {
+                        self.security_log(
+                            "agent-open",
+                            &format!("{} {}", browser::host_of(&url), url),
+                        );
+                        self.new_tab(&url, cx);
+                        let _ = reply.send(Ok(json!({"tab":self.selected_id()})));
+                    }
+                    Err(error) => {
+                        self.security_log(
+                            "agent-open-refused",
+                            &format!("{} {error}", browser::host_of(raw)),
+                        );
+                        let _ = reply.send(Err(error));
+                    }
+                }
             }
             "close" => {
                 let selected = self.profiles[self.profile].selected;
@@ -1134,7 +1225,8 @@ impl Browser {
                 let _ = reply.send(Ok(json!({"closed":true})));
             }
             "navigate" => {
-                let url = browser::address(input["url"].as_str().unwrap_or_default());
+                let raw_url = input["url"].as_str().unwrap_or_default().to_string();
+                let url = browser::address(&raw_url);
                 let result = url.and_then(|url| {
                     self.current_page()
                         .ok_or("No browser page".to_owned())?
@@ -1148,6 +1240,21 @@ impl Browser {
                     }
                     Ok(json!({"url":url}))
                 });
+                match &result {
+                    Ok(value) => {
+                        let navigated = value["url"].as_str().unwrap_or_default();
+                        self.security_log(
+                            "agent-navigate",
+                            &format!("{} {}", browser::host_of(navigated), navigated),
+                        );
+                    }
+                    Err(error) => {
+                        self.security_log(
+                            "agent-navigate-refused",
+                            &format!("{} {error}", browser::host_of(&raw_url)),
+                        );
+                    }
+                }
                 let _ = reply.send(result);
             }
             "back" | "forward" | "reload" => {
@@ -2107,6 +2214,28 @@ impl gpui::Render for Browser {
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.enable_bridge(cx))),
+            )
+            .child(
+                browser_menu_item(
+                    "browser-lend",
+                    "shield",
+                    if let Some((_, label)) = &self.lent_to {
+                        format!("Take back from {label}")
+                    } else {
+                        "Lend to Agent…".to_string()
+                    },
+                )
+                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                    this.more_open = false;
+                    if this.lent_to.is_some() {
+                        this.take_back(cx);
+                    } else {
+                        cx.emit(Event::LendRequested {
+                            position: event.position(),
+                        });
+                    }
+                    cx.notify();
+                })),
             );
         if let Some(identity) = &self.remote_identity {
             actions = actions
@@ -3334,6 +3463,62 @@ mod tests {
             assert!(this.status.as_ref().unwrap().contains("Take control"));
         });
     }
+    #[gpui::test]
+    fn agent_open_refuses_non_http_and_lend_blocks_other_owners(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-browser-lend-test-{}",
+            monocode_core::mono::new_id()
+        ));
+        let browser = cx.new(|cx| Browser::new("/fixture/project".into(), root.clone(), cx));
+        cx.run_until_parked();
+        browser.update(cx, |browser, cx| {
+            browser.profiles = vec![Profile::default()];
+            browser.profiles[0].tabs.push(Tab::default());
+            let request = |browser: &mut Browser, input: Value, cx: &mut Context<Browser>| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                browser.execute(input, tx, cx);
+                rx.try_recv().unwrap()
+            };
+            assert!(request(browser, json!({"action":"claim","owner":"session:7"}), cx).is_ok());
+            // Agent opens are scheme-restricted: file:// is refused, not
+            // silently opened as a blank tab.
+            let tabs_before = browser.profiles[0].tabs.len();
+            assert!(
+                request(
+                    browser,
+                    json!({"action":"open","owner":"session:7","url":"file:///etc/passwd"}),
+                    cx
+                )
+                .is_err()
+            );
+            assert_eq!(browser.profiles[0].tabs.len(), tabs_before);
+            assert!(
+                request(
+                    browser,
+                    json!({"action":"open","owner":"session:7","url":"https://example.com/x"}),
+                    cx
+                )
+                .is_ok()
+            );
+            // Lend to session:7, expire its lease, another owner is refused
+            // with the lent message (not the generic lease message).
+            browser.lend_to("session:7".into(), "Agent Seven".into(), cx);
+            browser.lease = Some(("session:7".into(), Instant::now() - Duration::from_secs(1)));
+            let err = request(browser, json!({"action":"claim","owner":"other"}), cx)
+                .expect_err("lent claim must fail");
+            assert!(err.contains("lent to Agent Seven"), "{err}");
+            browser.take_back(cx);
+            assert!(request(browser, json!({"action":"claim","owner":"other"}), cx).is_ok());
+            // Security log recorded the refused open, the open, lend, takeback.
+            let log = std::fs::read_to_string(root.join("security/browser-agents.jsonl"))
+                .expect("security log");
+            assert!(log.contains("agent-open-refused"), "{log}");
+            assert!(log.contains("agent-open"), "{log}");
+            assert!(log.contains("\"lend\""), "{log}");
+            assert!(log.contains("takeback"), "{log}");
+        });
+    }
+
     #[gpui::test]
     fn agent_leases_protect_tab_selection_and_stop_revokes_ownership(
         cx: &mut gpui::TestAppContext,

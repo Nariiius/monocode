@@ -105,6 +105,11 @@ impl Conversation {
     ) {
         self.enqueue_follow_up_inverted(prompt, mode, false, cx);
     }
+    /// Shell entry point (e.g. browser lend): queue a prompt into this
+    /// conversation as a normal follow-up turn.
+    pub(crate) fn enqueue_prompt_from_shell(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.enqueue_follow_up(prompt, None, cx);
+    }
     /// Whether a plain follow-up sent now steers the turn rather than queuing;
     /// `invert` flips the preference, as Cmd+Enter does.
     pub(super) fn steers_follow_up(&self, invert: bool, cx: &gpui::App) -> bool {
