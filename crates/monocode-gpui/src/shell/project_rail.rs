@@ -887,6 +887,7 @@ impl Shell {
                             workspace::AppView::Kanban => "rail-kanban",
                             workspace::AppView::Monitor => "rail-monitor",
                             workspace::AppView::TaskBoard => "rail-task-board",
+                            workspace::AppView::Annotate => "rail-annotate",
                         },
                         view.label(),
                         glyph,
@@ -926,6 +927,7 @@ impl Shell {
                                 workspace::AppView::Kanban => this.open_kanban(w, cx),
                                 workspace::AppView::Monitor => this.open_monitor(w, cx),
                                 workspace::AppView::TaskBoard => this.open_task_board(w, cx),
+                                workspace::AppView::Annotate => this.open_annotate(w, cx),
                             }
                         }
                     }))

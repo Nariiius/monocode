@@ -1581,6 +1581,7 @@ impl Shell {
             AppView::Kanban => self.kanban.clone().map(IntoElement::into_any_element),
             AppView::Monitor => self.monitor.clone().map(IntoElement::into_any_element),
             AppView::TaskBoard => self.task_board.clone().map(IntoElement::into_any_element),
+            AppView::Annotate => self.annotate.clone().map(IntoElement::into_any_element),
         }
     }
 
@@ -1624,6 +1625,7 @@ impl Shell {
             Some(AppView::Kanban) => self.kanban.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Monitor) => self.monitor.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::TaskBoard) => self.task_board.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::Annotate) => self.annotate.as_ref().map(|view| view.focus_handle(cx)),
             None => return false,
         };
         if let Some(focus) = focus {
@@ -1764,6 +1766,41 @@ impl Shell {
                 },
             ));
             self.kanban = Some(view);
+        }
+    }
+
+    pub(super) fn open_annotate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        self.ensure_annotate(window, cx);
+        self.show_app_view(AppView::Annotate, window, cx);
+    }
+
+    pub(super) fn ensure_annotate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.annotate.is_none() {
+            let view = cx.new(|cx| annotate::AnnotateView::new(cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &annotate::Event, window, cx| match event {
+                    annotate::Event::Close => this.close_app_view(window, cx),
+                    annotate::Event::SendToAgent(payload) => {
+                        if let Some(id) = this.workspace.active {
+                            if let Some(view) = this.sessions.get(&id) {
+                                let view = view.clone();
+                                let payload = payload.clone();
+                                view.update(cx, |view, cx| {
+                                    view.enqueue_prompt_from_shell(payload, cx)
+                                });
+                            }
+                        }
+                    }
+                },
+            ));
+            self.annotate = Some(view);
+        }
+        let project = std::path::PathBuf::from(self.workspace.project.clone());
+        if let Some(view) = &self.annotate {
+            view.update(cx, |view, cx| view.set_project(project, cx));
         }
     }
 
@@ -2508,6 +2545,9 @@ impl Shell {
                         if let Some(view) = &this.project {
                             view.update(cx, |view, cx| view.ws_changed(cx));
                         }
+                    }
+                    project::Event::OpenAnnotate => {
+                        this.open_annotate(window, cx);
                     }
                     project::Event::OpenSession(id) => {
                         let id = *id;

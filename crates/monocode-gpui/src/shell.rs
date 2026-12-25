@@ -1,5 +1,6 @@
 mod accounts;
 mod actions;
+mod annotate;
 mod app_commands;
 mod app_views;
 mod attention;
@@ -154,6 +155,7 @@ actions!(
         OpenInbox,
         OpenKanban,
         OpenTaskBoard,
+        OpenAnnotate,
         OpenMonitor,
         OpenAttention,
         OpenGraphify,
@@ -769,6 +771,7 @@ pub(crate) struct Shell {
     inbox: Option<Entity<crate::inbox::Inbox>>,
     kanban: Option<Entity<kanban::Kanban>>,
     task_board: Option<Entity<task_board::TaskBoard>>,
+    annotate: Option<Entity<annotate::AnnotateView>>,
     monitor: Option<Entity<monitor::Monitor>>,
     attention: Option<Entity<attention::AttentionView>>,
     graphify: Option<Entity<graphify::GraphifyView>>,
@@ -1213,6 +1216,7 @@ impl Shell {
             inbox: None,
             kanban: None,
             task_board: None,
+            annotate: None,
             monitor: None,
             attention: None,
             graphify: None,
@@ -9916,6 +9920,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenKanban, window, cx| this.open_kanban(window, cx)))
             .on_action(
                 cx.listener(|this, _: &OpenTaskBoard, window, cx| this.open_task_board(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenAnnotate, window, cx| this.open_annotate(window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &OpenMonitor, window, cx| this.open_monitor(window, cx)),

@@ -33,6 +33,7 @@ pub(crate) enum Event {
     SaveWorkspace(String),
     LoadWorkspace(String),
     DeleteWorkspace(String),
+    OpenAnnotate,
 }
 
 struct ServerState {
@@ -360,7 +361,11 @@ impl ProjectView {
     }
 
     fn send_plan_notes(&mut self, cx: &mut Context<Self>) {
-        let payload = monocode_core::markup::plan_notes_text(&self.plan_file, &self.plan_notes);
+        let payload = monocode_core::markup::plan_notes_text(
+            &self.plan_file,
+            &self.plan_notes,
+            &self.plan_blocks,
+        );
         if self
             .plan_notes
             .iter()
@@ -2044,164 +2049,40 @@ impl Render for ProjectView {
                         }
                     }
                 }
-                list = list.child(section("Plan review (Markdown)"));
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(12.))
-                        .child(div().flex_1().child(self.plan_input.clone()))
-                        .child(action_button(
-                            "project-plan-load".into(),
-                            "Load",
-                            cx,
-                            move |this, cx| this.reload_plan_file(cx),
-                        ))
-                        .child(action_button(
-                            "project-plan-annotate".into(),
-                            if self.plan_annotate {
-                                "Annotating: on"
-                            } else {
-                                "Annotate"
-                            },
-                            cx,
-                            move |this, cx| {
-                                this.plan_annotate = !this.plan_annotate;
-                                cx.notify();
-                            },
-                        )),
-                );
-                if self.plan_missing {
-                    list = list.child(
-                        div()
-                            .px(px(12.))
-                            .py(px(2.))
-                            .text_size(px(12.))
-                            .child(format!("No markdown file at {}.", self.plan_file)),
-                    );
-                }
-                for block in self.plan_blocks.iter().take(80) {
-                    let index = block.index;
-                    let note_count = self
-                        .plan_notes
-                        .iter()
-                        .filter(|note| note.file == self.plan_file && note.block_index == index)
-                        .count();
-                    let selected = self.plan_selected == Some(index);
-                    let mut row = div()
-                        .id(format!("project-plan-block-{index}"))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(12.))
-                        .py(px(2.))
-                        .cursor_pointer()
-                        .rounded_md()
-                        .bg(if selected {
-                            gpui::hsla(0., 0., 0.12, 1.)
-                        } else {
-                            gpui::hsla(0., 0., 0., 0.)
-                        })
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
-                                .child(format!("{}", index + 1)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .child(block.excerpt()),
-                        );
-                    if note_count > 0 {
-                        row = row.child(
-                            div()
-                                .size(px(18.))
-                                .rounded_full()
-                                .bg(gpui::rgb(0x2563eb))
-                                .text_color(gpui::hsla(0., 0., 1., 1.))
-                                .text_size(px(10.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(note_count.to_string()),
-                        );
-                    }
-                    if self.plan_annotate {
-                        row = row.on_click(cx.listener(move |this, _, _, cx| {
-                            this.plan_selected = Some(index);
-                            cx.notify();
-                        }));
-                    }
-                    list = list.child(row);
-                }
-                if self.plan_annotate && self.plan_selected.is_some() {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px(px(12.))
-                            .child(div().flex_1().child(self.plan_note_input.clone()))
-                            .child(action_button(
-                                "project-plan-add-note".into(),
-                                "Add note",
-                                cx,
-                                move |this, cx| this.add_plan_note(cx),
-                            )),
-                    );
-                }
+                list = list.child(section("Annotate documents"));
                 {
-                    let mut mine: Vec<&monocode_core::markup::PlanNote> = self
-                        .plan_notes
-                        .iter()
-                        .filter(|note| note.file == self.plan_file)
-                        .collect();
-                    mine.sort_by(|a, b| {
-                        a.block_index
-                            .cmp(&b.block_index)
-                            .then(a.created_at.cmp(&b.created_at))
-                    });
-                    for (ix, note) in mine.iter().enumerate() {
-                        let note_id = note.id.clone();
+                    let notes = monocode_core::markup::load_notes(&PathBuf::from(&self.root));
+                    let mut by_file: std::collections::BTreeMap<String, usize> =
+                        std::collections::BTreeMap::new();
+                    for note in &notes {
+                        *by_file.entry(note.file.clone()).or_default() += 1;
+                    }
+                    list = list.child(div().px(px(12.)).py(px(2.)).child(action_button(
+                        "project-open-annotate".to_string(),
+                        "Open Annotate view",
+                        cx,
+                        |_this, cx| cx.emit(Event::OpenAnnotate),
+                    )));
+                    for (file, count) in by_file.iter().take(5) {
                         list = list.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
                                 .px(px(12.))
                                 .py(px(1.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .child(format!(
-                                            "{}. [block {}] {}",
-                                            ix + 1,
-                                            note.block_index + 1,
-                                            note.note
-                                        )),
-                                )
-                                .child(action_button(
-                                    format!("project-plan-note-remove-{}", note.id),
-                                    "Remove",
-                                    cx,
-                                    move |this, cx| this.remove_plan_note(note_id.clone(), cx),
-                                )),
+                                .text_size(px(12.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child(format!("{file} — {count} notes")),
                         );
                     }
-                    list = list.child(action_button(
-                        "project-plan-send".into(),
-                        &format!("Send to agent ({} notes)", mine.len()),
-                        cx,
-                        move |this, cx| this.send_plan_notes(cx),
-                    ));
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .text_size(px(12.))
+                            .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                            .child(
+                                "Any Markdown or text file in this project. Notes anchor to block content, so edits don't orphan them.",
+                            ),
+                    );
                 }
                 list = list.child(section("Beads board (.beads/issues.jsonl)"));
                 list = list.child(

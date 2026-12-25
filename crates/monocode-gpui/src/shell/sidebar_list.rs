@@ -720,6 +720,7 @@ impl Shell {
                     ("Project", "hammer"),
                     ("Kanban", "dashboard"),
                     ("Task Board", "square-kanban"),
+                    ("Annotate", "pen-line"),
                     ("System Monitor", "gauge"),
                 ]
                 .into_iter()
@@ -822,6 +823,7 @@ impl Shell {
                             "Issues" => this.open_inbox(window, cx),
                             "Kanban" => this.open_kanban(window, cx),
                             "Task Board" => this.open_task_board(window, cx),
+                            "Annotate" => this.open_annotate(window, cx),
                             "System Monitor" => this.open_monitor(window, cx),
                             "Notes" => this.open_notes(window, cx),
                             "Automations" => this.open_automations(window, cx),

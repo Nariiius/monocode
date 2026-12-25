@@ -23,6 +23,7 @@ pub(crate) enum AppView {
     Kanban,
     Monitor,
     TaskBoard,
+    Annotate,
 }
 impl AppView {
     pub fn label(self) -> &'static str {
@@ -40,6 +41,7 @@ impl AppView {
             Self::Kanban => "Kanban",
             Self::Monitor => "System Monitor",
             Self::TaskBoard => "Task Board",
+            Self::Annotate => "Annotate",
             Self::Browser => "Browser",
         }
     }
@@ -58,6 +60,7 @@ impl AppView {
             Self::Kanban => "dashboard",
             Self::Monitor => "gauge",
             Self::TaskBoard => "square-kanban",
+            Self::Annotate => "pen-line",
             Self::Browser => "globe",
         }
     }

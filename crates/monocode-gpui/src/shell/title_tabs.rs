@@ -203,6 +203,7 @@ impl Shell {
                 app_views::AppView::Kanban => self.open_kanban(window, cx),
                 app_views::AppView::Monitor => self.open_monitor(window, cx),
                 app_views::AppView::TaskBoard => self.open_task_board(window, cx),
+                app_views::AppView::Annotate => self.open_annotate(window, cx),
             },
             TitleTab::Session(id) => {
                 let focus = self.workspace.tab_focus(*id);
