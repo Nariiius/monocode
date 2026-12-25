@@ -13373,6 +13373,79 @@ mod tests {
         (window, ids.0, ids.1)
     }
 
+    /// Opt-in offscreen snapshots of every custom AppView for the UI reform
+    /// inventory (`ui-reform/` at the workspace root). Run with:
+    /// `MONOCODE_UI_SNAPSHOT_DIR=<dir> cargo test -p monocode-gpui --bin monocode-gpui capture_reform_inventory_views -- --ignored`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opt-in offscreen Metal snapshots"]
+    fn capture_reform_inventory_views() {
+        let mut cx = crate::ui_test::context();
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut a = store.create("codex", "/work/another-project").unwrap();
+        let b = store.create("claude", "/work/monocode").unwrap();
+        store
+            .write_rows(
+                a.id,
+                0,
+                &[monocode_core::transcript::Row {
+                    role: "assistant".into(),
+                    text: "History loaded when the adjacent tab becomes active".into(),
+                    first: true,
+                    sent_at: None,
+                }],
+            )
+            .unwrap();
+        a.has_messages = true;
+        let a_id = a.id;
+        let mut state = Workspace {
+            new_layout_boxy: false,
+            ..Default::default()
+        };
+        state.add_project("/work/another-project");
+        state.add_project("/work/monocode");
+        state.open(a.id);
+        state.open(b.id);
+        let saved = serde_json::to_string(&state).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let window = cx
+            .open_window(gpui::size(px(1400.), px(900.)), |_, cx| {
+                cx.new(|cx| {
+                    let mut shell =
+                        Shell::new(store, vec![b, a], "/work/monocode".into(), Some(saved), cx);
+                    shell.ensure_session(a_id, cx);
+                    shell
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for (name, open) in [
+            (
+                "02-issues",
+                Shell::open_inbox as fn(&mut Shell, &mut Window, &mut Context<Shell>),
+            ),
+            ("03-needs-you", Shell::open_attention),
+            ("04-automations", Shell::open_automations),
+            ("05-kanban", Shell::open_kanban),
+            ("06-system-monitor", Shell::open_monitor),
+            ("07-task-board", Shell::open_task_board),
+            ("08-graphify", Shell::open_graphify),
+            ("09-annotate", Shell::open_annotate),
+            ("10-usage", Shell::open_usage),
+            ("11-computer-use", Shell::open_computer_use),
+            ("12-project-panel", Shell::open_project_ops),
+            ("13-notes", Shell::open_notes),
+            ("14-limits", Shell::open_limits),
+            ("15-browser", Shell::open_browser),
+        ] {
+            window
+                .update(&mut cx, |shell, w, cx| open(shell, w, cx))
+                .unwrap();
+            cx.run_until_parked();
+            crate::ui_test::capture(&mut cx, window.into(), name);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn dock_reopen_restores_the_same_workspace_after_red_button_close(cx: &mut TestAppContext) {
