@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum AppView {
     Project,
-    Genome,
+    #[serde(alias = "Genome")]
+    Graphify,
     Attention,
     Inbox,
     Notes,
@@ -27,7 +28,7 @@ impl AppView {
     pub fn label(self) -> &'static str {
         match self {
             Self::Project => "Project",
-            Self::Genome => "Genome",
+            Self::Graphify => "Graphify",
             Self::Attention => "Needs You",
             Self::Inbox => "Issues",
             Self::Notes => "Notes",
@@ -45,7 +46,7 @@ impl AppView {
     pub fn icon(self) -> &'static str {
         match self {
             Self::Project => "hammer",
-            Self::Genome => "eye",
+            Self::Graphify => "network",
             Self::Attention => "alert-circle",
             Self::Inbox => "circle-dot",
             Self::Notes => "note",

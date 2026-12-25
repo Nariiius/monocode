@@ -716,7 +716,7 @@ impl Shell {
                     ("Notes", "note"),
                     ("Automations", "zap"),
                     ("Needs You", "alert-circle"),
-                    ("Genome", "eye"),
+                    ("Graphify", "network"),
                     ("Project", "hammer"),
                     ("Kanban", "dashboard"),
                     ("Task Board", "square-kanban"),
@@ -826,7 +826,7 @@ impl Shell {
                             "Notes" => this.open_notes(window, cx),
                             "Automations" => this.open_automations(window, cx),
                             "Needs You" => this.open_attention(window, cx),
-                            "Genome" => this.open_genome(window, cx),
+                            "Graphify" => this.open_graphify(window, cx),
                             "Project" => this.open_project_ops(window, cx),
                             _ => (),
                         }))

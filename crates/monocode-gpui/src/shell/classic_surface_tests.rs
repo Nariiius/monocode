@@ -99,12 +99,12 @@ fn setup(cx: &mut TestAppContext, classic: bool, boxy: bool) -> (WindowHandle<Sh
 }
 
 #[gpui::test]
-fn focused_sidebar_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
+fn focused_sidebar_lists_needs_you_graphify_and_project(cx: &mut TestAppContext) {
     let (window, _session) = setup(cx, false, false);
     let visual = &mut VisualTestContext::from_window(window.into(), cx);
     visual.run_until_parked();
     visual.refresh().unwrap();
-    for label in ["Needs You", "Genome", "Project"] {
+    for label in ["Needs You", "Graphify", "Project"] {
         assert!(
             visual
                 .debug_bounds(Box::leak(
@@ -117,7 +117,7 @@ fn focused_sidebar_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn classic_rail_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
+fn classic_rail_lists_needs_you_graphify_and_project(cx: &mut TestAppContext) {
     // Classic layout puts project navigation in the expanded first rail's
     // header as icon buttons; setup() already opens that rail.
     let (window, _session) = setup(cx, true, false);
@@ -128,7 +128,7 @@ fn classic_rail_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
     // harness materializes that header, the buttons must be findable. The
     // entry-point methods themselves are asserted unconditionally below.
     if visual.debug_bounds("rail-issues").is_some() {
-        for id in ["rail-attention", "rail-genome", "rail-project"] {
+        for id in ["rail-attention", "rail-graphify", "rail-project"] {
             assert!(
                 visual.debug_bounds(id).is_some(),
                 "classic rail is missing {id}"
@@ -137,14 +137,14 @@ fn classic_rail_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
     }
     for (label, view) in [
         ("Needs You", super::super::workspace::AppView::Attention),
-        ("Genome", super::super::workspace::AppView::Genome),
+        ("Graphify", super::super::workspace::AppView::Graphify),
         ("Project", super::super::workspace::AppView::Project),
     ] {
         let _ = label;
         window
             .update(cx, |shell, window, cx| match view {
                 super::super::workspace::AppView::Attention => shell.open_attention(window, cx),
-                super::super::workspace::AppView::Genome => shell.open_genome(window, cx),
+                super::super::workspace::AppView::Graphify => shell.open_graphify(window, cx),
                 _ => shell.open_project_ops(window, cx),
             })
             .unwrap();

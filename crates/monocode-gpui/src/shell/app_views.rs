@@ -1401,7 +1401,7 @@ impl Shell {
         match view {
             AppView::Notes => self.notes.clone().map(IntoElement::into_any_element),
             AppView::Project => self.project.clone().map(IntoElement::into_any_element),
-            AppView::Genome => self.genome.clone().map(IntoElement::into_any_element),
+            AppView::Graphify => self.graphify.clone().map(IntoElement::into_any_element),
             AppView::Attention => self.attention.clone().map(IntoElement::into_any_element),
             AppView::Inbox => self.inbox.clone().map(IntoElement::into_any_element),
             AppView::Automations => self.automations.clone().map(IntoElement::into_any_element),
@@ -1440,7 +1440,7 @@ impl Shell {
         let focus = match Some(view) {
             Some(AppView::Notes) => self.notes.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Project) => self.project.as_ref().map(|view| view.focus_handle(cx)),
-            Some(AppView::Genome) => self.genome.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::Graphify) => self.graphify.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Attention) => self.attention.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Inbox) => self.inbox.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Automations) => {
@@ -1808,21 +1808,21 @@ impl Shell {
         }
     }
 
-    pub(super) fn open_genome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_graphify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_app_view(window, cx);
-        self.ensure_genome(window, cx);
-        self.show_app_view(AppView::Genome, window, cx);
+        self.ensure_graphify(window, cx);
+        self.show_app_view(AppView::Graphify, window, cx);
     }
 
-    pub(super) fn ensure_genome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.genome.is_none() {
-            let view = cx.new(|cx| genome::GenomeView::new(cx));
+    pub(super) fn ensure_graphify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.graphify.is_none() {
+            let view = cx.new(|cx| graphify::GraphifyView::new(cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
-                |this, _, event: &genome::Event, window, cx| match event {
-                    genome::Event::Close => this.close_app_view(window, cx),
-                    genome::Event::OpenPath(path) => {
+                |this, _, event: &graphify::Event, window, cx| match event {
+                    graphify::Event::Close => this.close_app_view(window, cx),
+                    graphify::Event::OpenPath(path) => {
                         let cwd = this.workspace.project.clone();
                         this.open_review(
                             crate::review::ReviewTab::File {
@@ -1835,17 +1835,11 @@ impl Shell {
                     }
                 },
             ));
-            self.genome = Some(view);
+            self.graphify = Some(view);
         }
-        let project = self.workspace.project.clone();
-        let active: Vec<String> = self
-            .workspace
-            .active
-            .and_then(|id| self.sessions.get(&id))
-            .map(|conv| conv.read(cx).touched_files())
-            .unwrap_or_default();
-        if let Some(view) = &self.genome {
-            view.update(cx, |view, cx| view.refresh(project, active, cx));
+        let project = std::path::PathBuf::from(self.workspace.project.clone());
+        if let Some(view) = &self.graphify {
+            view.update(cx, |view, cx| view.refresh(project, cx));
         }
     }
 

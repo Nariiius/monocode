@@ -10,8 +10,8 @@ mod classic_surface_tests;
 mod classic_surfaces;
 mod file_panes;
 mod floating_capture;
-mod genome;
 mod github_star;
+mod graphify;
 mod idle_agents;
 #[cfg(test)]
 mod image_lightbox_tests;
@@ -155,7 +155,7 @@ actions!(
         OpenTaskBoard,
         OpenMonitor,
         OpenAttention,
-        OpenGenome,
+        OpenGraphify,
         OpenProjectOps,
         OpenNotes,
         OpenUsage,
@@ -770,7 +770,7 @@ pub(crate) struct Shell {
     task_board: Option<Entity<task_board::TaskBoard>>,
     monitor: Option<Entity<monitor::Monitor>>,
     attention: Option<Entity<attention::AttentionView>>,
-    genome: Option<Entity<genome::GenomeView>>,
+    graphify: Option<Entity<graphify::GraphifyView>>,
     project: Option<Entity<project::ProjectView>>,
     automations: Option<Entity<crate::automations::Automations>>,
     pub(crate) usage_dashboard: Option<Entity<crate::usage_dashboard::UsageDashboardView>>,
@@ -1210,7 +1210,7 @@ impl Shell {
             task_board: None,
             monitor: None,
             attention: None,
-            genome: None,
+            graphify: None,
             project: None,
             automations: None,
             usage_dashboard: None,
@@ -9867,7 +9867,9 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &OpenAttention, window, cx| this.open_attention(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &OpenGenome, window, cx| this.open_genome(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenGraphify, window, cx| this.open_graphify(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &OpenProjectOps, window, cx| {
                     this.open_project_ops(window, cx)

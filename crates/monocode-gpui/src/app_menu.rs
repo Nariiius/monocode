@@ -115,7 +115,7 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Toggle Layout", ToggleLayout),
             MenuItem::action("Toggle Workspace Style", ToggleWorkspaceStyle),
             MenuItem::action("Needs You", OpenAttention),
-            MenuItem::action("Genome", OpenGenome),
+            MenuItem::action("Graphify", OpenGraphify),
             MenuItem::action("Project", OpenProjectOps),
             MenuItem::action("Issues", OpenInbox),
             MenuItem::action("Kanban", OpenKanban),

@@ -1086,7 +1086,7 @@ impl Conversation {
     /// Everything in this conversation currently waiting on the human,
     /// for the shell's cross-session Needs You queue (FR-019).
     /// Files this session edited, relative to its execution cwd when
-    /// possible — the active set for the Genome panel's hot-files ranking.
+    /// possible — the active set for the Graphify view's node detail.
     pub(crate) fn touched_files(&self) -> Vec<String> {
         let cwd = std::path::Path::new(self.execution_cwd());
         self.session_edits

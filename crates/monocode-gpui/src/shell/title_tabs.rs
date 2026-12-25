@@ -190,7 +190,7 @@ impl Shell {
             TitleTab::Search => self.open_app_search(window, cx),
             TitleTab::App(view) => match view {
                 app_views::AppView::Project => self.open_project_ops(window, cx),
-                app_views::AppView::Genome => self.open_genome(window, cx),
+                app_views::AppView::Graphify => self.open_graphify(window, cx),
                 app_views::AppView::Attention => self.open_attention(window, cx),
                 app_views::AppView::Inbox => self.open_inbox(window, cx),
                 app_views::AppView::Notes => self.open_notes(window, cx),

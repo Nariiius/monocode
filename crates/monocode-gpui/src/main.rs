@@ -487,8 +487,11 @@ fn main() {
         }
         return;
     }
-    if cli_args.first().is_some_and(|a| a == "genome") {
-        if let Err(error) = monocode_core::genome::cli(&cli_args[1..]) {
+    if cli_args.first().is_some_and(|a| a == "graphify") {
+        if let Err(error) = monocode_core::graphify::cli(
+            &cli_args[1..],
+            &std::env::current_dir().unwrap_or_default(),
+        ) {
             eprintln!("{error}");
             std::process::exit(1);
         }
