@@ -236,35 +236,16 @@ impl Render for Kanban {
                 )
                 .child(div().flex_1())
                 .child(
-                    div()
-                        .id("kanban-refresh")
-                        .role(Role::Button)
-                        .aria_label("Refresh board")
-                        .px(px(10.))
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(content(0.08))
-                        .text_size(px(12.))
-                        .child("Refresh")
-                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    crate::theme::chip_button(
+                        "kanban-refresh",
+                        None,
+                        "Refresh",
+                        crate::theme::Chip::Quiet,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                 )
                 .child(
-                    div()
-                        .id("kanban-close")
-                        .role(Role::Button)
-                        .aria_label("Close Kanban")
-                        .px(px(10.))
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(content(0.08))
-                        .text_size(px(12.))
-                        .child("Close")
+                    crate::theme::icon_button("kanban-close", "Close Kanban", "close")
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Close))),
                 ),
         );
