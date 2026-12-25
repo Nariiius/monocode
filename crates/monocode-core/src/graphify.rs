@@ -792,6 +792,12 @@ fn label_communities(graph: &mut Graph) {
         return;
     }
     let adj = graph.adjacency();
+    let index_of: HashMap<&str, usize> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(ix, node)| (node.id.as_str(), ix))
+        .collect();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|a, b| graph.nodes[*a].id.cmp(&graph.nodes[*b].id));
     let mut labels: Vec<usize> = (0..n).collect();
@@ -809,7 +815,7 @@ fn label_communities(graph: &mut Graph) {
                 } else {
                     &edge.source
                 };
-                if let Some(other_ix) = graph.nodes.iter().position(|node| &node.id == other) {
+                if let Some(&other_ix) = index_of.get(other.as_str()) {
                     *counts.entry(labels[other_ix]).or_default() += 1;
                 }
             }
@@ -845,15 +851,120 @@ fn label_communities(graph: &mut Graph) {
     }
 }
 
+fn push_edge_unique(
+    edges: &mut Vec<GEdge>,
+    seen: &mut HashSet<(String, String, String)>,
+    source: String,
+    target: String,
+    kind: &str,
+) {
+    if source != target && seen.insert((source.clone(), target.clone(), kind.to_string())) {
+        edges.push(GEdge {
+            source,
+            target,
+            kind: kind.to_string(),
+        });
+    }
+}
+
+/// Parallel file scan (scoped threads, deterministic merge by chunk).
+fn scan_files_parallel(project: &Path, files: &[PathBuf]) -> Vec<FileScan> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    if files.len() < 64 || workers <= 1 {
+        return files
+            .iter()
+            .filter_map(|path| scan_file(project, path))
+            .collect();
+    }
+    let chunk = files.len().div_ceil(workers);
+    let parts: Vec<Vec<FileScan>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .filter_map(|path| scan_file(project, path))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    parts.into_iter().flatten().collect()
+}
+
+/// Call edges for one file (token pass; see build_graph pass 2 notes).
+fn call_edges_for_file(
+    path: &Path,
+    scan: &FileScan,
+    by_name: &HashMap<String, Vec<String>>,
+    common: &HashSet<String>,
+) -> Vec<GEdge> {
+    let mut edges: Vec<GEdge> = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let Ok(file) = std::fs::File::open(path) else {
+        return edges;
+    };
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut current_def: Option<String> = None;
+    let mut def_ix = 0usize;
+    for (index, line) in reader.lines().enumerate() {
+        let Ok(line) = line else { break };
+        while def_ix < scan.defs.len() && scan.defs[def_ix].0 <= index + 1 {
+            current_def = Some(format!("{}::{}", scan.fid, scan.defs[def_ix].1));
+            def_ix += 1;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'(' {
+                i += 1;
+                continue;
+            }
+            let mut start = i;
+            while start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+            {
+                start -= 1;
+            }
+            if i - start >= 4 && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+                if let Ok(name) = std::str::from_utf8(&bytes[start..i]) {
+                    let lower = name.to_lowercase();
+                    if !common.contains(lower.as_str()) {
+                        if let Some(ids) = by_name.get(lower.as_str()) {
+                            for target in ids {
+                                if Some(target.as_str()) != current_def.as_deref() {
+                                    let source =
+                                        current_def.clone().unwrap_or_else(|| scan.fid.clone());
+                                    push_edge_unique(
+                                        &mut edges,
+                                        &mut seen,
+                                        source,
+                                        target.clone(),
+                                        "calls",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    edges
+}
+
 /// Build a graph for `project` by structural extraction.
 pub fn build_graph(project: &Path) -> Graph {
     let files = collect_files(project);
-    let mut scans: Vec<FileScan> = Vec::new();
-    for path in &files {
-        if let Some(scan) = scan_file(project, path) {
-            scans.push(scan);
-        }
-    }
+    let scans: Vec<FileScan> = scan_files_parallel(project, &files);
     // stem → file id (shortest rel path wins)
     let mut by_stem: HashMap<String, String> = HashMap::new();
     for scan in &scans {
@@ -953,56 +1064,121 @@ pub fn build_graph(project: &Path) -> Graph {
             }
         }
     }
-    // Pass 2: name-matched calls (name( attributed to nearest preceding def).
-    let common: HashSet<&str> = by_name
+    // Ubiquitous stdlib method names: call edges to these are noise
+    // (every file "calls" is_empty/map/join), whatever defines them.
+    const CALL_STOPWORDS: [&str; 52] = [
+        "is_empty",
+        "map",
+        "filter",
+        "join",
+        "clone",
+        "iter",
+        "into_iter",
+        "push",
+        "pop",
+        "get_mut",
+        "contains",
+        "insert",
+        "remove",
+        "extend",
+        "format",
+        "to_string",
+        "as_str",
+        "as_bytes",
+        "as_ref",
+        "as_mut",
+        "unwrap",
+        "expect",
+        "collect",
+        "fold",
+        "reduce",
+        "sum",
+        "count",
+        "min",
+        "max",
+        "sort",
+        "sort_by",
+        "reverse",
+        "trim",
+        "split",
+        "replace",
+        "chars",
+        "bytes",
+        "lines",
+        "read",
+        "write",
+        "close",
+        "open",
+        "default",
+        "from_str",
+        "to_owned",
+        "to_vec",
+        "contains_key",
+        "drain",
+        "len",
+        "get",
+        "err",
+        "new",
+    ];
+    let common: HashSet<String> = by_name
         .iter()
-        .filter(|(name, ids)| name.len() < 3 || ids.len() > 8)
-        .map(|(name, _)| name.as_str())
+        .filter(|(name, ids)| {
+            name.len() < 4 || ids.len() > 8 || CALL_STOPWORDS.contains(&name.as_str())
+        })
+        .map(|(name, _)| name.clone())
         .collect();
-    for (path, scan) in files.iter().zip(scans.iter()) {
-        let ext = path
-            .extension()
-            .map(|ext| ext.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if ext == "md" || ext == "txt" {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
-        };
-        let reader = BufReader::with_capacity(64 * 1024, file);
-        let mut current_def: Option<String> = None;
-        let mut def_ix = 0usize;
-        for (index, line) in reader.lines().enumerate() {
-            let Ok(line) = line else { break };
-            while def_ix < scan.defs.len() && scan.defs[def_ix].0 == index + 1 {
-                current_def = Some(format!("{}::{}", scan.fid, scan.defs[def_ix].1));
-                def_ix += 1;
-            }
-            if current_def.is_none() && def_ix < scan.defs.len() && scan.defs[def_ix].0 <= index + 1
-            {
-                current_def = Some(format!("{}::{}", scan.fid, scan.defs[def_ix].1));
-                def_ix += 1;
-            }
-            for (name, ids) in &by_name {
-                if common.contains(name.as_str()) {
-                    continue;
-                }
-                if line.contains(&format!("{name}(")) {
-                    for target in ids {
-                        if Some(target.as_str()) != current_def.as_deref() {
-                            let source = current_def.clone().unwrap_or_else(|| scan.fid.clone());
-                            push_edge(
-                                &mut edges,
-                                &mut edge_seen,
-                                source.clone(),
-                                target.clone(),
-                                "calls",
-                            );
-                        }
-                    }
-                }
-            }
+    // Pass 2: name-matched calls — parallel per-file token passes
+    // (see call_edges_for_file), merged with global dedupe. Deterministic:
+    // chunks are index ranges over the sorted file list.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    let call_files: Vec<(&PathBuf, &FileScan)> = files
+        .iter()
+        .zip(scans.iter())
+        .filter(|(path, _)| {
+            let ext = path
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            ext != "md" && ext != "txt"
+        })
+        .collect();
+    let merged: Vec<GEdge> = if call_files.len() < 64 || workers <= 1 {
+        call_files
+            .iter()
+            .flat_map(|(path, scan)| call_edges_for_file(path, scan, &by_name, &common))
+            .collect()
+    } else {
+        let chunk = call_files.len().div_ceil(workers);
+        let by_name_ref = &by_name;
+        let common_ref = &common;
+        let parts: Vec<Vec<GEdge>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = call_files
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .flat_map(|(path, scan)| {
+                                call_edges_for_file(path, scan, by_name_ref, common_ref)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        parts.into_iter().flatten().collect()
+    };
+    for edge in merged {
+        if edge.source != edge.target
+            && edge_seen.insert((edge.source.clone(), edge.target.clone(), edge.kind.clone()))
+        {
+            edges.push(edge);
         }
     }
     let mut graph = Graph {
