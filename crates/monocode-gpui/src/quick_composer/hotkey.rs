@@ -33,7 +33,7 @@ unsafe extern "C" {
     ) -> i32;
     fn UnregisterEventHotKey(reference: *mut c_void) -> i32;
 }
-pub(super) struct Registration {
+pub(crate) struct Registration {
     hotkey: *mut c_void,
     handler: *mut c_void,
     sender: Box<async_channel::Sender<()>>,
@@ -46,6 +46,13 @@ unsafe extern "C" fn pressed(_next: *mut c_void, _event: *mut c_void, data: *mut
 }
 impl Registration {
     pub fn new(shortcut: &str) -> Result<(Self, async_channel::Receiver<()>), String> {
+        Self::new_with_id(shortcut, 1)
+    }
+
+    pub fn new_with_id(
+        shortcut: &str,
+        id: u32,
+    ) -> Result<(Self, async_channel::Receiver<()>), String> {
         let (code, mods) = parse(shortcut)?;
         let (tx, rx) = async_channel::bounded(1);
         let mut sender = Box::new(tx);
@@ -74,7 +81,7 @@ impl Registration {
                 mods,
                 HotKeyId {
                     signature: u32::from_be_bytes(*b"Mono"),
-                    id: 1,
+                    id,
                 },
                 target,
                 1,

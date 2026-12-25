@@ -9,6 +9,7 @@ mod classic_sidebar;
 mod classic_surface_tests;
 mod classic_surfaces;
 mod file_panes;
+mod floating_capture;
 mod genome;
 mod github_star;
 mod idle_agents;
@@ -912,6 +913,11 @@ pub(crate) struct Shell {
     autopilot_armed: bool,
     autopilot_last_check_ms: i64,
     autopilot_last_scan_ms: i64,
+    floating_window: Option<gpui::WindowHandle<crate::floating_capture::FloatingButton>>,
+    capture_editor_window: Option<gpui::WindowHandle<crate::floating_capture::CaptureEditor>>,
+    floating_hotkeys: Vec<crate::floating_capture::HotkeyRegistration>,
+    floating_last_check_ms: i64,
+    floating_last_counts_ms: i64,
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
     pub(crate) render_passes: usize,
@@ -1310,6 +1316,11 @@ impl Shell {
             autopilot_armed: false,
             autopilot_last_check_ms: 0,
             autopilot_last_scan_ms: 0,
+            floating_window: None,
+            capture_editor_window: None,
+            floating_hotkeys: Vec::new(),
+            floating_last_check_ms: 0,
+            floating_last_counts_ms: 0,
             observations: vec![
                 git_observation,
                 git_changes,
@@ -9450,6 +9461,7 @@ impl Render for Shell {
         }
         self.arm_mesh_delivery(cx);
         self.arm_autopilot(cx);
+        self.arm_floating_capture(window, cx);
         if self.workspace.active.is_some()
             && let Some(view) = self.pending_tool_open.take()
         {

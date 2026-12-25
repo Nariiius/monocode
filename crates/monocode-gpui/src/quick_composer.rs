@@ -19,7 +19,7 @@ use monocode_core::{
 };
 use std::{collections::HashMap, path::PathBuf};
 #[cfg(all(target_os = "macos", not(test)))]
-mod hotkey;
+pub(crate) mod hotkey;
 
 pub(crate) const WIDTH: f32 = 680.;
 pub(crate) const INITIAL_HEIGHT: f32 = 128.;

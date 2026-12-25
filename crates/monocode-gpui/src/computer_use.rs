@@ -891,6 +891,29 @@ impl ComputerUse {
             "Drives your real signed-in Chrome in background tabs via its extension.".to_string(),
             None,
         );
+        let capture_on = monocode_core::capture::load_settings(&self.data_root).enabled;
+        panel = panel.child(
+            button(
+                "computer-floating-capture-toggle",
+                if capture_on {
+                    "Floating Capture: ON (button shows over your apps)"
+                } else {
+                    "Floating Capture: OFF — turn on"
+                },
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let root = monocode_core::mesh::resolve_root(&this.data_root);
+                let mut settings = monocode_core::capture::load_settings(&root);
+                settings.enabled = !settings.enabled;
+                let _ = monocode_core::capture::save_settings(&root, &settings);
+                this.skills_status = Some(if settings.enabled {
+                    "Floating Capture on — the button appears over your apps within seconds".into()
+                } else {
+                    "Floating Capture off".into()
+                });
+                cx.notify();
+            })),
+        );
         panel = panel.child(
             button("computer-install-skills", "Install guidance skills").on_click(cx.listener(
                 |this, _, _, cx| {

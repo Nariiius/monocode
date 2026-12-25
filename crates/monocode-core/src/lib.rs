@@ -72,6 +72,7 @@ pub mod search;
 pub mod settings_sync;
 
 pub mod autopilot;
+pub mod capture;
 pub mod cli;
 pub mod markup;
 pub mod mcp;

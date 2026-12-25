@@ -110,6 +110,17 @@ impl Conversation {
     pub(crate) fn enqueue_prompt_from_shell(&mut self, prompt: String, cx: &mut Context<Self>) {
         self.enqueue_follow_up(prompt, None, cx);
     }
+
+    /// Floating Capture send: queue a prompt with image attachments.
+    pub(crate) fn enqueue_prompt_with_images(
+        &mut self,
+        prompt: String,
+        images: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachments.extend(images);
+        self.enqueue_follow_up(prompt, None, cx);
+    }
     /// Whether a plain follow-up sent now steers the turn rather than queuing;
     /// `invert` flips the preference, as Cmd+Enter does.
     pub(super) fn steers_follow_up(&self, invert: bool, cx: &gpui::App) -> bool {

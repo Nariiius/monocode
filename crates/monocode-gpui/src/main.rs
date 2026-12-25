@@ -32,6 +32,7 @@ mod explorer;
 mod file_editor;
 mod file_icons;
 mod fixtures;
+mod floating_capture;
 mod fonts;
 mod frame_log;
 mod fs_watch;
@@ -351,6 +352,14 @@ fn main() {
     }
     if cli_args.first().is_some_and(|a| a == "autopilot") {
         if let Err(error) = monocode_core::autopilot::cli(&cli_args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "capture") {
+        let root = data_dir();
+        if let Err(error) = monocode_core::capture::cli(&cli_args[1..], &root) {
             eprintln!("{error}");
             std::process::exit(1);
         }

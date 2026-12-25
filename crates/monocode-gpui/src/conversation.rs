@@ -3527,6 +3527,15 @@ impl Conversation {
         cx.notify();
     }
 
+    /// (waiting-for-user, asking-question, working) for the floating button.
+    pub(crate) fn floating_counts(&self) -> (bool, bool, bool) {
+        (
+            self.approvals.front().is_some(),
+            !self.questions.is_empty(),
+            self.busy,
+        )
+    }
+
     /// Front approval (id, title+detail) for hard-limit classification.
     pub(crate) fn autopilot_pending_approval(&self) -> Option<(String, String)> {
         self.approvals.front().map(|approval| {
