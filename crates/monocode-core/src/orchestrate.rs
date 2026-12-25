@@ -359,7 +359,9 @@ pub fn coordinator_prompt(
          short progress notes between dispatches; stop and escalate to the user (plain message) \
          if a dependency fails in a way that blocks the goal. Plan delegate tasks default to \
          mode worktree (each runs in its own clean workspace); use shared only when a task must \
-         edit this checkout directly.",
+         edit this checkout directly. Use delegate_async for parallel background work: it returns \
+         immediately and the worker messages you back when done, so you can keep talking to the \
+         user meanwhile.",
     );
     prompt
 }

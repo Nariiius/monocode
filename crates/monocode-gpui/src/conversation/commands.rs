@@ -19,6 +19,7 @@ pub(super) enum LocalCommand<'a> {
     Captain(&'a str),
     AddTasks(&'a str),
     PromoteQueue { delegate: bool },
+    AddAgent(&'a str),
     SendAt(&'a str),
     SendList,
     SendCancel(&'a str),
@@ -80,6 +81,9 @@ impl Conversation {
             return Some(LocalCommand::PromoteQueue {
                 delegate: args.split_whitespace().any(|arg| arg == "--delegate"),
             });
+        }
+        if let Some(args) = monocode_core::composer::consume_command(text, "add-agent") {
+            return Some(LocalCommand::AddAgent(args));
         }
         if let Some(args) = monocode_core::composer::consume_command(text, "send-at") {
             return Some(LocalCommand::SendAt(args));
@@ -175,6 +179,32 @@ impl Conversation {
             }
             LocalCommand::PromoteQueue { delegate } => {
                 self.promote_queue_command(delegate, cx);
+            }
+            LocalCommand::AddAgent(args) => {
+                let args = args.trim().to_owned();
+                let mut parts = args.splitn(2, char::is_whitespace);
+                let provider = parts.next().unwrap_or("").to_string();
+                let model = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_string);
+                match monocode_core::provider::Kind::parse(&provider) {
+                    Some(kind) if !kind.is_web() => {
+                        let target = monocode_core::response::Target {
+                            provider: kind.id().into(),
+                            model,
+                            effort: None,
+                            settings: Default::default(),
+                        };
+                        let profile = self.settings.account.clone();
+                        self.add_room_agent(target, profile, cx);
+                    }
+                    _ => {
+                        self.status = "Usage: /add-agent <provider> [model] — e.g. /add-agent kiro claude-sonnet-4.5".into();
+                        cx.notify();
+                    }
+                }
             }
             LocalCommand::SendAt(args) => {
                 let args = args.to_owned();

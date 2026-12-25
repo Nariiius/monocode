@@ -15,6 +15,8 @@ pub(super) struct State {
     loaded: bool,
     loading: bool,
     preparing: bool,
+    /// Room header "+ Agent" provider picker row is open.
+    pub(super) add_open: bool,
     finishing: bool,
     generation: u64,
     accepted: bool,
@@ -187,6 +189,22 @@ impl Conversation {
         })
         .detach();
     }
+    fn leave_room_agent(&mut self, actor: String, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let session_id = self.summary.id;
+        let work = cx
+            .background_executor()
+            .spawn(async move { locked(&store)?.leave_room_actor(session_id, &actor) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(state) => this.install_room(state, cx),
+                Err(error) => this.status = error,
+            });
+        })
+        .detach();
+    }
+
     fn select_room_agent(&mut self, actor: String, cx: &mut Context<Self>) {
         if self.room.preparing {
             return;
@@ -862,6 +880,22 @@ impl Conversation {
                                 .child(effort),
                         )
                     })
+                    .when(id != "primary", |d| {
+                        let leave_id = id.clone();
+                        d.child(
+                            div()
+                                .id(format!("room-leave-{leave_id}"))
+                                .role(Role::Button)
+                                .aria_label("Remove agent from room")
+                                .text_size(px(13.))
+                                .text_color(content(0.55))
+                                .child("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.leave_room_agent(leave_id.clone(), cx);
+                                })),
+                        )
+                    })
                     .aria_label(format!("Send to {name} using {}", actor.provider))
                     .when(selected, |d| d.bg(content(0.08)).child(icon("check", 12.)))
                     .on_click(
@@ -869,6 +903,25 @@ impl Conversation {
                     ),
             );
         }
+        bar = bar.child(
+            div()
+                .id("room-add-agent")
+                .role(Role::Button)
+                .aria_label("Add an agent to this room")
+                .min_h(px(28.))
+                .px(px(8.))
+                .rounded_md()
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(content(0.6))
+                .hover(|s| s.bg(content(0.08)))
+                .child("+ Agent")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.room.add_open = !this.room.add_open;
+                    cx.notify();
+                })),
+        );
         if let Some(next) = state.pending_handoff.clone() {
             bar = bar.child(
                 workspace_button(
@@ -893,7 +946,60 @@ impl Conversation {
                     .on_click(cx.listener(|this, _, _, cx| this.stop_room(cx))),
             );
         }
-        Some(bar.into_any_element())
+        if self.room.add_open {
+            let mut picker = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(content(0.45))
+                        .child("Add agent:"),
+                );
+            for kind in Kind::ALL.into_iter().filter(|kind| !kind.is_web()) {
+                let provider = kind.id().to_string();
+                picker = picker.child(
+                    div()
+                        .id(format!("room-add-provider-{provider}"))
+                        .role(Role::Button)
+                        .aria_label(format!("Add {} agent", kind.label()))
+                        .min_h(px(26.))
+                        .px(px(8.))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(content(0.7))
+                        .hover(|s| s.bg(content(0.08)))
+                        .child(kind.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.room.add_open = false;
+                            let target = monocode_core::response::Target {
+                                provider: provider.clone(),
+                                model: None,
+                                effort: None,
+                                settings: Default::default(),
+                            };
+                            let profile = this.settings.account.clone();
+                            this.add_room_agent(target, profile, cx);
+                        })),
+                );
+            }
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(bar)
+                    .child(picker)
+                    .into_any_element(),
+            )
+        } else {
+            Some(bar.into_any_element())
+        }
     }
 }
 

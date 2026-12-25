@@ -547,3 +547,25 @@ fn nested_handoffs_return_in_order_and_preserve_read_only_mode() {
         assert!(next.read_only);
     }
 }
+
+#[test]
+fn leaving_actor_disables_join_and_restores_primary_recipient() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (session, state) = setup(&store, "omp");
+    let extra = state
+        .actors
+        .iter()
+        .find(|actor| actor.id != "primary")
+        .map(|actor| actor.id.clone())
+        .unwrap();
+    assert_eq!(state.recipient, extra);
+    assert!(store.leave_room_actor(session.id, "primary").is_err());
+    let after = store.leave_room_actor(session.id, &extra).unwrap();
+    let actor = after.actors.iter().find(|a| a.id == extra).unwrap();
+    assert!(!actor.joined);
+    assert_eq!(after.recipient, "primary");
+    // Persisted, not just in the returned snapshot.
+    let reloaded = store.room(session.id).unwrap().unwrap();
+    assert_eq!(reloaded.recipient, "primary");
+    assert!(!reloaded.actors.iter().find(|a| a.id == extra).unwrap().joined);
+}

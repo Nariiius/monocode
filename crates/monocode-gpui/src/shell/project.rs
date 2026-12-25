@@ -93,7 +93,13 @@ pub(crate) struct ProjectView {
     connectors: std::cell::RefCell<Option<Vec<ConnectorRow>>>,
     connector_feedback: std::cell::RefCell<Option<String>>,
     orch_plans: std::cell::RefCell<Option<Vec<monocode_core::orchestrate::Plan>>>,
-    remote_cache: std::cell::RefCell<Option<monocode_core::remote_control::Settings>>,
+    remote_cache: std::cell::RefCell<
+        Option<(
+            monocode_core::remote_control::Settings,
+            usize,
+            Vec<monocode_core::remote_control::Reply>,
+        )>,
+    >,
     store: crate::runtime::Database,
     prompt_input: gpui::Entity<Input>,
     prompt_results: std::cell::RefCell<Vec<monocode_core::search::PromptHit>>,
@@ -557,13 +563,28 @@ impl ProjectView {
         cx.notify();
     }
 
-    fn remote_settings(&self) -> monocode_core::remote_control::Settings {
+    /// Settings + pending count + recent replies, loaded once and cached
+    /// (previously re-read from disk on every render of this section).
+    fn remote_snapshot(
+        &self,
+    ) -> (
+        monocode_core::remote_control::Settings,
+        usize,
+        Vec<monocode_core::remote_control::Reply>,
+    ) {
         if self.remote_cache.borrow().is_none() {
-            *self.remote_cache.borrow_mut() = Some(monocode_core::remote_control::load_settings(
-                &self.orch_root(),
+            let root = self.orch_root();
+            *self.remote_cache.borrow_mut() = Some((
+                monocode_core::remote_control::load_settings(&root),
+                monocode_core::remote_control::pending_notes(&root).len(),
+                monocode_core::remote_control::recent_replies(&root, 2),
             ));
         }
         self.remote_cache.borrow().clone().unwrap_or_default()
+    }
+
+    fn remote_settings(&self) -> monocode_core::remote_control::Settings {
+        self.remote_snapshot().0
     }
 
     fn remote_changed(&mut self, cx: &mut Context<Self>) {
@@ -1466,9 +1487,9 @@ impl Render for ProjectView {
                 list = list.child(section("Remote control (chat bot)"));
                 {
                     use monocode_core::remote_control::Sends;
-                    let settings = self.remote_settings();
+                    let (settings, pending, recent_replies) = self.remote_snapshot();
                     let root = self.orch_root();
-                    let pending = monocode_core::remote_control::pending_notes(&root).len();
+                    let _ = &root;
                     list = list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(
                         format!(
                             "{} · {} · sends: {} · {} note{} waiting",
@@ -1575,7 +1596,7 @@ impl Render for ProjectView {
                                  need a decision. Approvals stay in MonoCode.",
                             ),
                     );
-                    for reply in monocode_core::remote_control::recent_replies(&root, 2) {
+                    for reply in &recent_replies {
                         list = list.child(
                             div()
                                 .px(px(12.))

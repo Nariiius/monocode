@@ -45,7 +45,7 @@ fn wait_for(action: &str) -> Duration {
         "delegate_task" => Duration::from_secs(1800),
         "steer_task" => Duration::from_secs(30),
         "message_agent" => Duration::from_secs(30),
-        "plan_create" | "plan_status" | "plan_complete" | "project_tasks" => {
+        "plan_create" | "plan_status" | "plan_complete" | "project_tasks" | "delegate_async" => {
             Duration::from_secs(30)
         }
         _ => Duration::from_secs(600),
@@ -149,7 +149,7 @@ impl Server {
     }
 }
 
-pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?,preset?}  (model is pinned; never silently changed)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)
+pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?,preset?}  (model is pinned; never silently changed; blocks until the worker finishes)\ndelegate_async {provider,model,task,mode?,files?,account?,effort?,timeout_secs?}  (fire-and-forget: returns immediately, worker runs in background and messages this session when done — think and talk at the same time)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)
 steer_task {call_id?,text}  (send a follow-up message to a running delegate worker; call_id from its delegate_task result context, or omit when exactly one is running)
 message_agent {to,text}  (queue a message to another MonoCode session by title/provider/id, or @everyone for same-project broadcast; delivery is asynchronous)
 plan_create {title?,goal,tasks:[{id?,title,kind:{kind:delegate,provider,model,mode?}|{kind:session,session_id}|{kind:manual},depends_on?}]}  (coordinator: create a dispatch plan; ready delegate tasks start automatically in the app)
@@ -192,6 +192,24 @@ fn execute_local(action: &str, input: Value, id: &str) -> Result<Value, String> 
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let now = crate::time::now_ms() as i64;
     let cancel = Arc::new(AtomicBool::new(false));
+    if action == "delegate_async" {
+        // Detached worker: spawn this same binary running a synchronous
+        // delegate_task, then return immediately. Standalone results are
+        // not meshed back (no app inbox); in-app the bridge path does.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let spawned = std::process::Command::new(exe)
+            .args(["delegate", "delegate_task", "--json", &input.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        return match spawned {
+            Ok(_child) => Ok(
+                json!({"ok": true, "result": {"spawned": true, "note": "Worker detached in background. In standalone CLI mode its result is not meshed back; inside MonoCode, delegate_async messages this session when done."}}),
+            ),
+            Err(error) => Err(format!("failed to spawn worker: {error}")),
+        };
+    }
     if action == "verify_changes" {
         let commands: Vec<crate::delegation::CommandSpec> =
             serde_json::from_value(input.get("commands").cloned().unwrap_or_else(|| json!([])))
@@ -382,6 +400,7 @@ pub fn client(args: &[String]) -> Result<Value, String> {
             | "plan_status"
             | "plan_complete"
             | "project_tasks"
+            | "delegate_async"
     ) {
         return Err(format!(
             "Unknown delegation action '{action}'; run `delegate help`"
@@ -566,6 +585,21 @@ pub fn mcp_stdio() -> Result<(), String> {
                         "preset":{"type":"string","description":"Named delegation preset supplying provider/model defaults (explicit fields win)"},
                     }),
                     &["provider", "model", "request"],
+                ),
+                tool(
+                    "delegate_async",
+                    "Fire-and-forget delegation: same input as delegate_task, but returns immediately while the worker runs in the background. When it finishes, its result is delivered into this session as a message — delegate parallel work and keep working meanwhile.",
+                    json!({
+                        "provider":{"type":"string"},
+                        "model":{"type":"string"},
+                        "task":{"type":"string"},
+                        "mode":{"type":"string","enum":["shared","worktree","read_only"]},
+                        "files":{"type":"array","items":{"type":"string"}},
+                        "account":{"type":"string"},
+                        "effort":{"type":"string"},
+                        "timeout_secs":{"type":"integer","minimum":10,"maximum":1800},
+                    }),
+                    &["provider", "model", "task"],
                 ),
                 tool(
                     "steer_task",

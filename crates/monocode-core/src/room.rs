@@ -433,6 +433,29 @@ impl Store {
         self.save_room(session.id, &mut state)?;
         Ok(state)
     }
+
+    /// An actor leaves the room (`joined = false`). The primary agent
+    /// and a currently-working actor cannot leave.
+    pub fn leave_room_actor(&self, session: i64, actor_id: &str) -> Result<State, String> {
+        let mut state = self.room(session)?.ok_or("This session is not in a room")?;
+        if actor_id == "primary" {
+            return Err("The primary agent cannot leave its own room".into());
+        }
+        if state.working == actor_id {
+            return Err("That agent is working right now".into());
+        }
+        let actor = state
+            .actors
+            .iter_mut()
+            .find(|actor| actor.id == actor_id)
+            .ok_or("No such actor in this room")?;
+        actor.joined = false;
+        if state.recipient == actor_id {
+            state.recipient = "primary".into();
+        }
+        self.save_room(session, &mut state)?;
+        Ok(state)
+    }
     pub fn select_room_actor(&self, session: i64, actor: &str) -> Result<State, String> {
         let mut state = self.room(session)?.ok_or("Room was removed")?;
         state.actor(actor)?;

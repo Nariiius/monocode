@@ -318,6 +318,11 @@ fn complete_commands(
             "Convert all queued messages into project tasks: /promote-queue [--delegate] spawns a worker per task",
         ),
         (
+            "add-agent",
+            "Add room agent",
+            "Add an agent to this room: /add-agent <provider> [model]",
+        ),
+        (
             "captain",
             "Captain orchestrator",
             "Start a coordinator session for a goal: /captain <goal> — it plans tasks and dispatches specialist agents",

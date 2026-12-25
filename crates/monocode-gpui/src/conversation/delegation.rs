@@ -387,6 +387,7 @@ impl Conversation {
             "plan_status" => self.delegate_plan_status(call, cx),
             "plan_complete" => self.delegate_plan_complete(call, cx),
             "project_tasks" => self.delegate_project_tasks(call, cx),
+            "delegate_async" => self.delegate_async(call, cx),
             "delegate_task" => self.delegate_run(call, false, cx),
             "review_changes" => self.delegate_run(call, true, cx),
             _ => {
@@ -544,6 +545,56 @@ impl Conversation {
         self.dispatch_ready_plan(&plan, cx);
         self.conclude_plan_if_complete(&plan, cx);
         cx.notify();
+    }
+
+    /// Fire-and-forget delegation: spawn the worker, reply NOW, and let
+    /// the collector message this session when it finishes — the lead
+    /// keeps thinking/talking while workers run (GrokBot-style async).
+    fn delegate_async(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
+        let task_id = format!("async-{}", monocode_core::time::now_ms());
+        let label: String = call
+            .input
+            .get("task")
+            .and_then(|v| v.as_str())
+            .unwrap_or("task")
+            .chars()
+            .take(60)
+            .collect();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let worker_call = delegation::bridge::Call {
+            actor: "async".into(),
+            id: task_id.clone(),
+            action: "delegate_task".into(),
+            input: call.input.clone(),
+            reply: reply_tx,
+        };
+        self.delegate_run(worker_call, false, cx);
+        let _ = call.reply.send(Ok(json!({
+            "spawned": true,
+            "id": task_id,
+            "note": "Worker running in background; its result will arrive here as a message. Keep working.",
+        })));
+        let waiting = cx
+            .background_executor()
+            .spawn(async move { reply_rx.recv() });
+        cx.spawn(async move |this, cx| {
+            let result = waiting.await;
+            let _ = this.update(cx, |this, cx| {
+                let text = match result {
+                    Ok(Ok(value)) => format!(
+                        "[Async worker done: {label}] {}",
+                        value["answer"]
+                            .as_str()
+                            .or_else(|| value["outcome"].as_str())
+                            .unwrap_or("(no summary returned)")
+                    ),
+                    Ok(Err(error)) => format!("[Async worker failed: {label}] {error}"),
+                    Err(_) => format!("[Async worker channel closed: {label}]"),
+                };
+                this.enqueue_prompt_from_shell(text, cx);
+            });
+        })
+        .detach();
     }
 
     fn delegate_project_tasks(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {

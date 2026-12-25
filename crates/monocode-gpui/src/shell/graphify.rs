@@ -14,7 +14,7 @@ pub(crate) enum Event {
 
 enum State {
     Loading,
-    Ready(monocode_core::graphify::Graph),
+    Ready(GraphCache),
     Missing,
     Failed(String),
 }
@@ -60,6 +60,117 @@ where
         .into_any_element()
 }
 
+/// Derived indexes computed ONCE per graph load. Rendering used to
+/// clone the whole graph and rebuild adjacency/gods/communities every
+/// frame — on a 30k-edge graph that was the view's visible jank.
+struct GraphCache {
+    graph: monocode_core::graphify::Graph,
+    gods: Vec<(String, String, usize)>,
+    communities: Vec<(usize, Vec<String>)>,
+    adjacency: std::collections::HashMap<String, Vec<(String, String)>>,
+    index: std::collections::HashMap<String, usize>,
+}
+
+impl GraphCache {
+    fn new(graph: monocode_core::graphify::Graph) -> Self {
+        let gods = graph
+            .god_nodes(15)
+            .into_iter()
+            .map(|(node, degree)| (node.id.clone(), node.label.clone(), degree))
+            .collect();
+        let communities = graph
+            .communities()
+            .into_iter()
+            .map(|(id, members)| (id, members.iter().map(|node| node.id.clone()).collect()))
+            .collect();
+        let mut adjacency: std::collections::HashMap<String, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for node in &graph.nodes {
+            adjacency.insert(node.id.clone(), Vec::new());
+        }
+        for edge in &graph.edges {
+            adjacency
+                .entry(edge.source.clone())
+                .or_default()
+                .push((edge.target.clone(), edge.kind.clone()));
+            if !graph.directed {
+                adjacency
+                    .entry(edge.target.clone())
+                    .or_default()
+                    .push((edge.source.clone(), edge.kind.clone()));
+            }
+        }
+        let index = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(ix, node)| (node.id.clone(), ix))
+            .collect();
+        Self {
+            graph,
+            gods,
+            communities,
+            adjacency,
+            index,
+        }
+    }
+
+    fn node(&self, id: &str) -> Option<&monocode_core::graphify::GNode> {
+        self.index.get(id).map(|ix| &self.graph.nodes[*ix])
+    }
+
+    fn explain(&self, id: &str) -> Option<String> {
+        let node = self.node(id)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut labels: Vec<&str> = Vec::new();
+        if let Some(neighbors) = self.adjacency.get(id) {
+            for (neighbor_id, _) in neighbors {
+                if seen.insert(neighbor_id.as_str()) {
+                    if let Some(other) = self.node(neighbor_id) {
+                        labels.push(other.label.as_str());
+                    }
+                }
+            }
+        }
+        let mut text = format!("{} ({})", node.label, node.kind);
+        if let Some(file) = &node.file {
+            text.push_str(&format!(" — {file}"));
+            if let Some(line) = node.line {
+                text.push_str(&format!(":{line}"));
+            }
+        }
+        if let Some(community) = node.community {
+            let size = self
+                .graph
+                .nodes
+                .iter()
+                .filter(|other| other.community == Some(community))
+                .count();
+            text.push_str(&format!("; in community {community} ({size} nodes)"));
+        }
+        text.push_str(&format!(
+            "; {} connection{}",
+            labels.len(),
+            if labels.len() == 1 { "" } else { "s" }
+        ));
+        if !labels.is_empty() {
+            text.push_str(&format!(
+                ": {}",
+                labels
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if labels.len() > 8 {
+                text.push_str(&format!(" +{} more", labels.len() - 8));
+            }
+        }
+        Some(text)
+    }
+}
+
 impl GraphifyView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self {
@@ -100,7 +211,7 @@ impl GraphifyView {
         self.path_result.clear();
         self.path_error = None;
         self.state = match monocode_core::graphify::load_graphify_out(&self.project) {
-            Some(graph) => State::Ready(graph),
+            Some(graph) => State::Ready(GraphCache::new(graph)),
             None => State::Missing,
         };
         cx.notify();
@@ -125,7 +236,8 @@ impl GraphifyView {
             let _ = this.update(cx, |this, cx| {
                 if this.generation == generation {
                     this.selected = graph.god_nodes(1).first().map(|(node, _)| node.id.clone());
-                    this.state = if graph.nodes.is_empty() {
+                    let graph = GraphCache::new(graph);
+                    this.state = if graph.graph.nodes.is_empty() {
                         State::Failed(format!(
                             "No supported files found under {}",
                             this.project.display()
@@ -144,7 +256,7 @@ impl GraphifyView {
         let question = self.query_input.read(cx).content.trim().to_string();
         self.community_filter = None;
         if let State::Ready(graph) = &self.state {
-            self.results = graph.query(&question, 40);
+            self.results = graph.graph.query(&question, 40);
         }
         cx.notify();
     }
@@ -155,7 +267,7 @@ impl GraphifyView {
         self.path_result.clear();
         self.path_error = None;
         if let State::Ready(graph) = &self.state {
-            match graph.shortest_path(&from, &to) {
+            match graph.graph.shortest_path(&from, &to) {
                 Some(path) => self.path_result = path,
                 None => {
                     self.path_error = Some(format!(
@@ -169,7 +281,7 @@ impl GraphifyView {
 
     fn node_row(
         cx: &mut Context<Self>,
-        graph: &monocode_core::graphify::Graph,
+        graph: &GraphCache,
         id: &str,
         ix: usize,
     ) -> gpui::AnyElement {
@@ -237,10 +349,10 @@ impl Render for GraphifyView {
         let header_stats = match &self.state {
             State::Ready(graph) => format!(
                 "{} nodes · {} edges · {} communities · {}",
-                graph.nodes.len(),
-                graph.edges.len(),
-                graph.communities().len(),
-                graph.source,
+                graph.graph.nodes.len(),
+                graph.graph.edges.len(),
+                graph.communities.len(),
+                graph.graph.source,
             ),
             State::Loading => "building…".to_string(),
             State::Missing => "no graph yet".to_string(),
@@ -322,7 +434,6 @@ impl Render for GraphifyView {
                 .child(error.clone())
                 .into_any_element(),
             State::Ready(graph) => {
-                let graph = graph.clone();
                 let mut left = div()
                     .w(px(340.))
                     .flex_shrink_0()
@@ -352,11 +463,13 @@ impl Render for GraphifyView {
                             .child(format!("Community {community}")),
                     );
                     let members: Vec<String> = graph
-                        .nodes
+                        .communities
                         .iter()
-                        .filter(|node| node.community == Some(community))
+                        .find(|(cid, _)| *cid == community)
+                        .map(|(_, members)| members.clone())
+                        .unwrap_or_default()
+                        .into_iter()
                         .take(40)
-                        .map(|node| node.id.clone())
                         .collect();
                     for (ix, id) in members.iter().enumerate() {
                         left = left.child(Self::node_row(cx, &graph, id, 1000 + ix));
@@ -388,13 +501,14 @@ impl Render for GraphifyView {
                             .text_color(content(0.6))
                             .child("God nodes"),
                     );
-                    for (ix, (node, degree)) in graph.god_nodes(12).iter().enumerate() {
-                        let id = node.id.clone();
+                    for (ix, (id, label, degree)) in graph.gods.iter().take(12).enumerate() {
+                        let id = id.clone();
+                        let label = label.clone();
                         left = left.child(
                             div()
                                 .id(format!("graphify-god-{ix}"))
                                 .role(Role::Button)
-                                .aria_label(node.label.clone())
+                                .aria_label(label.clone())
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -416,7 +530,7 @@ impl Render for GraphifyView {
                                         .min_w_0()
                                         .truncate()
                                         .text_size(px(12.))
-                                        .child(node.label.clone()),
+                                        .child(label.clone()),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected = Some(id.clone());
@@ -434,12 +548,13 @@ impl Render for GraphifyView {
                         .text_color(content(0.6))
                         .child("Communities"),
                 );
-                for (ix, (community, members)) in graph.communities().iter().take(15).enumerate() {
+                for (ix, (community, members)) in graph.communities.iter().take(15).enumerate() {
                     let community = *community;
-                    let sample: Vec<&str> = members
+                    let sample: Vec<String> = members
                         .iter()
                         .take(4)
-                        .map(|node| node.label.as_str())
+                        .filter_map(|member_id| graph.node(member_id))
+                        .map(|node| node.label.clone())
                         .collect();
                     left = left.child(
                         div()
@@ -511,13 +626,30 @@ impl Render for GraphifyView {
                                 .text_color(content(0.6))
                                 .child("Neighbors"),
                         );
-                        for (ix, (edge, other)) in graph.neighbors(&id).iter().take(30).enumerate() {
-                            let other_id = other.id.clone();
+                        let mut seen_nb = std::collections::HashSet::new();
+                        let neighbor_rows: Vec<(String, String, String)> = graph
+                            .adjacency
+                            .get(id.as_str())
+                            .map(|list| {
+                                list.iter()
+                                    .filter(|(nid, _)| seen_nb.insert(nid.clone()))
+                                    .filter_map(|(nid, kind)| {
+                                        graph.node(nid).map(|node| {
+                                            (kind.clone(), node.label.clone(), nid.clone())
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (ix, (edge_kind, other_label, other_id)) in
+                            neighbor_rows.iter().take(30).enumerate()
+                        {
+                            let other_id = other_id.clone();
                             right = right.child(
                                 div()
                                     .id(format!("graphify-neighbor-{ix}"))
                                     .role(Role::Button)
-                                    .aria_label(other.label.clone())
+                                    .aria_label(other_label.clone())
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -530,7 +662,7 @@ impl Render for GraphifyView {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(content(0.5))
-                                            .child(format!("{} →", edge.kind)),
+                                            .child(format!("{} →", edge_kind)),
                                     )
                                     .child(
                                         div()
@@ -538,7 +670,7 @@ impl Render for GraphifyView {
                                             .min_w_0()
                                             .truncate()
                                             .text_size(px(12.))
-                                            .child(other.label.clone()),
+                                            .child(other_label.clone()),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected = Some(other_id.clone());
