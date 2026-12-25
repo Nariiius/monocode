@@ -118,6 +118,8 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Genome", OpenGenome),
             MenuItem::action("Project", OpenProjectOps),
             MenuItem::action("Issues", OpenInbox),
+            MenuItem::action("Kanban", OpenKanban),
+            MenuItem::action("System Monitor", OpenMonitor),
             MenuItem::action("Notes", OpenNotes),
             MenuItem::action("Emergency Stop Automation", EmergencyStopAutomation),
             MenuItem::action("Toggle Terminal", ToggleTerminal),

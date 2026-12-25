@@ -655,6 +655,21 @@ impl Inbox {
             .cloned()
             .collect()
     }
+    /// Open a specific bead in the Beads source (from the Kanban board).
+    pub(crate) fn open_bead(
+        &mut self,
+        project: &std::path::Path,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.source = "beads".to_string();
+        if !self.projects.iter().any(|known| known == project) {
+            self.projects.push(project.to_path_buf());
+        }
+        self.load_beads();
+        self.select(format!("beads:{id}"), cx);
+    }
+
     fn item(&self) -> Option<Item> {
         if let Some(item) = self
             .snapshot

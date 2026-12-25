@@ -15,10 +15,12 @@ mod github_star;
 mod idle_agents;
 #[cfg(test)]
 mod image_lightbox_tests;
+mod kanban;
 mod layout;
 mod live_agents;
 mod mobile_host;
 mod mobile_usage;
+mod monitor;
 mod mono_panes;
 pub(crate) mod monos;
 mod new_chat_choice;
@@ -148,6 +150,8 @@ actions!(
         GoToFile,
         OpenCommandPalette,
         OpenInbox,
+        OpenKanban,
+        OpenMonitor,
         OpenAttention,
         OpenGenome,
         OpenProjectOps,
@@ -760,6 +764,8 @@ pub(crate) struct Shell {
     /// The sidebar's Notes count; `None` until the store has answered.
     note_count: Option<usize>,
     inbox: Option<Entity<crate::inbox::Inbox>>,
+    kanban: Option<Entity<kanban::Kanban>>,
+    monitor: Option<Entity<monitor::Monitor>>,
     attention: Option<Entity<attention::AttentionView>>,
     genome: Option<Entity<genome::GenomeView>>,
     project: Option<Entity<project::ProjectView>>,
@@ -1194,6 +1200,8 @@ impl Shell {
             notes: None,
             note_count: None,
             inbox: None,
+            kanban: None,
+            monitor: None,
             attention: None,
             genome: None,
             project: None,
@@ -9816,6 +9824,10 @@ impl Render for Shell {
                 this.open_settings(crate::settings::Section::General, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenInbox, window, cx| this.open_inbox(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenKanban, window, cx| this.open_kanban(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenMonitor, window, cx| this.open_monitor(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &OpenAttention, window, cx| this.open_attention(window, cx)),
             )

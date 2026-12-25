@@ -718,6 +718,8 @@ impl Shell {
                     ("Needs You", "alert-circle"),
                     ("Genome", "eye"),
                     ("Project", "hammer"),
+                    ("Kanban", "dashboard"),
+                    ("System Monitor", "gauge"),
                 ]
                 .into_iter()
                 .filter(|(label, _)| match *label {
@@ -817,6 +819,8 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, window, cx| match label {
                             "New" => this.new_chat(cx),
                             "Issues" => this.open_inbox(window, cx),
+                            "Kanban" => this.open_kanban(window, cx),
+                            "System Monitor" => this.open_monitor(window, cx),
                             "Notes" => this.open_notes(window, cx),
                             "Automations" => this.open_automations(window, cx),
                             "Needs You" => this.open_attention(window, cx),

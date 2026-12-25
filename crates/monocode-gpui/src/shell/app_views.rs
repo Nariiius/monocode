@@ -1067,6 +1067,8 @@ impl Shell {
                 .map(IntoElement::into_any_element),
             AppView::ComputerUse => self.computer_use.clone().map(IntoElement::into_any_element),
             AppView::Browser => self.browser.clone().map(IntoElement::into_any_element),
+            AppView::Kanban => self.kanban.clone().map(IntoElement::into_any_element),
+            AppView::Monitor => self.monitor.clone().map(IntoElement::into_any_element),
         }
     }
 
@@ -1107,6 +1109,8 @@ impl Shell {
                 self.computer_use.as_ref().map(|view| view.focus_handle(cx))
             }
             Some(AppView::Browser) => self.browser.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::Kanban) => self.kanban.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::Monitor) => self.monitor.as_ref().map(|view| view.focus_handle(cx)),
             None => return false,
         };
         if let Some(focus) = focus {
@@ -1158,6 +1162,58 @@ impl Shell {
             inbox.update(cx, |inbox, cx| inbox.refresh(cx));
         }
         self.show_app_view(AppView::Inbox, window, cx);
+    }
+
+    pub(super) fn open_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        self.ensure_kanban(window, cx);
+        if let Some(view) = &self.kanban {
+            let projects = self.workspace.projects.clone();
+            view.update(cx, |view, cx| view.set_projects(projects, cx));
+        }
+        self.show_app_view(AppView::Kanban, window, cx);
+    }
+
+    pub(super) fn ensure_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kanban.is_none() {
+            let view = cx.new(|cx| kanban::Kanban::new(cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &kanban::Event, window, cx| match event {
+                    kanban::Event::Close => this.close_app_view(window, cx),
+                    kanban::Event::OpenBead { project, id } => {
+                        this.open_inbox(window, cx);
+                        if let Some(inbox) = &this.inbox {
+                            let project = project.clone();
+                            let id = id.clone();
+                            inbox.update(cx, |inbox, cx| inbox.open_bead(&project, &id, cx));
+                        }
+                    }
+                },
+            ));
+            self.kanban = Some(view);
+        }
+    }
+
+    pub(super) fn open_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        self.ensure_monitor(window, cx);
+        self.show_app_view(AppView::Monitor, window, cx);
+    }
+
+    pub(super) fn ensure_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.monitor.is_none() {
+            let view = cx.new(|cx| monitor::Monitor::new(cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &monitor::Event, window, cx| match event {
+                    monitor::Event::Close => this.close_app_view(window, cx),
+                },
+            ));
+            self.monitor = Some(view);
+        }
     }
 
     pub(super) fn open_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {

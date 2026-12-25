@@ -859,6 +859,8 @@ impl Shell {
                     (workspace::AppView::Limits, true),
                     (workspace::AppView::ComputerUse, true),
                     (workspace::AppView::Browser, true),
+                    (workspace::AppView::Kanban, true),
+                    (workspace::AppView::Monitor, true),
                 ]
                 .into_iter()
                 .filter(|(_, v)| *v)
@@ -882,6 +884,8 @@ impl Shell {
                             workspace::AppView::ProviderLimits => "rail-provider-limits",
                             workspace::AppView::ComputerUse => "rail-computer-use",
                             workspace::AppView::Browser => "rail-browser",
+                            workspace::AppView::Kanban => "rail-kanban",
+                            workspace::AppView::Monitor => "rail-monitor",
                         },
                         view.label(),
                         glyph,
@@ -918,6 +922,8 @@ impl Shell {
                                 }
                                 workspace::AppView::ComputerUse => this.open_computer_use(w, cx),
                                 workspace::AppView::Browser => this.open_browser(w, cx),
+                                workspace::AppView::Kanban => this.open_kanban(w, cx),
+                                workspace::AppView::Monitor => this.open_monitor(w, cx),
                             }
                         }
                     }))

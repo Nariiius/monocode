@@ -200,6 +200,8 @@ impl Shell {
                 app_views::AppView::ProviderLimits => self.open_provider_limits(window, cx),
                 app_views::AppView::ComputerUse => self.open_computer_use(window, cx),
                 app_views::AppView::Browser => self.open_browser(window, cx),
+                app_views::AppView::Kanban => self.open_kanban(window, cx),
+                app_views::AppView::Monitor => self.open_monitor(window, cx),
             },
             TitleTab::Session(id) => {
                 let focus = self.workspace.tab_focus(*id);

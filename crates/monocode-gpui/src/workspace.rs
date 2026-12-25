@@ -19,6 +19,8 @@ pub(crate) enum AppView {
     ProviderLimits,
     ComputerUse,
     Browser,
+    Kanban,
+    Monitor,
 }
 impl AppView {
     pub fn label(self) -> &'static str {
@@ -33,6 +35,8 @@ impl AppView {
             Self::Limits => "Limits",
             Self::ProviderLimits => "Provider limits",
             Self::ComputerUse => "Computer Use",
+            Self::Kanban => "Kanban",
+            Self::Monitor => "System Monitor",
             Self::Browser => "Browser",
         }
     }
@@ -48,6 +52,8 @@ impl AppView {
             Self::Limits => "gauge",
             Self::ProviderLimits => "gauge",
             Self::ComputerUse => "computer",
+            Self::Kanban => "dashboard",
+            Self::Monitor => "gauge",
             Self::Browser => "globe",
         }
     }
