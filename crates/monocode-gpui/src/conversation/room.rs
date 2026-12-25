@@ -214,6 +214,37 @@ impl Conversation {
     pub(super) fn room_pending(&self) -> bool {
         self.room.preparing || self.room.finishing || (self.room.loading && self.in_room())
     }
+    /// Actor ids mentioned in `text` (@Name, @id, or @everyone), in
+    /// mention order. Empty outside rooms or without mentions.
+    pub(super) fn room_fanout_actors(&self, text: &str) -> Vec<String> {
+        let Some(state) = self.room.saved.as_ref() else {
+            return Vec::new();
+        };
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("@everyone") {
+            return state
+                .actors
+                .iter()
+                .filter(|actor| actor.joined)
+                .map(|actor| actor.id.clone())
+                .collect();
+        }
+        let mut hits: Vec<(usize, String)> = Vec::new();
+        for actor in state.actors.iter().filter(|actor| actor.joined) {
+            for needle in [
+                format!("@{}", actor.name.to_ascii_lowercase()),
+                format!("@{}", actor.id.to_ascii_lowercase()),
+            ] {
+                if let Some(pos) = lower.find(&needle) {
+                    hits.push((pos, actor.id.clone()));
+                    break;
+                }
+            }
+        }
+        hits.sort_by_key(|(pos, _)| *pos);
+        hits.into_iter().map(|(_, id)| id).collect()
+    }
+
     pub(super) fn room_message_recipient(
         &self,
         message: &monocode_core::follow_up::Message,
@@ -401,6 +432,26 @@ impl Conversation {
                         store.queue_room_handoff(session, &actor, &target.id, &request.message, &id)
                     }) {
                         routing_error = Some(error);
+                    }
+                }
+                // ETA-style plain @mention handoff when no queued
+                // MONOCODE_HANDOFF exists: the earliest mentioned actor
+                // is handed the mentioning line automatically.
+                let already_queued = store
+                    .room(session)?
+                    .is_some_and(|state| state.handoffs.iter().any(|h| !h.returning));
+                if !already_queued {
+                    if let Ok(Some(state)) = store.room(session) {
+                        if let Some((target, excerpt)) =
+                            room::mentioned_actor(&state, &actor, &answer)
+                        {
+                            let id = monocode_core::mono::new_id();
+                            if let Err(error) =
+                                store.queue_room_handoff(session, &actor, &target, &excerpt, &id)
+                            {
+                                routing_error = Some(error);
+                            }
+                        }
                     }
                 }
                 store.take_room_handoff(session, &answer, read_only)?
@@ -766,6 +817,11 @@ impl Conversation {
             let selected = id == state.recipient;
             let debug_id = id.clone();
             let name = participant_name(actor);
+            let name = if id == state.recipient {
+                format!("{name} · steward")
+            } else {
+                name
+            };
             let label = if self.busy && self.room.working.as_deref() == Some(id.as_str()) {
                 format!("{name} · working")
             } else if state
@@ -775,7 +831,12 @@ impl Conversation {
             {
                 format!("{name} · replying")
             } else {
-                name.clone()
+                let steps = state.turns.iter().filter(|turn| turn.actor == id).count();
+                if steps > 0 {
+                    format!("{name} · {steps} steps")
+                } else {
+                    name.clone()
+                }
             };
             bar = bar.child(
                 div()
@@ -888,6 +949,57 @@ mod tests {
             );
             assert!(chat.settings.plan);
             assert!(!chat.busy);
+        });
+    }
+
+    #[gpui::test]
+    fn room_mentions_fan_out_to_each_mentioned_actor(cx: &mut TestAppContext) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/repo").unwrap();
+        let state = store
+            .add_room_actor(
+                &session,
+                Settings::default(),
+                "opencode",
+                "Reviewer",
+                Settings {
+                    model: Some("test-model".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let reviewer = state.recipient.clone();
+        let db = Arc::new(Mutex::new(store));
+        let chat = cx.update(|cx| cx.new(|cx| Conversation::new(session, db.clone(), cx)));
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.room.loaded = true;
+            chat.room.saved = Some(state);
+            chat.busy = true;
+            chat.room.working = Some("primary".into());
+            chat.input
+                .update(cx, |i, cx| i.set_text("@everyone ship it".into(), cx));
+            chat.send(cx);
+            let actors: Vec<Option<String>> = chat
+                .follow_ups
+                .state
+                .messages
+                .iter()
+                .map(|message| message.room_actor.clone())
+                .collect();
+            assert_eq!(actors.len(), 2, "fan-out queues one message per actor");
+            assert!(actors.contains(&Some("primary".to_string())), "{actors:?}");
+            assert!(actors.contains(&Some(reviewer.clone())), "{actors:?}");
+            chat.follow_ups.state.messages.clear();
+            chat.input
+                .update(cx, |i, cx| i.set_text("@Reviewer ship it".into(), cx));
+            chat.send(cx);
+            assert_eq!(chat.follow_ups.state.messages.len(), 1);
+            assert_eq!(
+                chat.follow_ups.state.messages[0].room_actor.as_deref(),
+                Some(reviewer.as_str()),
+                "single mention overrides the selected recipient"
+            );
         });
     }
 

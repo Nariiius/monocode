@@ -148,12 +148,33 @@ impl Conversation {
         if invert && self.busy && message.steer {
             self.follow_ups.requested = Some(message.id.clone());
         }
-        self.follow_ups.motion.insert(
-            &message.id,
-            self.follow_ups.state.messages.is_empty(),
-            !cx.reduce_motion(),
-        );
-        self.follow_ups.state.messages.push(message);
+        // ETA-style fan-out: @mentions of room actors queue one durable
+        // message per mentioned actor (the queue serializes their turns,
+        // each seeing prior answers through room context).
+        let fanout = self.room_fanout_actors(&message.text);
+        if fanout.is_empty() {
+            self.follow_ups.motion.insert(
+                &message.id,
+                self.follow_ups.state.messages.is_empty(),
+                !cx.reduce_motion(),
+            );
+            self.follow_ups.state.messages.push(message);
+        } else {
+            for (ix, actor) in fanout.into_iter().enumerate() {
+                let mut copy = message.clone();
+                if ix > 0 {
+                    copy.id = format!("{}-fanout-{ix}", message.id);
+                    copy.steer = false;
+                }
+                copy.room_actor = Some(actor);
+                self.follow_ups.motion.insert(
+                    &copy.id,
+                    self.follow_ups.state.messages.is_empty(),
+                    !cx.reduce_motion(),
+                );
+                self.follow_ups.state.messages.push(copy);
+            }
+        }
         self.save_follow_ups(cx);
     }
     pub(super) fn save_message_draft(&mut self, cx: &mut Context<Self>) {

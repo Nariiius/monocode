@@ -136,6 +136,11 @@ struct OpenMenu {
 }
 use response_menu::ResponseMenu;
 pub(crate) struct SessionChanged;
+/// A user message containing @mentions, routed by Shell to other sessions
+/// (agent mesh). Emitted from the send path only (mesh deliveries bypass it).
+pub(crate) struct MeshRoute {
+    pub text: String,
+}
 #[derive(Clone, Copy)]
 pub(crate) struct UsageUpdated;
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
@@ -1061,6 +1066,11 @@ impl Conversation {
         if prompt.trim().is_empty() && self.attachments.is_empty() {
             return;
         }
+        if prompt.contains('@') {
+            cx.emit(MeshRoute {
+                text: prompt.clone(),
+            });
+        }
         self.completion
             .update(cx, |completion, cx| completion.dismiss(cx));
         let mode = if self.settings.orchestrator {
@@ -1752,6 +1762,7 @@ impl Conversation {
 }
 
 impl EventEmitter<SessionChanged> for Conversation {}
+impl EventEmitter<MeshRoute> for Conversation {}
 impl EventEmitter<UsageUpdated> for Conversation {}
 impl EventEmitter<ChooseFolder> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}

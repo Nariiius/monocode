@@ -62,7 +62,7 @@ mod window_chrome;
 mod worktrees;
 
 use crate::{
-    conversation::{Conversation, SessionChanged},
+    conversation::{Conversation, MeshRoute, SessionChanged},
     input,
     notes::Notes,
     pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
@@ -906,6 +906,9 @@ pub(crate) struct Shell {
     /// A lens file target clicked in a terminal, opened on next render
     /// (open_file_link needs the window, subscribe does not have one).
     pending_lens_open: Option<(String, String, Option<(usize, usize)>)>,
+    /// Agent-mesh delivery ticker armed + last arm check (ms).
+    mesh_armed: bool,
+    mesh_last_check_ms: i64,
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
     pub(crate) render_passes: usize,
@@ -1299,6 +1302,8 @@ impl Shell {
             viewport_width: 1200.,
             viewport_height: 800.,
             pending_lens_open: None,
+            mesh_armed: false,
+            mesh_last_check_ms: 0,
             observations: vec![
                 git_observation,
                 git_changes,
@@ -1603,6 +1608,10 @@ impl Shell {
                 transcript.apply_preferences(&self.workspace.preferences, cx)
             });
         });
+        self.observations
+            .push(cx.subscribe(&view, move |this, _, event: &MeshRoute, cx| {
+                this.route_mesh_mentions(id, event.text.clone(), cx);
+            }));
         self.observations
             .push(cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
                 let Some(view) = this.sessions.get(&id) else {
@@ -9433,6 +9442,7 @@ impl Render for Shell {
         if let Some((cwd, path, location)) = self.pending_lens_open.take() {
             self.open_file_link(cwd, path, location, window, cx);
         }
+        self.arm_mesh_delivery(cx);
         if self.workspace.active.is_some()
             && let Some(view) = self.pending_tool_open.take()
         {

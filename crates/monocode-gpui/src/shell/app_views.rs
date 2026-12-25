@@ -1,6 +1,7 @@
 //! Application destinations share one navigation and focus boundary.
 use super::*;
 use crate::{automations, inbox, notes};
+use std::time::Duration;
 
 pub(super) use crate::workspace::AppView;
 
@@ -67,6 +68,120 @@ impl Shell {
         }
         self.show_app_view(AppView::Browser, window, cx);
     }
+    fn mesh_root(&self) -> std::path::PathBuf {
+        let root = locked(&self.store)
+            .map(|store| store.discovery_data_dir())
+            .unwrap_or_default();
+        monocode_core::mesh::resolve_root(&root)
+    }
+
+    fn mesh_directory(&self) -> Vec<monocode_core::mesh::DirectoryEntry> {
+        self.session_summaries
+            .values()
+            .map(|summary| monocode_core::mesh::DirectoryEntry {
+                session_id: summary.id,
+                label: summary.title.clone(),
+                provider_id: summary.provider.clone(),
+                cwd: summary.cwd.clone(),
+            })
+            .collect()
+    }
+
+    /// Route a sender's @mentions into the durable mailbox, then deliver
+    /// everything pending (including messages queued by agents).
+    pub(super) fn route_mesh_mentions(
+        &mut self,
+        from_session: i64,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = self.mesh_directory();
+        let targets = monocode_core::mesh::route_mentions(&text, from_session, &directory);
+        if targets.is_empty() {
+            return;
+        }
+        let root = self.mesh_root();
+        let from_label = self
+            .session_summaries
+            .get(&from_session)
+            .map(|summary| summary.title.clone())
+            .unwrap_or_else(|| format!("session {from_session}"));
+        let now = monocode_core::time::now_ms() as i64;
+        for target in targets {
+            let msg = monocode_core::mesh::Message {
+                id: monocode_core::mesh::new_message_id(now),
+                from_session,
+                from_label: from_label.clone(),
+                to_query: target.to_string(),
+                text: text.clone(),
+                created_at: now,
+            };
+            let _ = monocode_core::mesh::send(&root, &msg);
+        }
+        self.deliver_pending_mesh(cx);
+    }
+
+    /// Arm the mesh delivery ticker lazily from render (throttled check).
+    pub(super) fn arm_mesh_delivery(&mut self, cx: &mut Context<Self>) {
+        if self.mesh_armed {
+            return;
+        }
+        let now = monocode_core::time::now_ms() as i64;
+        if now - self.mesh_last_check_ms < 10_000 {
+            return;
+        }
+        self.mesh_last_check_ms = now;
+        self.mesh_armed = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| this.deliver_pending_mesh(cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Deliver queued mesh messages to live sessions (ack on success).
+    /// Unresolved/offline targets stay pending for the next tick.
+    pub(super) fn deliver_pending_mesh(&mut self, cx: &mut Context<Self>) {
+        let root = self.mesh_root();
+        let pending = monocode_core::mesh::pending(&root);
+        if pending.is_empty() {
+            return;
+        }
+        let directory = self.mesh_directory();
+        let mut acked = Vec::new();
+        for msg in pending {
+            let targets =
+                monocode_core::mesh::resolve_query(&msg.to_query, msg.from_session, &directory);
+            let mut delivered = false;
+            for target in targets {
+                if let Some(view) = self.sessions.get(&target) {
+                    let view = view.clone();
+                    let text = format!(
+                        "[Mesh message from {} (session {})] {}",
+                        msg.from_label, msg.from_session, msg.text
+                    );
+                    view.update(cx, |view, cx| view.enqueue_prompt_from_shell(text, cx));
+                    delivered = true;
+                }
+            }
+            if delivered {
+                acked.push(msg.id);
+            }
+        }
+        if !acked.is_empty() {
+            let _ = monocode_core::mesh::ack(&root, &acked);
+        }
+    }
+
     /// Lend the browser tab to a session picked in the BrowserLend menu:
     /// the browser records the lease + security-log line, and the target
     /// conversation gets a message naming the tab and its claim owner.
@@ -1350,6 +1465,39 @@ impl Shell {
 #[cfg(test)]
 mod tool_navigation_tests {
     use super::*;
+    #[gpui::test]
+    fn mesh_message_delivers_to_mentioned_session(cx: &mut gpui::TestAppContext) {
+        let (window, other, active) = crate::shell::tests::window(cx);
+        cx.run_until_parked();
+        let root = window
+            .update(cx, |shell, _, cx| {
+                let root = shell.mesh_root();
+                shell.route_mesh_mentions(active, "@Codex mesh hello".into(), cx);
+                root
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert!(
+                    monocode_core::mesh::pending(&root).is_empty(),
+                    "pending after delivery: {:?}",
+                    monocode_core::mesh::pending(&root)
+                );
+                let saved = locked(&shell.store)
+                    .and_then(|store| store.follow_ups(other))
+                    .unwrap_or_default();
+                assert!(
+                    saved
+                        .messages
+                        .iter()
+                        .any(|message| message.text.contains("mesh hello")),
+                    "target follow-ups: {saved:?}"
+                );
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn footer_limits_button_opens_a_tab_and_reuses_it(cx: &mut gpui::TestAppContext) {
         let (window, _, active) = crate::shell::tests::window(cx);

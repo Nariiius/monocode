@@ -28,6 +28,33 @@ fn setup(store: &Store, provider: &str) -> (Session, State) {
         .unwrap();
     (session, state)
 }
+#[test]
+fn mentioned_actor_finds_earliest_plain_mention_excerpt() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let (session, mut state) = setup(&store, "omp");
+    // setup adds "Reviewer" (omp) beside the primary codex actor.
+    let primary = state
+        .actors
+        .iter()
+        .find(|actor| actor.id != state.recipient)
+        .map(|actor| actor.id.clone())
+        .expect("primary actor");
+    let reviewer = state.recipient.clone();
+    let answer = format!("Done. @{reviewer} please check the diff, then @primary ship it.");
+    let (target, excerpt) = mentioned_actor(&state, &primary, &answer).expect("mention handoff");
+    assert_eq!(target, reviewer);
+    assert!(excerpt.contains("please check the diff"), "{excerpt}");
+    // Self-mentions are ignored.
+    let self_answer = format!("@{primary} did it myself");
+    assert!(mentioned_actor(&state, &primary, &self_answer).is_none());
+    // No mentions.
+    assert!(mentioned_actor(&state, &primary, "plain answer").is_none());
+    // Unknown names ignored.
+    assert!(mentioned_actor(&state, &primary, "@Nobody here").is_none());
+    let _ = &mut state;
+    let _ = session;
+}
+
 fn row(role: &str, text: &str) -> Row {
     Row {
         role: role.into(),

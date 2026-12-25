@@ -44,6 +44,7 @@ fn wait_for(action: &str) -> Duration {
         // Editing workers may legitimately run for many minutes.
         "delegate_task" => Duration::from_secs(1800),
         "steer_task" => Duration::from_secs(30),
+        "message_agent" => Duration::from_secs(30),
         _ => Duration::from_secs(600),
     }
 }
@@ -146,7 +147,8 @@ impl Server {
 }
 
 pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate ACTION --json '{...}' [--request-id ID]\nOr --input - to read JSON from stdin.\ndelegate_task {provider,model,task,mode?,files?,account?,effort?,verify_commands?,timeout_secs?,preset?}  (model is pinned; never silently changed)\nreview_changes {provider,model,request,files?,account?,verify_commands?}  (fresh read-only reviewer; returns pass/fail/partial)\nverify_changes {commands:[{argv:[...]}],timeout_secs?}  (deterministic commands + receipt)
-steer_task {call_id?,text}  (send a follow-up message to a running delegate worker; call_id from its delegate_task result context, or omit when exactly one is running)\nNever print the inherited delegation credentials.\n";
+steer_task {call_id?,text}  (send a follow-up message to a running delegate worker; call_id from its delegate_task result context, or omit when exactly one is running)
+message_agent {to,text}  (queue a message to another MonoCode session by title/provider/id, or @everyone for same-project broadcast; delivery is asynchronous)\nNever print the inherited delegation credentials.\n";
 
 fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
     // Standalone CLI (no GPUI turn capability in env): execute locally
@@ -182,6 +184,7 @@ fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
 /// presets, worker engine, and reply shape as the in-turn bridge path.
 fn execute_local(action: &str, input: Value, id: &str) -> Result<Value, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let now = crate::time::now_ms() as i64;
     let cancel = Arc::new(AtomicBool::new(false));
     if action == "verify_changes" {
         let commands: Vec<crate::delegation::CommandSpec> =
@@ -200,6 +203,35 @@ fn execute_local(action: &str, input: Value, id: &str) -> Result<Value, String> 
         return Ok(json!({
             "ok": true,
             "result": {"outcome": receipt.verdict().id(), "receipt": receipt},
+        }));
+    }
+    if action == "message_agent" {
+        let to = input
+            .get("to")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .ok_or("message_agent requires to")?
+            .trim()
+            .to_string();
+        let text = input
+            .get("text")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .ok_or("message_agent requires text")?
+            .trim()
+            .to_string();
+        let msg = crate::mesh::Message {
+            id: crate::mesh::new_message_id(now),
+            from_session: 0,
+            from_label: "cli".into(),
+            to_query: to.clone(),
+            text,
+            created_at: now,
+        };
+        crate::mesh::send(&cwd, &msg)?;
+        return Ok(json!({
+            "ok": true,
+            "result": {"outcome": "queued", "message_id": msg.id, "to": to},
         }));
     }
     let review = action == "review_changes";
@@ -255,7 +287,7 @@ pub fn client(args: &[String]) -> Result<Value, String> {
     }
     if !matches!(
         action,
-        "delegate_task" | "review_changes" | "verify_changes"
+        "delegate_task" | "review_changes" | "verify_changes" | "message_agent"
     ) {
         return Err(format!(
             "Unknown delegation action '{action}'; run `delegate help`"
@@ -410,7 +442,7 @@ pub fn mcp_stdio() -> Result<(), String> {
             "tools/list" => json!({"tools": [
                 tool(
                     "delegate_task",
-                    "Run a scoped subtask on another provider/model/account inside MonoCode and get its structured report back. The model is pinned exactly as given and never silently changed. mode: read_only (default, cannot edit), shared (same checkout), worktree (isolated checkout).",
+                    "Run a scoped subtask on another provider/model/account inside MonoCode and get its structured report back. The model is pinned exactly as given and never silently changed. mode: shared (default, edits same checkout), worktree (isolated checkout), read_only (inspection only, cannot edit).",
                     json!({
                         "provider":{"type":"string","enum":provider_ids,"description":"Provider CLI that runs the worker"},
                         "model":{"type":"string","description":"Exact model id to pin for the worker"},
@@ -449,6 +481,15 @@ pub fn mcp_stdio() -> Result<(), String> {
                         "text":{"type":"string","description":"Follow-up instructions for the worker"},
                     }),
                     &["text"],
+                ),
+                tool(
+                    "message_agent",
+                    "Send a message to another MonoCode session (agent mesh). The target session receives it as a follow-up message from you; delivery is asynchronous and the reply only confirms queueing. `to` is a session title, a provider name/id (all sessions on that provider), a numeric session id, or @everyone for same-project broadcast.",
+                    json!({
+                        "to":{"type":"string","description":"Target session title, provider name/id, numeric id, or @everyone"},
+                        "text":{"type":"string","description":"Message text delivered to the target session"},
+                    }),
+                    &["to", "text"],
                 ),
                 tool(
                     "verify_changes",

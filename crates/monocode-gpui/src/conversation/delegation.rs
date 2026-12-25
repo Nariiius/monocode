@@ -382,6 +382,7 @@ impl Conversation {
         match call.action.as_str() {
             "steer_task" => self.delegate_steer(call, cx),
             "verify_changes" => self.delegate_verify(call, cx),
+            "message_agent" => self.delegate_mesh_message(call, cx),
             "delegate_task" => self.delegate_run(call, false, cx),
             "review_changes" => self.delegate_run(call, true, cx),
             _ => {
@@ -390,6 +391,57 @@ impl Conversation {
                     .send(Err("Unknown delegation action; run delegate help".into()));
             }
         }
+    }
+
+    /// Agent-to-agent mesh message: append to the durable mailbox; the
+    /// Shell delivery ticker routes it to the target session(s).
+    fn delegate_mesh_message(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {
+        let result: Result<monocode_core::mesh::Message, String> = (|| {
+            let to = call
+                .input
+                .get("to")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .ok_or("message_agent requires to")?
+                .trim()
+                .to_string();
+            let text = call
+                .input
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .ok_or("message_agent requires text")?
+                .trim()
+                .to_string();
+            let now = monocode_core::time::now_ms() as i64;
+            let msg = monocode_core::mesh::Message {
+                id: monocode_core::mesh::new_message_id(now),
+                from_session: self.summary.id,
+                from_label: self.summary.title.clone(),
+                to_query: to,
+                text,
+                created_at: now,
+            };
+            let root = crate::runtime::locked(&self.store)
+                .map(|store| store.discovery_data_dir())
+                .unwrap_or_default();
+            let root = monocode_core::mesh::resolve_root(&root);
+            monocode_core::mesh::send(&root, &msg)?;
+            Ok(msg)
+        })();
+        match result {
+            Ok(msg) => {
+                let _ = call.reply.send(Ok(json!({
+                    "outcome": "queued",
+                    "message_id": msg.id,
+                    "to": msg.to_query,
+                })));
+            }
+            Err(error) => {
+                let _ = call.reply.send(Err(error));
+            }
+        }
+        cx.notify();
     }
 
     fn delegate_steer(&mut self, call: delegation::bridge::Call, cx: &mut Context<Self>) {

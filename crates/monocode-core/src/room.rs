@@ -320,6 +320,37 @@ impl State {
         ))
     }
 }
+/// ETA-style plain-text handoff: the earliest `@ActorName` mention of
+/// another joined actor in an answer, with the mentioning line as the
+/// handoff excerpt. Returns (target actor id, excerpt).
+pub fn mentioned_actor(state: &State, from: &str, answer: &str) -> Option<(String, String)> {
+    let lower = answer.to_ascii_lowercase();
+    let mut best: Option<(usize, String)> = None;
+    for actor in state.actors.iter().filter(|a| a.joined && a.id != from) {
+        for needle_name in [actor.name.clone(), actor.id.clone()] {
+            let needle = format!("@{}", needle_name.to_ascii_lowercase());
+            if let Some(pos) = lower.find(&needle) {
+                if best.as_ref().is_none_or(|(best_pos, _)| pos < *best_pos) {
+                    best = Some((pos, actor.id.clone()));
+                }
+                break;
+            }
+        }
+    }
+    let (_, target) = best?;
+    let needle = state
+        .actor(&target)
+        .map(|actor| format!("@{}", actor.name.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let excerpt = answer
+        .lines()
+        .find(|line| line.to_ascii_lowercase().contains(&needle))
+        .unwrap_or(answer)
+        .trim()
+        .to_string();
+    Some((target, crate::response::limit(&excerpt, 500)))
+}
+
 impl Store {
     pub fn room(&self, session: i64) -> Result<Option<State>, String> {
         let state: Option<State> = self
