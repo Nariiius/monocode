@@ -42,28 +42,18 @@ pub(crate) struct AnnotateView {
 const MAX_FILE_BYTES: u64 = 1 << 20;
 const MAX_RENDERED_BLOCKS: usize = 600;
 
+/// Theme-chip button (MonoCode design system: hairline border, tone fill).
 fn mini_button<F>(
     cx: &mut Context<AnnotateView>,
     id: String,
-    label: String,
+    label: impl Into<gpui::SharedString>,
+    tone: crate::theme::Chip,
     on_click: F,
 ) -> gpui::AnyElement
 where
     F: Fn(&mut AnnotateView, &mut Context<AnnotateView>) + 'static,
 {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .px(px(8.))
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(content(0.1))
-        .text_size(px(12.))
-        .child(label)
+    crate::theme::chip_button(id, None, label, tone)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .into_any_element()
 }
@@ -331,6 +321,7 @@ impl Render for AnnotateView {
                     cx,
                     "annotate-send".to_string(),
                     "Send annotations to agent".to_string(),
+                    crate::theme::Chip::Primary,
                     |this, cx| this.send_to_agent(cx),
                 ))
                 .child(div().w(px(4.)))
@@ -338,6 +329,7 @@ impl Render for AnnotateView {
                     cx,
                     "annotate-close".to_string(),
                     "Close".to_string(),
+                    crate::theme::Chip::Quiet,
                     |_this, cx| cx.emit(Event::Close),
                 )),
         );
@@ -519,7 +511,7 @@ impl Render for AnnotateView {
             notes_col = notes_col.child(
                 div()
                     .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(content(0.6))
                     .child(format!("Annotations ({})", self.notes.len())),
             );
@@ -553,6 +545,7 @@ impl Render for AnnotateView {
                                 cx,
                                 format!("annotate-jump-{ix}"),
                                 "Go".to_string(),
+                                crate::theme::Chip::Quiet,
                                 move |this, cx| {
                                     this.selected = jump;
                                     cx.notify();
@@ -563,6 +556,7 @@ impl Render for AnnotateView {
                             cx,
                             format!("annotate-remove-{}", note.id),
                             "Remove".to_string(),
+                            crate::theme::Chip::Danger,
                             move |this, cx| this.remove_note(note_id.clone(), cx),
                         )),
                 );
@@ -583,6 +577,7 @@ impl Render for AnnotateView {
             cx,
             "annotate-add-note".to_string(),
             "Add note".to_string(),
+            crate::theme::Chip::Primary,
             |this, cx| this.add_note(cx),
         ));
         main = main.child(composer);

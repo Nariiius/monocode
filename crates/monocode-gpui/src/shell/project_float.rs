@@ -162,28 +162,18 @@ pub(crate) fn load_tasks(project: &Path, plans_root: &Path) -> Vec<FloatTask> {
     tasks
 }
 
+/// Theme-chip button (MonoCode design system: hairline border, tone fill).
 fn mini_button<F>(
     cx: &mut Context<ProjectFloat>,
     id: String,
-    label: String,
+    label: impl Into<gpui::SharedString>,
+    tone: crate::theme::Chip,
     on_click: F,
 ) -> gpui::AnyElement
 where
     F: Fn(&mut ProjectFloat, &mut Context<ProjectFloat>) + 'static,
 {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .px(px(8.))
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(content(0.1))
-        .text_size(px(12.))
-        .child(label)
+    crate::theme::chip_button(id, None, label, tone)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .into_any_element()
 }
@@ -596,6 +586,7 @@ impl Render for ProjectFloat {
                 cx,
                 "project-float-cloud".to_string(),
                 "Start in cloud".to_string(),
+                crate::theme::Chip::Quiet,
                 |_this, cx| cx.emit(Event::StartCloud),
             ))
             .child(div().w(px(4.)))
@@ -603,6 +594,7 @@ impl Render for ProjectFloat {
                 cx,
                 "project-float-close".to_string(),
                 "Close".to_string(),
+                crate::theme::Chip::Quiet,
                 |_this, cx| cx.emit(Event::Close),
             ));
         ui = ui.child(header);
@@ -621,6 +613,7 @@ impl Render for ProjectFloat {
             cx,
             "project-float-add".to_string(),
             "Add task".to_string(),
+            crate::theme::Chip::Primary,
             |this, cx| {
                 let title = this.task_input.read(cx).content.trim().to_string();
                 if !title.is_empty() {
@@ -660,7 +653,7 @@ impl Render for ProjectFloat {
             body = body.child(
                 div()
                     .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(content(0.6))
                     .child(format!("{} ({})", group_name(group), indexed.len())),
             );
@@ -715,12 +708,14 @@ impl Render for ProjectFloat {
             cx,
             "project-float-delegate-all".to_string(),
             "Delegate all open".to_string(),
+            crate::theme::Chip::Quiet,
             |_this, cx| cx.emit(Event::DelegateAll),
         ));
         bar = bar.child(mini_button(
             cx,
             "project-float-delegate".to_string(),
             "Delegate to worker".to_string(),
+            crate::theme::Chip::Primary,
             |this, cx| {
                 if let Some(task) = this.selected_task() {
                     cx.emit(Event::Delegate(task));
@@ -731,6 +726,7 @@ impl Render for ProjectFloat {
             cx,
             "project-float-done".to_string(),
             "Mark done".to_string(),
+            crate::theme::Chip::Quiet,
             |this, cx| {
                 if let Some(task) = this.selected_task() {
                     cx.emit(Event::MarkDone(task));
@@ -751,6 +747,7 @@ impl Render for ProjectFloat {
                     cx,
                     format!("project-float-assign-{session_id}"),
                     label,
+                    crate::theme::Chip::Quiet,
                     move |this, cx| {
                         if let Some(task) = this.selected_task() {
                             cx.emit(Event::Assign { session_id, task });

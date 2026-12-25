@@ -55,28 +55,18 @@ fn kind_line(task: &monocode_core::orchestrate::PlanTask) -> String {
     }
 }
 
+/// Theme-chip button (MonoCode design system: hairline border, tone fill).
 fn mini_button<F>(
     cx: &mut Context<TaskBoard>,
     id: String,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
+    tone: crate::theme::Chip,
     on_click: F,
 ) -> gpui::AnyElement
 where
     F: Fn(&mut TaskBoard, &mut Context<TaskBoard>) + 'static,
 {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .px(px(7.))
-        .h(px(22.))
-        .flex()
-        .items_center()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(content(0.1))
-        .text_size(px(11.))
-        .child(label)
+    crate::theme::chip_button(id, None, label, tone)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .into_any_element()
 }
@@ -148,6 +138,7 @@ impl Render for TaskBoard {
                     cx,
                     "task-board-refresh".to_string(),
                     "Refresh",
+                    crate::theme::Chip::Quiet,
                     |this, cx| this.reload(cx),
                 ))
                 .child(div().w(px(4.)))
@@ -155,6 +146,7 @@ impl Render for TaskBoard {
                     cx,
                     "task-board-close".to_string(),
                     "Close",
+                    crate::theme::Chip::Quiet,
                     |_this, cx| cx.emit(Event::Close),
                 )),
         );
@@ -218,7 +210,7 @@ impl Render for TaskBoard {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(content(0.6))
                             .child(format!("Step {} ({})", level_ix + 1, level.len())),
                     );
@@ -291,6 +283,7 @@ impl Render for TaskBoard {
                                 cx,
                                 format!("task-board-run-{}", task.id),
                                 "Run",
+                                crate::theme::Chip::Primary,
                                 move |_this, cx| {
                                     cx.emit(Event::Run {
                                         plan_id: plan_id.clone(),
@@ -304,6 +297,7 @@ impl Render for TaskBoard {
                             cx,
                             format!("task-board-done-{}", task.id),
                             "Done",
+                            crate::theme::Chip::Quiet,
                             move |_this, cx| {
                                 cx.emit(Event::Mark {
                                     plan_id: plan_id.clone(),
@@ -318,6 +312,7 @@ impl Render for TaskBoard {
                             cx,
                             format!("task-board-fail-{}", task.id),
                             "Fail",
+                            crate::theme::Chip::Danger,
                             move |_this, cx| {
                                 cx.emit(Event::Mark {
                                     plan_id: plan_id.clone(),

@@ -34,28 +34,18 @@ pub(crate) struct GraphifyView {
     path_error: Option<String>,
 }
 
+/// Theme-chip button (MonoCode design system: hairline border, tone fill).
 fn mini_button<F>(
     cx: &mut Context<GraphifyView>,
     id: String,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
+    tone: crate::theme::Chip,
     on_click: F,
 ) -> gpui::AnyElement
 where
     F: Fn(&mut GraphifyView, &mut Context<GraphifyView>) + 'static,
 {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .px(px(8.))
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(content(0.08))
-        .text_size(px(12.))
-        .child(label)
+    crate::theme::chip_button(id, None, label, tone)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .into_any_element()
 }
@@ -384,6 +374,7 @@ impl Render for GraphifyView {
                     cx,
                     "graphify-build".to_string(),
                     "Build / rebuild",
+                    crate::theme::Chip::Primary,
                     |this, cx| this.build(cx),
                 ))
                 .child(div().w(px(4.)))
@@ -391,6 +382,7 @@ impl Render for GraphifyView {
                     cx,
                     "graphify-close".to_string(),
                     "Close",
+                    crate::theme::Chip::Quiet,
                     |_this, cx| cx.emit(Event::Close),
                 )),
         );
@@ -424,7 +416,7 @@ impl Render for GraphifyView {
                         cx,
                         "graphify-build-first".to_string(),
                         "Build graph",
-                        |this, cx| this.build(cx),
+                        crate::theme::Chip::Primary, |this, cx| this.build(cx),
                     )),
                 )
                 .into_any_element(),
@@ -450,7 +442,7 @@ impl Render for GraphifyView {
                     cx,
                     "graphify-search".to_string(),
                     "Search",
-                    |this, cx| this.run_query(cx),
+                    crate::theme::Chip::Quiet, |this, cx| this.run_query(cx),
                 ));
                 left = left.child(search_row);
                 // Results / community members
@@ -458,7 +450,7 @@ impl Render for GraphifyView {
                     left = left.child(
                         div()
                             .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(content(0.6))
                             .child(format!("Community {community}")),
                     );
@@ -486,7 +478,7 @@ impl Render for GraphifyView {
                     left = left.child(
                         div()
                             .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(content(0.6))
                             .child("Results"),
                     );
@@ -497,7 +489,7 @@ impl Render for GraphifyView {
                     left = left.child(
                         div()
                             .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(content(0.6))
                             .child("God nodes"),
                     );
@@ -544,7 +536,7 @@ impl Render for GraphifyView {
                     div()
                         .pt(px(6.))
                         .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(content(0.6))
                         .child("Communities"),
                 );
@@ -615,14 +607,14 @@ impl Render for GraphifyView {
                                 cx,
                                 "graphify-open-file".to_string(),
                                 "Open file",
-                                move |_this, cx| cx.emit(Event::OpenPath(open_file.clone())),
+                                crate::theme::Chip::Quiet, move |_this, cx| cx.emit(Event::OpenPath(open_file.clone())),
                             ));
                         }
                         right = right.child(
                             div()
                                 .pt(px(4.))
                                 .text_size(px(12.))
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(content(0.6))
                                 .child("Neighbors"),
                         );
@@ -693,7 +685,7 @@ impl Render for GraphifyView {
                     div()
                         .pt(px(6.))
                         .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(content(0.6))
                         .child("Shortest path"),
                 );
@@ -704,7 +696,7 @@ impl Render for GraphifyView {
                     cx,
                     "graphify-find-path".to_string(),
                     "Find path",
-                    |this, cx| this.find_path(cx),
+                    crate::theme::Chip::Quiet, |this, cx| this.find_path(cx),
                 ));
                 right = right.child(path_row);
                 if let Some(error) = &self.path_error {
