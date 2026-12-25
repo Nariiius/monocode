@@ -82,7 +82,9 @@ pub mod mcp;
 pub mod memory_sync;
 pub mod mesh;
 pub mod orchestrate;
+pub mod pr_watch;
 pub mod remote_control;
+pub mod workspaces;
 
 pub mod worktree_cleanup;
 pub mod worktree_management;

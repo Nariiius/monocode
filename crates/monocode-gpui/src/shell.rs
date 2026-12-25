@@ -924,9 +924,11 @@ pub(crate) struct Shell {
     autopilot_last_check_ms: i64,
     autopilot_last_scan_ms: i64,
     autopilot_assign: std::collections::HashMap<i64, i64>,
+    pr_last_poll_ms: i64,
     remote_delivering: bool,
     remote_waiting_prev: std::collections::HashMap<i64, String>,
     hooks_started: std::collections::HashSet<i64>,
+    branch_linked: std::collections::HashSet<i64>,
     floating_window: Option<gpui::WindowHandle<crate::floating_capture::FloatingButton>>,
     project_window: Option<gpui::WindowHandle<project_float::ProjectFloat>>,
     capture_editor_window: Option<gpui::WindowHandle<crate::floating_capture::CaptureEditor>>,
@@ -1335,9 +1337,11 @@ impl Shell {
             autopilot_last_check_ms: 0,
             autopilot_last_scan_ms: 0,
             autopilot_assign: std::collections::HashMap::new(),
+            pr_last_poll_ms: 0,
             remote_delivering: false,
             remote_waiting_prev: std::collections::HashMap::new(),
             hooks_started: std::collections::HashSet::new(),
+            branch_linked: std::collections::HashSet::new(),
             floating_window: None,
             project_window: None,
             capture_editor_window: None,
@@ -1649,6 +1653,53 @@ impl Shell {
             .insert(id, cx.new(|_| SessionMark::new(summary.provider.clone())));
         self.tab_marks
             .insert(id, cx.new(|_| SessionMark::tab(summary.provider.clone())));
+        // Auto-link by branch name: a session created on branch
+        // `feat/123-fix` in a GitHub repo links issue/PR 123 (verified
+        // against GitHub via gh) so Issues dots light up immediately.
+        if self.branch_linked.insert(id) && summary.work_item.is_none() {
+            if let Some((slug, number)) = monocode_core::session_groups::branch_link_candidate(
+                std::path::Path::new(&summary.cwd),
+            ) {
+                let work = cx.background_executor().spawn(async move {
+                    let probe = |path: String| -> bool {
+                        std::process::Command::new("gh")
+                            .args(["api", &path, "--jq", ".number"])
+                            .stdin(std::process::Stdio::null())
+                            .output()
+                            .map(|output| output.status.success())
+                            .unwrap_or(false)
+                    };
+                    let found = if probe(format!("repos/{slug}/pulls/{number}")) {
+                        Some(("pr", "pull"))
+                    } else if probe(format!("repos/{slug}/issues/{number}")) {
+                        Some(("issue", "issues"))
+                    } else {
+                        None
+                    };
+                    found.map(|(kind, segment)| monocode_core::session_groups::WorkItem {
+                        kind: kind.into(),
+                        repo: slug.clone(),
+                        number,
+                        url: format!("https://github.com/{slug}/{segment}/{number}"),
+                    })
+                });
+                cx.spawn(async move |this, cx| {
+                    let item = work.await;
+                    if let Some(item) = item {
+                        let _ = this.update(cx, |this, cx| {
+                            if let Ok(store) = crate::runtime::locked(&this.store) {
+                                let _ = store.set_work_item(id, Some(&item));
+                            }
+                            if let Some(session) = this.session_summaries.get_mut(&id) {
+                                session.work_item = Some(item);
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
         let appearance = self.appearance(&summary.cwd);
         let worktree = self.session_worktrees.get(&id).cloned().flatten();
         let view = cx.new(|cx| Conversation::new(summary, self.store.clone(), cx));

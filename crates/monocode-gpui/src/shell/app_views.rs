@@ -144,6 +144,7 @@ impl Shell {
                         // window may not render for minutes, but the loop
                         // ticks regardless of how it was switched on.
                         this.scan_remote(cx);
+                        this.scan_pr_watch(cx);
                     })
                     .is_ok();
                 if !alive {
@@ -152,6 +153,163 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// PR watch: poll GitHub for repos of open sessions (60s throttle,
+    /// background thread); transitions become Needs You items (when a
+    /// related session exists), chat notifications, and panel alerts.
+    fn scan_pr_watch(&mut self, cx: &mut Context<Self>) {
+        use monocode_core::pr_watch as pw;
+        let now = monocode_core::time::now_ms() as i64;
+        if now - self.pr_last_poll_ms < 60_000 {
+            return;
+        }
+        self.pr_last_poll_ms = now;
+        let mut repos: Vec<(std::path::PathBuf, String)> = Vec::new();
+        let mut seen_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cwds: Vec<String> = self
+            .session_summaries
+            .values()
+            .map(|session| session.cwd.clone())
+            .collect();
+        cwds.push(self.workspace.project.clone());
+        for cwd in cwds {
+            if cwd.starts_with("remote://") {
+                continue;
+            }
+            if let Some((dir, slug)) = pw::resolve_repo(std::path::Path::new(&cwd)) {
+                if seen_slugs.insert(slug.clone()) {
+                    repos.push((dir, slug));
+                }
+            }
+        }
+        if repos.is_empty() {
+            return;
+        }
+        let root = self.mesh_root();
+        let work = cx.background_executor().spawn(async move {
+            let mut state = pw::load_state(&root);
+            let mut fresh: Vec<pw::PrAlert> = Vec::new();
+            for (dir, slug) in &repos {
+                if let Some(snapshots) = pw::poll_repo(dir, slug) {
+                    fresh.extend(pw::observe(&mut state, slug, &snapshots, now));
+                }
+            }
+            if !fresh.is_empty() {
+                let _ = pw::save_state(&root, &state);
+            }
+            fresh
+        });
+        cx.spawn(async move |this, cx| {
+            let fresh = work.await;
+            if fresh.is_empty() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, _window, cx| {
+                let root = this.mesh_root();
+                for alert in &fresh {
+                    // Related session = one whose checkout is on the PR branch.
+                    let related = this
+                        .session_summaries
+                        .values()
+                        .find(|session| {
+                            monocode_core::session_groups::branch_of(std::path::Path::new(
+                                &session.cwd,
+                            ))
+                            .is_some_and(|branch| branch == alert.branch)
+                        })
+                        .map(|session| (session.id, session.provider.clone()));
+                    if let (Some((session_id, provider)), Some(view)) =
+                        (related.clone(), this.attention.clone())
+                    {
+                        use monocode_core::pr_watch::AlertKind;
+                        let kind = match alert.kind {
+                            AlertKind::ChangesRequested | AlertKind::ChecksFailed => {
+                                monocode_core::resilience::AttentionKind::Blocked
+                            }
+                            AlertKind::Closed => monocode_core::resilience::AttentionKind::Failed,
+                            _ => monocode_core::resilience::AttentionKind::Finished,
+                        };
+                        view.update(cx, |view, cx| {
+                            view.push_item(
+                                monocode_core::resilience::AttentionItem {
+                                    id: alert.id.clone(),
+                                    kind,
+                                    session_id,
+                                    provider,
+                                    title: format!(
+                                        "PR {}#{}: {}",
+                                        alert.repo, alert.number, alert.title
+                                    ),
+                                    detail: format!("{} — {}", alert.kind.label(), alert.branch),
+                                    created_ms: alert.at_ms,
+                                    read: false,
+                                },
+                                cx,
+                            )
+                        });
+                    }
+                    let notify_kind = match alert.kind {
+                        pw::AlertKind::Merged
+                        | pw::AlertKind::Approved
+                        | pw::AlertKind::ChecksPassed => {
+                            monocode_core::remote_control::NoteKind::Done
+                        }
+                        _ => monocode_core::remote_control::NoteKind::Blocked,
+                    };
+                    let _ = monocode_core::remote_control::queue_note(
+                        &root,
+                        notify_kind,
+                        &format!(
+                            "PR {}#{} {}: {}",
+                            alert.repo,
+                            alert.number,
+                            alert.kind.label(),
+                            alert.title
+                        ),
+                        related.as_ref().map(|(id, _)| *id),
+                        false,
+                    );
+                }
+                if let Some(view) = &this.project {
+                    view.update(cx, |view, cx| view.pr_changed(cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pr_cleanup(&mut self, slug: &str, branch: &str, alert_id: &str, cx: &mut Context<Self>) {
+        let root = self.mesh_root();
+        let dir = self
+            .session_summaries
+            .values()
+            .filter_map(|session| {
+                if session.cwd.starts_with("remote://") {
+                    None
+                } else {
+                    monocode_core::pr_watch::resolve_repo(std::path::Path::new(&session.cwd))
+                }
+            })
+            .find(|(_, found_slug)| found_slug == slug)
+            .map(|(dir, _)| dir)
+            .unwrap_or_else(|| std::path::PathBuf::from(self.workspace.project.clone()));
+        let result = monocode_core::pr_watch::cleanup_branch(&dir, branch);
+        let mut state = monocode_core::pr_watch::load_state(&root);
+        monocode_core::pr_watch::dismiss(&mut state, alert_id);
+        let _ = monocode_core::pr_watch::save_state(&root, &state);
+        if let Some(view) = &self.project {
+            view.update(cx, |view, cx| view.pr_changed(cx));
+        }
+        let message = match result {
+            Ok(message) => format!("[PR cleanup] {message}"),
+            Err(error) => format!("[PR cleanup] {error}"),
+        };
+        if let Some(id) = self.workspace.active {
+            if let Some(view) = self.sessions.get(&id).cloned() {
+                view.update(cx, |view, cx| view.enqueue_prompt_from_shell(message, cx));
+            }
+        }
     }
 
     /// Deliver queued mesh messages to live sessions (ack on success).
@@ -1653,6 +1811,111 @@ impl Shell {
         }
     }
 
+    fn save_workspace_snapshot(&mut self, name: &str, cx: &mut Context<Self>) {
+        let root = self.mesh_root();
+        let project = self.workspace.project.clone();
+        let mut sessions: Vec<monocode_core::workspaces::WorkspaceSession> = self
+            .session_summaries
+            .values()
+            .filter(|session| session.cwd == project)
+            .map(|session| monocode_core::workspaces::WorkspaceSession {
+                provider: session.provider.clone(),
+                title: session.title.clone(),
+                cwd: session.cwd.clone(),
+                provider_id: session.provider_id.clone(),
+            })
+            .collect();
+        sessions.sort_by(|a, b| a.title.cmp(&b.title));
+        let workspace = monocode_core::workspaces::Workspace {
+            name: name.to_string(),
+            project,
+            sessions,
+            created_at: monocode_core::time::now_ms() as i64,
+        };
+        let _ = monocode_core::workspaces::save_workspace(&root, workspace);
+        if let Some(view) = &self.project {
+            view.update(cx, |view, cx| view.ws_changed(cx));
+        }
+    }
+
+    fn load_workspace_saved(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.mesh_root();
+        let state = monocode_core::workspaces::load(&root);
+        let Some(workspace) = monocode_core::workspaces::find(&state, name).cloned() else {
+            return;
+        };
+        let mut first: Option<i64> = None;
+        let mut missing: Vec<monocode_core::workspaces::WorkspaceSession> = Vec::new();
+        for saved in &workspace.sessions {
+            let existing = self.session_summaries.values().find(|session| {
+                session.provider == saved.provider
+                    && saved.provider_id.is_some()
+                    && session.provider_id.as_deref() == saved.provider_id.as_deref()
+            });
+            match existing {
+                Some(session) => {
+                    let id = session.id;
+                    if !self.sessions.contains_key(&id) {
+                        let summary = session.clone();
+                        self.add(summary, cx);
+                    }
+                    if first.is_none() {
+                        first = Some(id);
+                    }
+                }
+                None => missing.push(saved.clone()),
+            }
+        }
+        if let Some(id) = first {
+            self.open(id, window, cx);
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        let opened_first = first;
+        cx.spawn(async move |this, cx| {
+            let mut created_first = opened_first;
+            for saved in missing {
+                let kind = monocode_core::provider::Kind::from_id(&saved.provider);
+                let cwd = saved.cwd.clone();
+                let title = saved.title.clone();
+                let provider_id = saved.provider_id.clone();
+                let task_store = store.clone();
+                let work = cx.background_executor().spawn(async move {
+                    let store = locked(&task_store)?;
+                    let mut summary = store.create(kind.id(), &cwd)?;
+                    if !title.is_empty() {
+                        summary.title = title.clone();
+                        store.title(summary.id, &title)?;
+                    }
+                    if let Some(provider_id) = &provider_id {
+                        store.provider_id(summary.id, provider_id)?;
+                    }
+                    Ok::<_, String>(summary)
+                });
+                let result = work.await;
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    if let Ok(summary) = result {
+                        let id = summary.id;
+                        this.add(summary, cx);
+                        if created_first.is_none() {
+                            created_first = Some(id);
+                        }
+                    }
+                });
+            }
+            if opened_first.is_none() {
+                if let Some(id) = created_first {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.open(id, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Task Board execution: route through the plan's coordinator session
     /// when it has one (so the Captain sees progress); standalone plans
     /// (coordinator 0) only support manual marks.
@@ -1807,7 +2070,10 @@ impl Shell {
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
-                |this, _, event: &project_float::Event, _window, cx| match event {
+                |this, _, event: &project_float::Event, window, cx| match event {
+                    project_float::Event::StartCloud => {
+                        this.open_remote_project(window, cx);
+                    }
                     project_float::Event::Close => {
                         if let Some(handle) = this.project_window.take() {
                             let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -2209,6 +2475,38 @@ impl Shell {
                         this.open_browser(window, cx);
                         if let Some(browser) = &this.browser {
                             browser.update(cx, |browser, cx| browser.open_url(url, true, cx));
+                        }
+                    }
+                    project::Event::PrCleanup {
+                        slug,
+                        branch,
+                        alert_id,
+                    } => {
+                        let slug = slug.clone();
+                        let branch = branch.clone();
+                        let alert_id = alert_id.clone();
+                        this.pr_cleanup(&slug, &branch, &alert_id, cx);
+                    }
+                    project::Event::PrKeep { alert_id } => {
+                        let alert_id = alert_id.clone();
+                        if let Some(view) = &this.project {
+                            view.update(cx, |view, cx| view.pr_keep(&alert_id, cx));
+                        }
+                    }
+                    project::Event::SaveWorkspace(name) => {
+                        let name = name.clone();
+                        this.save_workspace_snapshot(&name, cx);
+                    }
+                    project::Event::LoadWorkspace(name) => {
+                        let name = name.clone();
+                        this.load_workspace_saved(&name, window, cx);
+                    }
+                    project::Event::DeleteWorkspace(name) => {
+                        let name = name.clone();
+                        let root = this.mesh_root();
+                        let _ = monocode_core::workspaces::delete_workspace(&root, &name);
+                        if let Some(view) = &this.project {
+                            view.update(cx, |view, cx| view.ws_changed(cx));
                         }
                     }
                     project::Event::OpenSession(id) => {

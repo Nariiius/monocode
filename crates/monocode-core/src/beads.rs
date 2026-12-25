@@ -467,5 +467,4 @@ mod tests {
         assert_eq!(list(&dir).len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

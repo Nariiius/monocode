@@ -34,6 +34,7 @@ pub(crate) struct FloatTask {
 
 pub(crate) enum Event {
     Close,
+    StartCloud,
     AddTask(String),
     DelegateAll,
     Delegate(FloatTask),
@@ -591,6 +592,13 @@ impl Render for ProjectFloat {
                     .text_color(content(0.5))
                     .child(self.project.display().to_string()),
             )
+            .child(mini_button(
+                cx,
+                "project-float-cloud".to_string(),
+                "Start in cloud".to_string(),
+                |_this, cx| cx.emit(Event::StartCloud),
+            ))
+            .child(div().w(px(4.)))
             .child(mini_button(
                 cx,
                 "project-float-close".to_string(),

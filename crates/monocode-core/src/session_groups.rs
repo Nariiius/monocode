@@ -299,6 +299,143 @@ pub struct WorkItem {
     pub url: String,
 }
 
+/// The current branch of the repo containing `cwd`, read from `.git/HEAD`
+/// (following worktree gitdir links). None outside a repo / detached HEAD.
+pub fn branch_of(cwd: &std::path::Path) -> Option<String> {
+    let mut dir = Some(cwd);
+    while let Some(current) = dir {
+        let git = current.join(".git");
+        if git.is_dir() || git.is_file() {
+            let git_dir = if git.is_dir() {
+                git.clone()
+            } else {
+                let text = std::fs::read_to_string(&git).ok()?;
+                let target = text.trim().strip_prefix("gitdir:")?;
+                let target = std::path::PathBuf::from(target.trim());
+                if target.is_absolute() {
+                    target
+                } else {
+                    current.join(target)
+                }
+            };
+            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+            return head
+                .trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::to_string);
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// `owner/repo` from the `origin` remote in the repo's git config
+/// (following worktree commondir to the main `.git/config`).
+pub fn github_slug(cwd: &std::path::Path) -> Option<String> {
+    let mut dir = Some(cwd);
+    while let Some(current) = dir {
+        let git = current.join(".git");
+        if git.is_dir() || git.is_file() {
+            let config_path = if git.is_dir() {
+                git.join("config")
+            } else {
+                let text = std::fs::read_to_string(&git).ok()?;
+                let target = text.trim().strip_prefix("gitdir:")?;
+                let target = std::path::PathBuf::from(target.trim());
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    current.join(target)
+                };
+                let common = std::fs::read_to_string(target.join("commondir"))
+                    .map(|raw| {
+                        let raw = raw.trim();
+                        let joined = std::path::PathBuf::from(raw);
+                        if joined.is_absolute() {
+                            joined
+                        } else {
+                            target.join(joined)
+                        }
+                    })
+                    .unwrap_or_else(|_| target.clone());
+                common.join("config")
+            };
+            let config = std::fs::read_to_string(config_path).ok()?;
+            return parse_github_slug(&config);
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+fn parse_github_slug(config: &str) -> Option<String> {
+    let mut in_origin = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_origin = line == "[remote \"origin\"]";
+            continue;
+        }
+        if in_origin && line.starts_with("url =") {
+            let url = line["url =".len()..].trim();
+            let rest = url
+                .strip_prefix("git@github.com:")
+                .or_else(|| url.strip_prefix("https://github.com/"))
+                .or_else(|| url.strip_prefix("http://github.com/"))
+                .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+            let rest = rest.trim_end_matches('/');
+            let rest = rest.strip_suffix(".git").unwrap_or(rest);
+            let mut parts = rest.split('/');
+            let owner = parts.next()?;
+            let repo = parts.next()?;
+            if !owner.is_empty() && !repo.is_empty() {
+                return Some(format!("{owner}/{repo}"));
+            }
+        }
+    }
+    None
+}
+
+/// The issue/PR number a branch name points at, if any: a trailing
+/// `-123`/`_123`/`/123`, a `#123` anywhere, or an `issues/123` segment.
+/// Existence is verified by the caller (gh), so a coincidental number
+/// in a release branch name harmlessly finds nothing.
+pub fn branch_issue_number(branch: &str) -> Option<u64> {
+    if let Some(ix) = branch.find('#') {
+        let digits: String = branch[ix + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(number) = digits.parse::<u64>() {
+            if number > 0 {
+                return Some(number);
+            }
+        }
+    }
+    // A whole separator-delimited segment that is just digits:
+    // `feat/123-fix`, `issue-42`, `release-2026`.
+    for segment in branch.split(['/', '-', '_']) {
+        if !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(number) = segment.parse::<u64>() {
+                if number > 0 {
+                    return Some(number);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// (repo slug, number) a session in `cwd` should auto-link to, from its
+/// branch name. The caller verifies the number exists on GitHub (PR
+/// first, then issue) before persisting the link.
+pub fn branch_link_candidate(cwd: &std::path::Path) -> Option<(String, u64)> {
+    let branch = branch_of(cwd)?;
+    let number = branch_issue_number(&branch)?;
+    let slug = github_slug(cwd)?;
+    Some((slug, number))
+}
+
 /// parseGithubWorkItemUrl: the first github.com issue or pull request URL.
 pub fn parse_github_work_item(text: &str) -> Option<WorkItem> {
     let name = |s: &str| {
@@ -599,5 +736,70 @@ mod tests {
         assert!(references_current_pr("review the current PR"));
         assert!(references_current_pr("land this pull request"));
         assert!(!references_current_pr("open a PR for this"));
+    }
+    #[test]
+    fn branch_numbers_and_slug_parsing() {
+        assert_eq!(branch_issue_number("feat/123-fix-login"), Some(123));
+        assert_eq!(branch_issue_number("fix/123"), Some(123));
+        assert_eq!(branch_issue_number("user/issue-42"), Some(42));
+        assert_eq!(branch_issue_number("hotfix/#77"), Some(77));
+        assert_eq!(branch_issue_number("release-2026"), Some(2026));
+        assert_eq!(branch_issue_number("main"), None);
+        assert_eq!(branch_issue_number("v2"), None);
+        assert_eq!(
+            parse_github_slug(
+                "[remote \"origin\"]\n\turl = git@github.com:Nariiius/monocode.git\n"
+            ),
+            Some("Nariiius/monocode".to_string())
+        );
+        assert_eq!(
+            parse_github_slug("[remote \"upstream\"]\n\turl = https://github.com/a/b\n[remote \"origin\"]\n\turl = https://github.com/Nariiius/monocode\n"),
+            Some("Nariiius/monocode".to_string())
+        );
+        assert_eq!(
+            parse_github_slug("[remote \"origin\"]\n\turl = git@gitlab.com:a/b.git\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn branch_of_reads_head_and_worktree_gitdir() {
+        let dir = std::env::temp_dir().join(format!("monocode-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let git = dir.join(".git");
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feat/123-fix\n").unwrap();
+        std::fs::write(
+            git.join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:Nariiius/monocode.git\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("src/nested")).unwrap();
+        assert_eq!(
+            branch_of(&dir.join("src/nested")).as_deref(),
+            Some("feat/123-fix")
+        );
+        assert_eq!(
+            branch_link_candidate(&dir),
+            Some(("Nariiius/monocode".to_string(), 123))
+        );
+        // Worktree: .git file → gitdir with commondir back to the main repo.
+        let wt = dir.join("wt");
+        let main_git = dir.join("main/.git");
+        let wt_git = main_git.join("worktrees/wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/fix/9-x\n").unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(&main_git).unwrap();
+        std::fs::write(
+            main_git.join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/Nariiius/monocode.git\n",
+        )
+        .unwrap();
+        assert_eq!(branch_of(&wt).as_deref(), Some("fix/9-x"));
+        assert_eq!(github_slug(&wt).as_deref(), Some("Nariiius/monocode"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

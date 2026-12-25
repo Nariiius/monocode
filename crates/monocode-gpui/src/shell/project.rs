@@ -22,6 +22,17 @@ pub(crate) enum Event {
     SendPlanNotes(String),
     OpenLazygit,
     OpenSession(i64),
+    PrCleanup {
+        slug: String,
+        branch: String,
+        alert_id: String,
+    },
+    PrKeep {
+        alert_id: String,
+    },
+    SaveWorkspace(String),
+    LoadWorkspace(String),
+    DeleteWorkspace(String),
 }
 
 struct ServerState {
@@ -87,6 +98,9 @@ pub(crate) struct ProjectView {
     prompt_input: gpui::Entity<Input>,
     prompt_results: std::cell::RefCell<Vec<monocode_core::search::PromptHit>>,
     usage_cache: std::cell::RefCell<Option<Option<monocode_core::usage_history::UsageDashboard>>>,
+    pr_cache: std::cell::RefCell<Option<monocode_core::pr_watch::WatchState>>,
+    ws_input: gpui::Entity<Input>,
+    ws_cache: std::cell::RefCell<Option<monocode_core::workspaces::Workspaces>>,
     custom_name_input: gpui::Entity<Input>,
     custom_url_input: gpui::Entity<Input>,
     plugin_name_input: gpui::Entity<Input>,
@@ -144,6 +158,16 @@ impl ProjectView {
             }),
             prompt_results: std::cell::RefCell::new(Vec::new()),
             usage_cache: std::cell::RefCell::new(None),
+            pr_cache: std::cell::RefCell::new(None),
+            ws_input: cx.new(|cx| {
+                Input::field(
+                    "Workspace name",
+                    "Workspace name e.g. Morning setup",
+                    gpui::hsla(0., 0., 0.4, 1.),
+                    cx,
+                )
+            }),
+            ws_cache: std::cell::RefCell::new(None),
             plan_file: "docs/PLAN.md".to_string(),
             plan_blocks: Vec::new(),
             plan_notes: Vec::new(),
@@ -592,6 +616,39 @@ impl ProjectView {
             });
         })
         .detach();
+    }
+
+    fn pr_state(&self) -> monocode_core::pr_watch::WatchState {
+        if self.pr_cache.borrow().is_none() {
+            *self.pr_cache.borrow_mut() =
+                Some(monocode_core::pr_watch::load_state(&self.orch_root()));
+        }
+        self.pr_cache.borrow().clone().unwrap_or_default()
+    }
+
+    pub(crate) fn pr_changed(&mut self, cx: &mut Context<Self>) {
+        *self.pr_cache.borrow_mut() = None;
+        cx.notify();
+    }
+
+    pub(crate) fn ws_changed(&mut self, cx: &mut Context<Self>) {
+        *self.ws_cache.borrow_mut() = None;
+        cx.notify();
+    }
+
+    fn workspaces(&self) -> monocode_core::workspaces::Workspaces {
+        if self.ws_cache.borrow().is_none() {
+            *self.ws_cache.borrow_mut() = Some(monocode_core::workspaces::load(&self.orch_root()));
+        }
+        self.ws_cache.borrow().clone().unwrap_or_default()
+    }
+
+    pub(crate) fn pr_keep(&mut self, alert_id: &str, cx: &mut Context<Self>) {
+        let root = self.orch_root();
+        let mut state = monocode_core::pr_watch::load_state(&root);
+        monocode_core::pr_watch::dismiss(&mut state, alert_id);
+        let _ = monocode_core::pr_watch::save_state(&root, &state);
+        self.pr_changed(cx);
     }
 
     fn backlog_path(&self) -> PathBuf {
@@ -1726,6 +1783,159 @@ impl Render for ProjectView {
                                     run.output_tail,
                                 )),
                         );
+                    }
+                }
+                list = list.child(section("GitHub PR watch"));
+                {
+                    let state = self.pr_state();
+                    if state.prs.is_empty() && state.alerts.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(2.))
+                                .text_size(px(12.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child("No PRs watched yet — repos of open sessions are polled via gh every minute."),
+                        );
+                    }
+                    let open_count = state
+                        .prs
+                        .values()
+                        .filter(|seen| seen.state == "OPEN")
+                        .count();
+                    if open_count > 0 {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .text_size(px(12.))
+                                .child(format!("{open_count} open PRs tracked")),
+                        );
+                    }
+                    for alert in state
+                        .alerts
+                        .iter()
+                        .rev()
+                        .filter(|alert| !alert.dismissed)
+                        .take(6)
+                    {
+                        let mut row = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .child(format!(
+                                        "[{}] {}#{} {}",
+                                        alert.kind.label(),
+                                        alert.repo,
+                                        alert.number,
+                                        alert.title
+                                    )),
+                            );
+                        let url = alert.url.clone();
+                        row = row.child(action_button(
+                            format!("project-pr-open-{}", alert.id),
+                            "Open",
+                            cx,
+                            move |_this, cx| cx.emit(Event::OpenUrl(url.clone())),
+                        ));
+                        if alert.kind == monocode_core::pr_watch::AlertKind::Merged {
+                            let slug = alert.repo.clone();
+                            let branch = alert.branch.clone();
+                            let alert_id = alert.id.clone();
+                            row = row.child(action_button(
+                                format!("project-pr-cleanup-{}", alert.id),
+                                "Clean up",
+                                cx,
+                                move |_this, cx| {
+                                    cx.emit(Event::PrCleanup {
+                                        slug: slug.clone(),
+                                        branch: branch.clone(),
+                                        alert_id: alert_id.clone(),
+                                    })
+                                },
+                            ));
+                        }
+                        let alert_id = alert.id.clone();
+                        row = row.child(action_button(
+                            format!("project-pr-keep-{}", alert.id),
+                            "Keep",
+                            cx,
+                            move |this, cx| this.pr_keep(&alert_id, cx),
+                        ));
+                        list = list.child(row);
+                    }
+                }
+                list = list.child(section("Workspaces"));
+                {
+                    let mut row = div().flex().items_center().gap_2().px(px(12.)).py(px(2.));
+                    row = row.child(div().flex_1().child(self.ws_input.clone()));
+                    row = row.child(action_button(
+                        "project-ws-save".to_string(),
+                        "Save current sessions",
+                        cx,
+                        |this, cx| {
+                            let name = this.ws_input.read(cx).content.trim().to_string();
+                            if !name.is_empty() {
+                                cx.emit(Event::SaveWorkspace(name));
+                            }
+                        },
+                    ));
+                    list = list.child(row);
+                    let workspaces = self.workspaces();
+                    if workspaces.workspaces.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .text_size(px(12.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child("No saved workspaces — name this setup and save it to restore these sessions later."),
+                        );
+                    }
+                    for workspace in &workspaces.workspaces {
+                        let mut ws_row = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .child(format!("{} — {}", workspace.name, workspace.project)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                    .child(format!("{} sessions", workspace.sessions.len())),
+                            );
+                        let load_name = workspace.name.clone();
+                        ws_row = ws_row.child(action_button(
+                            format!("project-ws-load-{}", workspace.name),
+                            "Load",
+                            cx,
+                            move |_this, cx| cx.emit(Event::LoadWorkspace(load_name.clone())),
+                        ));
+                        let delete_name = workspace.name.clone();
+                        ws_row = ws_row.child(action_button(
+                            format!("project-ws-delete-{}", workspace.name),
+                            "Delete",
+                            cx,
+                            move |_this, cx| cx.emit(Event::DeleteWorkspace(delete_name.clone())),
+                        ));
+                        list = list.child(ws_row);
                     }
                 }
                 list = list.child(section("Orchestration plans"));

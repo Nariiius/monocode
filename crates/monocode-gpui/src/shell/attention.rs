@@ -56,6 +56,17 @@ impl AttentionView {
         }
     }
 
+    /// Push one externally produced item (e.g. a PR transition) into the
+    /// queue without waiting for the next gather.
+    pub(crate) fn push_item(
+        &mut self,
+        item: monocode_core::resilience::AttentionItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue.upsert(item);
+        cx.notify();
+    }
+
     /// Merge freshly gathered items (read state survives re-gathering) and
     /// replace the delegate transcript map (keyed by delegate call id).
     pub(crate) fn refresh(
