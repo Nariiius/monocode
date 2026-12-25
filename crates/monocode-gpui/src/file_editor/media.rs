@@ -6,6 +6,7 @@ use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ExternalPaths, ImageSource, MouseButton, Point,
     RenderImage, ScrollHandle, ScrollWheelEvent, canvas, fill, point, size,
 };
+use std::path::Path;
 
 #[cfg(target_os = "macos")]
 #[path = "video.rs"]
@@ -65,6 +66,8 @@ pub(super) struct MediaPreview {
     menu: Option<(Point<gpui::Pixels>, Entity<Menu>, Subscription)>,
     #[cfg(target_os = "macos")]
     video: Option<video::Video>,
+    /// A failed native playback is being recovered (poster + transcode).
+    recovering: bool,
     _poll: Option<Task<()>>,
     _source: Option<Arc<document::TemporaryMedia>>,
 }
@@ -86,6 +89,43 @@ fn file_size(bytes: u64) -> String {
         format!("{value:.0} {}", units[unit])
     }
 }
+
+fn ffmpeg_path() -> Option<PathBuf> {
+    ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .or_else(|| Some(PathBuf::from("ffmpeg")))
+}
+
+fn media_cache_file(
+    data_root: &Path,
+    source_path: &str,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    ext: &str,
+) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source_path.hash(&mut hasher);
+    size.hash(&mut hasher);
+    modified.hash(&mut hasher);
+    data_root
+        .join("media-cache")
+        .join(format!("{:x}.{ext}", hasher.finish()))
+}
+
+fn run_ffmpeg(args: &[&str]) -> bool {
+    std::process::Command::new(args[0])
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 impl MediaPreview {
     pub(super) fn image(
         path: String,
@@ -132,6 +172,7 @@ impl MediaPreview {
             modified: None,
             duration: None,
             failed: false,
+            recovering: false,
             menu: None,
             #[cfg(target_os = "macos")]
             video: None,
@@ -167,6 +208,7 @@ impl MediaPreview {
             modified,
             duration: None,
             failed: false,
+            recovering: false,
             menu: None,
             #[cfg(target_os = "macos")]
             video: Some(video::Video::new(
@@ -183,27 +225,148 @@ impl MediaPreview {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                if this
-                    .update(cx, |this, cx| {
-                        #[cfg(target_os = "macos")]
-                        if this.visible
-                            && let Some(video) = &this.video
-                            && let Some((width, height, duration, failed)) = video.metadata()
-                            && (this.width != width
-                                || this.height != height
-                                || this.duration != Some(duration)
-                                || this.failed != failed)
-                        {
-                            this.width = width;
-                            this.height = height;
-                            this.duration = Some(duration);
-                            this.failed = failed;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
+                let mut entered_failed = false;
+                let updated = this.update(cx, |this, cx| {
+                    #[cfg(target_os = "macos")]
+                    if this.visible
+                        && let Some(video) = &this.video
+                        && let Some((width, height, duration, failed)) = video.metadata()
+                        && (this.width != width
+                            || this.height != height
+                            || this.duration != Some(duration)
+                            || this.failed != failed)
+                    {
+                        entered_failed = failed && !this.failed && !this.recovering;
+                        this.width = width;
+                        this.height = height;
+                        this.duration = Some(duration);
+                        this.failed = failed;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
                     break;
+                }
+                #[cfg(target_os = "macos")]
+                if entered_failed {
+                    let Ok((path, size, modified)) = this.update(cx, |this, _cx| {
+                        this.recovering = true;
+                        (this.path.clone(), this.size, this.modified)
+                    }) else {
+                        continue;
+                    };
+                    let data_root = crate::data_dir();
+                    if let Some(ffmpeg) = ffmpeg_path() {
+                        let ffmpeg_str = ffmpeg.to_string_lossy().into_owned();
+                        // Poster first (fast), so the tab shows a frame
+                        // while the full transcode runs.
+                        let poster =
+                            media_cache_file(&data_root, &path, size, modified, "poster.png");
+                        let poster_src = path.clone();
+                        let poster_ff = ffmpeg_str.clone();
+                        let poster_work = cx.background_executor().spawn(async move {
+                            if !poster.exists() {
+                                let _ = run_ffmpeg(&[
+                                    &poster_ff,
+                                    "-y",
+                                    "-ss",
+                                    "1",
+                                    "-i",
+                                    &poster_src,
+                                    "-frames:v",
+                                    "1",
+                                    "-q:v",
+                                    "3",
+                                    &poster.to_string_lossy(),
+                                ]);
+                            }
+                            let bytes = std::fs::read(&poster).ok()?;
+                            let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                                .with_guessed_format()
+                                .ok()
+                                .and_then(|r| r.into_dimensions().ok())
+                                .unwrap_or((0, 0));
+                            Some((bytes, w, h))
+                        });
+                        if let Some((bytes, w, h)) = poster_work.await {
+                            let _ = this.update(cx, |this, cx| {
+                                let image =
+                                    Arc::new(Image::from_bytes(gpui::ImageFormat::Png, bytes));
+                                this.image = Some(image.clone());
+                                if w > 0 && h > 0 {
+                                    this.width = w;
+                                    this.height = h;
+                                }
+                                let renderer = cx.svg_renderer();
+                                let work = cx
+                                    .background_executor()
+                                    .spawn(async move { image.to_image_data(renderer).ok() });
+                                cx.spawn(async move |this, cx| {
+                                    let decoded = work.await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.decoded = decoded;
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            });
+                        }
+                        // Transcode to H.264 (cached by path+size+mtime).
+                        let output = media_cache_file(&data_root, &path, size, modified, "mp4");
+                        let transcode_src = path.clone();
+                        let transcode_ff = ffmpeg_str.clone();
+                        let converted = cx
+                            .background_executor()
+                            .spawn(async move {
+                                if output.exists() {
+                                    return Some(output);
+                                }
+                                if let Some(parent) = output.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let ok = run_ffmpeg(&[
+                                    &transcode_ff,
+                                    "-y",
+                                    "-i",
+                                    &transcode_src,
+                                    "-vf",
+                                    "scale='min(1920,iw)':-2",
+                                    "-c:v",
+                                    "libx264",
+                                    "-preset",
+                                    "veryfast",
+                                    "-crf",
+                                    "20",
+                                    "-c:a",
+                                    "aac",
+                                    "-movflags",
+                                    "+faststart",
+                                    &output.to_string_lossy(),
+                                ]);
+                                ok.then_some(output)
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.recovering = false;
+                            if let Some(converted) = converted {
+                                if let Some(video) = &mut this.video {
+                                    video.set_source(&converted.to_string_lossy());
+                                }
+                                if let Some(decoded) = this.decoded.take() {
+                                    cx.drop_image(decoded, None);
+                                }
+                                this.image = None;
+                                this.failed = false;
+                            }
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = this.update(cx, |this, cx| {
+                            this.recovering = false;
+                            cx.notify();
+                        });
+                    }
                 }
             }
         }));

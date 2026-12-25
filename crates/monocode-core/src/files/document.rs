@@ -198,8 +198,13 @@ fn document_from_bytes(
     } else if bytes.starts_with(b"\x00\x00\x01\x00") {
         Some("ico")
     } else if bytes.get(4..8) == Some(b"ftyp")
-        && matches!(bytes.get(8..12), Some(b"avif" | b"avis"))
+        && matches!(
+            bytes.get(8..12),
+            Some(b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"msf1")
+        )
     {
+        // HEIC/HEIF ride the AVIF path: the GPUI preview decodes via
+        // NSImage, which handles HEIC natively.
         Some("avif")
     } else if bytes.starts_with(b"BM") {
         Some("bmp")
@@ -229,7 +234,7 @@ fn document_from_bytes(
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico"
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" | "heif" | "bmp" | "ico"
             )
         })
     {
@@ -516,4 +521,18 @@ mod tests {
         assert!(matches!(read_document(&path).unwrap(), Document::Text(_)));
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn heic_sniffs_as_image_via_avif_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.heic");
+        let mut bytes = vec![0u8; 32];
+        bytes[4..8].copy_from_slice(b"ftyp");
+        bytes[8..12].copy_from_slice(b"heic");
+        std::fs::write(&path, &bytes).unwrap();
+        match read_document(&path).unwrap() {
+            Document::Image { format, .. } => assert_eq!(format, "avif"),
+            other => panic!("expected image, got {other:?}"),
+        }
+    }
+
 }

@@ -108,6 +108,18 @@ impl Video {
             ))
         }
     }
+    /// Swap the player's current item (used after transcoding a codec
+    /// AVFoundation cannot decode, e.g. VP9/AV1 MP4s).
+    pub(super) fn set_source(&mut self, path: &str) {
+        self.path = path.to_string();
+        let host = self.host.borrow();
+        let Some(host) = host.as_ref() else { return };
+        unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+            let item: Retained<AnyObject> = msg_send![class!(AVPlayerItem), itemWithURL: &*url];
+            let _: () = msg_send![&host.player, replaceCurrentItem: &*item];
+        }
+    }
     pub(super) fn element(&self) -> AnyElement {
         let host = self.host.clone();
         let path = self.path.clone();
