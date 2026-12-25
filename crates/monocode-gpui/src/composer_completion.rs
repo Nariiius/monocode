@@ -33,6 +33,104 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 pub(crate) struct ModePicked(pub &'static str);
+
+/// Staged picker state for `/delegate` and `/review`: after the command
+/// word, choices walk provider/preset -> model -> free-text task. The
+/// synthesized token spans the whole command prefix so picking replaces
+/// it with the completed prefix (the model fragment has no trigger char
+/// for the ordinary token machinery).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DelegateStageKind {
+    Provider,
+    Model,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DelegateStage {
+    /// Canonical "/delegate" or "/review".
+    command: String,
+    /// Provider id or @preset as typed (Model stage only).
+    first_arg: Option<String>,
+    kind: DelegateStageKind,
+    token: Token,
+}
+
+fn delegate_stage_for(content: &str, end: usize) -> Option<DelegateStage> {
+    let prefix = &content[..end.min(content.len())];
+    let lead = prefix.len() - prefix.trim_start().len();
+    let body = &prefix[lead..];
+    let cmd_end = body.find(|c: char| c.is_whitespace()).unwrap_or(body.len());
+    let cmd_word = &body[..cmd_end];
+    let command = if cmd_word.eq_ignore_ascii_case("/delegate") {
+        "/delegate"
+    } else if cmd_word.eq_ignore_ascii_case("/review") {
+        "/review"
+    } else {
+        return None;
+    };
+    let rest = &body[cmd_end..];
+    let rest_base = lead + cmd_end;
+    // Whitespace-separated argument spans, relative to `rest`.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, ch) in rest.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(span_start) = start.take() {
+                spans.push((span_start, index));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(span_start) = start {
+        spans.push((span_start, rest.len()));
+    }
+    let caret_rest = end.saturating_sub(rest_base);
+    let (kind, first_arg, query) = if spans.is_empty() || caret_rest <= spans[0].1 {
+        let query = spans
+            .first()
+            .map(|(span_start, _)| rest[*span_start..caret_rest.min(rest.len())].to_string())
+            .unwrap_or_default();
+        (DelegateStageKind::Provider, None, query)
+    } else if caret_rest <= spans.get(1).map(|span| span.1).unwrap_or(usize::MAX) {
+        let query = if spans.len() > 1 && caret_rest > spans[1].0 {
+            rest[spans[1].0..caret_rest.min(rest.len())].to_string()
+        } else {
+            String::new()
+        };
+        (
+            DelegateStageKind::Model,
+            Some(rest[spans[0].0..spans[0].1].to_string()),
+            query,
+        )
+    } else {
+        return None; // caret is in the free-text task/request stage
+    };
+    Some(DelegateStage {
+        command: command.to_string(),
+        first_arg,
+        kind,
+        token: Token {
+            trigger: Trigger::Skill,
+            range: lead..end,
+            query,
+        },
+    })
+}
+
+fn stage_provider_kind_and_model(
+    stage: &DelegateStage,
+    presets: Option<&[monocode_core::presets::Preset]>,
+) -> Option<(monocode_core::provider::Kind, Option<String>)> {
+    let first = stage.first_arg.as_deref()?;
+    if let Some(name) = first.strip_prefix('@') {
+        let preset = presets?.iter().find(|preset| preset.name == name)?;
+        let kind = monocode_core::provider::Kind::parse(&preset.provider)?;
+        return Some((kind, preset.model.clone()));
+    }
+    let kind = monocode_core::provider::Kind::parse(first)?;
+    Some((kind, None))
+}
 #[derive(Clone)]
 struct Choice {
     label: String,
@@ -101,6 +199,10 @@ pub(crate) struct Completion {
     /// picker writes the short label and sending expands it back.
     short_mentions: std::collections::HashMap<String, String>,
     choices: Vec<Choice>,
+    delegate_stage: Option<DelegateStage>,
+    delegate_presets: Option<Vec<monocode_core::presets::Preset>>,
+    delegate_models: Option<(String, Vec<monocode_core::catalog::Model>)>,
+    delegate_loading: bool,
     active: usize,
     scroll: UniformListScrollHandle,
     loading: bool,
@@ -169,6 +271,10 @@ impl Completion {
             files: Vec::new(),
             short_mentions: Default::default(),
             choices: Vec::new(),
+            delegate_stage: None,
+            delegate_presets: None,
+            delegate_models: None,
+            delegate_loading: false,
             active: 0,
             scroll: UniformListScrollHandle::new(),
             loading: false,
@@ -405,6 +511,7 @@ impl Completion {
     }
     pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.mcp_open = false;
+        self.delegate_stage = None;
         self.dismissed = self.token.take();
         cx.notify();
     }
@@ -432,7 +539,27 @@ impl Completion {
             self.token = None;
         }
         self.highlight(cx);
-        let token = self.input.read(cx).completion_token();
+        let mut token = self.input.read(cx).completion_token();
+        // /delegate and /review walk staged pickers: the synthesized
+        // stage token (spanning the whole prefix) drives completion
+        // until the caret reaches the free-text task stage.
+        let stage = if self.input.read(cx).is_composing() {
+            None
+        } else {
+            let content = self.input.read(cx).content.clone();
+            // Caret position: the live token's end, else end of content
+            // (a trailing space after the provider means the model
+            // stage, and trim_end would erase that signal).
+            let end = token
+                .as_ref()
+                .map(|token| token.range.end)
+                .unwrap_or(content.len());
+            delegate_stage_for(&content, end)
+        };
+        if let Some(stage) = &stage {
+            token = Some(stage.token.clone());
+        }
+        self.delegate_stage = stage;
         if token.is_some() && token == self.dismissed {
             return;
         }
@@ -459,9 +586,167 @@ impl Completion {
         {
             self.load(cx);
         }
+        if self.delegate_stage.is_some() {
+            let _ = self.delegate_presets_cached();
+            let model_kind = self
+                .delegate_stage
+                .as_ref()
+                .filter(|stage| stage.kind == DelegateStageKind::Model)
+                .and_then(|stage| {
+                    stage_provider_kind_and_model(stage, self.delegate_presets.as_deref())
+                        .map(|(kind, _)| kind)
+                });
+            if let Some(kind) = model_kind {
+                self.load_delegate_models(kind, cx);
+            }
+        }
         self.rank();
         cx.notify();
     }
+
+    fn delegate_presets_cached(&mut self) -> Vec<monocode_core::presets::Preset> {
+        if self.delegate_presets.is_none() {
+            self.delegate_presets = Some(monocode_core::presets::load(std::path::Path::new(
+                &self.cwd,
+            )));
+        }
+        self.delegate_presets.clone().unwrap_or_default()
+    }
+
+    fn load_delegate_models(
+        &mut self,
+        kind: monocode_core::provider::Kind,
+        cx: &mut Context<Self>,
+    ) {
+        let id = kind.id().to_string();
+        if self.delegate_loading
+            || self
+                .delegate_models
+                .as_ref()
+                .is_some_and(|(have, _)| have == &id)
+        {
+            return;
+        }
+        self.delegate_loading = true;
+        let generation = self.generation;
+        let cancel = self.cancel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Stopped".to_string());
+                    }
+                    monocode_core::catalog::models(kind)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.delegate_loading = false;
+                if this.generation != generation {
+                    return;
+                }
+                if let Ok(models) = result {
+                    this.delegate_models = Some((id, models));
+                }
+                this.rank();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delegate_choices(&self, stage: &DelegateStage) -> Vec<Choice> {
+        let query = stage.token.query.to_lowercase();
+        let mut out = Vec::new();
+        let mut push = |label: String, detail: String, insertion: String| {
+            out.push(Choice {
+                label,
+                detail,
+                insertion,
+                builtin: None,
+                mode: None,
+                file: false,
+                server: None,
+            });
+        };
+        match stage.kind {
+            DelegateStageKind::Provider => {
+                for kind in monocode_core::provider::Kind::ALL {
+                    if query.is_empty()
+                        || kind.id().contains(&query)
+                        || kind.label().to_lowercase().contains(&query)
+                    {
+                        push(
+                            kind.label().to_string(),
+                            format!("provider · {}", kind.id()),
+                            format!("{} {}", stage.command, kind.id()),
+                        );
+                    }
+                }
+                let preset_query = query.trim_start_matches('@');
+                if let Some(presets) = &self.delegate_presets {
+                    for preset in presets {
+                        if preset_query.is_empty()
+                            || preset.name.to_lowercase().contains(preset_query)
+                        {
+                            push(
+                                format!("@{}", preset.name),
+                                format!(
+                                    "preset · {} · {}",
+                                    preset.provider,
+                                    preset.model.as_deref().unwrap_or("preset model")
+                                ),
+                                format!("{} @{}", stage.command, preset.name),
+                            );
+                        }
+                    }
+                }
+            }
+            DelegateStageKind::Model => {
+                let Some(first) = &stage.first_arg else {
+                    return out;
+                };
+                let Some((kind, preset_model)) =
+                    stage_provider_kind_and_model(stage, self.delegate_presets.as_deref())
+                else {
+                    return out;
+                };
+                if let Some(model) = &preset_model {
+                    if query.is_empty() || model.to_lowercase().contains(&query) {
+                        push(
+                            model.clone(),
+                            "preset model".to_string(),
+                            format!("{} {} {}", stage.command, first, model),
+                        );
+                    }
+                }
+                if let Some((_, models)) = self
+                    .delegate_models
+                    .as_ref()
+                    .filter(|(id, _)| id == kind.id())
+                {
+                    for model in models {
+                        if query.is_empty()
+                            || model.id.to_lowercase().contains(&query)
+                            || model.name.to_lowercase().contains(&query)
+                        {
+                            push(
+                                model.name.clone(),
+                                if model.default {
+                                    format!("{} · default", model.id)
+                                } else {
+                                    model.id.clone()
+                                },
+                                format!("{} {} {}", stage.command, first, model.id),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn load_native(&mut self, cx: &mut Context<Self>) {
         if self.native_loading
             || !matches!(
@@ -699,6 +984,9 @@ impl Completion {
                     server: Some(server),
                 })
                 .collect();
+        } else if let Some(stage) = &self.delegate_stage {
+            let stage = stage.clone();
+            self.choices = self.delegate_choices(&stage);
         } else {
             let sources = catalog::CompletionSources {
                 provider: self.provider,
@@ -746,7 +1034,17 @@ impl Completion {
         // Validate against the live caret; an asynchronously loaded catalog must
         // never replace a stale range after a move or IME composition.
         let live = self.input.read(cx);
-        let current_token = live.completion_token().or_else(|| {
+        let current_token = if self.delegate_stage.is_some() {
+            let content = live.content.clone();
+            let end = live
+                .completion_token()
+                .map(|token| token.range.end)
+                .unwrap_or(content.len());
+            delegate_stage_for(&content, end).map(|stage| stage.token)
+        } else {
+            live.completion_token()
+        }
+        .or_else(|| {
             self.mcp_open
                 .then(|| composer::token_at(&live.content, live.content.trim_end().len()))
                 .flatten()
@@ -790,6 +1088,7 @@ impl Completion {
             }
         };
         self.mcp_open = false;
+        self.delegate_stage = None;
         let mut range = token.range;
         if self.input.read(cx).content[range.end..].starts_with(' ') {
             range.end += 1;
@@ -1114,6 +1413,98 @@ mod tests {
         window
             .update(visual, |view, _, cx| {
                 assert_eq!(view.input.read(cx).content.as_str(), "/skill-79 ");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn delegate_stage_detection_walks_provider_model_task() {
+        let stage = delegate_stage_for("/delegate ", 10).expect("provider stage");
+        assert_eq!(stage.kind, DelegateStageKind::Provider);
+        assert_eq!(stage.token.query, "");
+        let stage = delegate_stage_for("/delegate co", 12).expect("provider typing");
+        assert_eq!(stage.kind, DelegateStageKind::Provider);
+        assert_eq!(stage.token.query, "co");
+        let stage = delegate_stage_for("/delegate codex ", 16).expect("model stage");
+        assert_eq!(stage.kind, DelegateStageKind::Model);
+        assert_eq!(stage.first_arg.as_deref(), Some("codex"));
+        assert_eq!(stage.token.query, "");
+        let stage =
+            delegate_stage_for("/delegate @review-kiro gp", 25).expect("preset model stage");
+        assert_eq!(stage.kind, DelegateStageKind::Model);
+        assert_eq!(stage.first_arg.as_deref(), Some("@review-kiro"));
+        assert_eq!(stage.token.query, "gp");
+        // Caret in the free-text task: no stage.
+        assert!(delegate_stage_for("/delegate codex gpt-5 do it", 27).is_none());
+        assert!(delegate_stage_for("/delegate codex gpt-5 ", 22).is_none());
+        // Not delegate/review commands.
+        assert!(delegate_stage_for("/del", 4).is_none());
+        assert!(delegate_stage_for("/other x", 8).is_none());
+        assert!(delegate_stage_for("hello /delegate codex ", 22).is_none());
+    }
+
+    #[gpui::test]
+    fn delegate_picker_walks_provider_then_model(cx: &mut TestAppContext) {
+        let window = window(cx);
+        window
+            .update(cx, |view, window, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_text("/delegate ".into(), cx));
+                view.sync(cx);
+                assert_eq!(
+                    view.delegate_stage.as_ref().map(|stage| stage.kind.clone()),
+                    Some(DelegateStageKind::Provider)
+                );
+                assert!(
+                    view.choices.iter().any(|choice| choice.label == "Codex"),
+                    "{:?}",
+                    view.choices
+                        .iter()
+                        .map(|choice| choice.label.as_str())
+                        .collect::<Vec<_>>()
+                );
+                assert!(
+                    view.choices
+                        .iter()
+                        .any(|choice| choice.label.starts_with('@')),
+                    "preset choices expected"
+                );
+                let codex = view
+                    .choices
+                    .iter()
+                    .position(|choice| choice.insertion == "/delegate codex")
+                    .expect("codex choice");
+                view.pick(codex, window, cx);
+                assert_eq!(view.input.read(cx).content, "/delegate codex ");
+                // Seed the model cache the background load would fill.
+                view.delegate_models = Some((
+                    "codex".to_string(),
+                    vec![monocode_core::catalog::Model {
+                        id: "gpt-test".to_string(),
+                        name: "GPT Test".to_string(),
+                        alias_target: None,
+                        efforts: Vec::new(),
+                        default_effort: None,
+                        fast: false,
+                        thinking: false,
+                        default: true,
+                        tiers: Vec::new(),
+                        controls: Vec::new(),
+                        metadata: None,
+                    }],
+                ));
+                view.sync(cx);
+                assert_eq!(
+                    view.delegate_stage.as_ref().map(|stage| stage.kind.clone()),
+                    Some(DelegateStageKind::Model)
+                );
+                let model = view
+                    .choices
+                    .iter()
+                    .position(|choice| choice.label == "GPT Test")
+                    .expect("model choice");
+                view.pick(model, window, cx);
+                assert_eq!(view.input.read(cx).content, "/delegate codex gpt-test ");
             })
             .unwrap();
     }
