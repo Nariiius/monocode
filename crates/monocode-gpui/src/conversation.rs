@@ -1730,6 +1730,10 @@ impl Conversation {
                             );
                             this.run_history_actions(cx);
                             this.mono_flush_external(cx);
+                            this.fire_hook(
+                                monocode_core::hooks::HookEvent::TurnEnd,
+                                this.remote_last_text(cx, "assistant"),
+                            );
                             this.room_finished(!stopping && this.status == "Ready", cx);
                             cx.emit(SessionChanged);
                         } else if incoming_notification_input
@@ -1769,6 +1773,28 @@ impl Conversation {
         self.summary.updated_at = monocode_core::time::now_ms();
         self.transcript.update(cx, |v, cx| v.streaming(true, cx));
         self.summary.has_messages = true;
+        let text = self.remote_last_text(cx, "user");
+        self.fire_hook(monocode_core::hooks::HookEvent::PromptSubmit, text);
+    }
+
+    /// Fire agent hooks (cmux-style) for this session when configured.
+    fn fire_hook(&self, event: monocode_core::hooks::HookEvent, text: String) {
+        let root = self.plan_root();
+        if !monocode_core::hooks::any_for(&root, event) {
+            return;
+        }
+        monocode_core::hooks::fire_detached(
+            root,
+            monocode_core::hooks::HookPayload {
+                event,
+                session_id: self.summary.id,
+                title: self.summary.title.clone(),
+                cwd: self.summary.cwd.clone(),
+                provider: self.summary.provider.clone(),
+                text,
+                ts: monocode_core::time::now_ms() as i64,
+            },
+        );
     }
 }
 

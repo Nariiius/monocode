@@ -21,6 +21,7 @@ pub(crate) enum Event {
     OpenUrl(String),
     SendPlanNotes(String),
     OpenLazygit,
+    OpenSession(i64),
 }
 
 struct ServerState {
@@ -82,6 +83,10 @@ pub(crate) struct ProjectView {
     connector_feedback: std::cell::RefCell<Option<String>>,
     orch_plans: std::cell::RefCell<Option<Vec<monocode_core::orchestrate::Plan>>>,
     remote_cache: std::cell::RefCell<Option<monocode_core::remote_control::Settings>>,
+    store: crate::runtime::Database,
+    prompt_input: gpui::Entity<Input>,
+    prompt_results: std::cell::RefCell<Vec<monocode_core::search::PromptHit>>,
+    usage_cache: std::cell::RefCell<Option<Option<monocode_core::usage_history::UsageDashboard>>>,
     custom_name_input: gpui::Entity<Input>,
     custom_url_input: gpui::Entity<Input>,
     plugin_name_input: gpui::Entity<Input>,
@@ -95,7 +100,7 @@ impl Drop for ProjectView {
 }
 
 impl ProjectView {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(store: crate::runtime::Database, cx: &mut Context<Self>) -> Self {
         Self {
             state: State::Loading,
             focus: cx.focus_handle(),
@@ -128,6 +133,17 @@ impl ProjectView {
                     cx,
                 )
             }),
+            store,
+            prompt_input: cx.new(|cx| {
+                Input::field(
+                    "Prompt search",
+                    "Search past prompts\u{2026}",
+                    gpui::hsla(0., 0., 0.4, 1.),
+                    cx,
+                )
+            }),
+            prompt_results: std::cell::RefCell::new(Vec::new()),
+            usage_cache: std::cell::RefCell::new(None),
             plan_file: "docs/PLAN.md".to_string(),
             plan_blocks: Vec::new(),
             plan_notes: Vec::new(),
@@ -529,6 +545,53 @@ impl ProjectView {
     fn remote_changed(&mut self, cx: &mut Context<Self>) {
         *self.remote_cache.borrow_mut() = None;
         cx.notify();
+    }
+
+    fn usage_dashboard(&self) -> Option<monocode_core::usage_history::UsageDashboard> {
+        if self.usage_cache.borrow().is_none() {
+            let path = self.orch_root().join("usage-history.sqlite");
+            let loaded = path.exists().then(|| {
+                monocode_core::usage_history::Ledger::open(&path)
+                    .ok()
+                    .and_then(|ledger| {
+                        ledger
+                            .query_dashboard(
+                                &monocode_core::usage_history::UsageFilter::new()
+                                    .period(monocode_core::usage_history::UsagePeriod::Last30Days),
+                            )
+                            .ok()
+                    })
+            });
+            *self.usage_cache.borrow_mut() = Some(loaded.flatten());
+        }
+        self.usage_cache.borrow().clone()?
+    }
+
+    fn run_prompt_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.prompt_input.read(cx).content.trim().to_string();
+        if query.is_empty() {
+            self.prompt_results.borrow_mut().clear();
+            cx.notify();
+            return;
+        }
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            (|| {
+                let locked = crate::runtime::locked(&store)?;
+                match locked.search_reader()? {
+                    Some(reader) => reader.search_prompts(&query, 30),
+                    None => locked.search_prompts(&query, 30),
+                }
+            })()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                *this.prompt_results.borrow_mut() = result.unwrap_or_default();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn backlog_path(&self) -> PathBuf {
@@ -1476,6 +1539,192 @@ impl Render for ProjectView {
                                 .text_size(px(11.))
                                 .text_color(gpui::hsla(0., 0., 0.45, 1.))
                                 .child(format!("last send error: {error}")),
+                        );
+                    }
+                }
+                list = list.child(section("Usage stats (last 30 days)"));
+                {
+                    match self.usage_dashboard() {
+                        Some(dashboard) => {
+                            let summary = &dashboard.report.summary;
+                            list =
+                                list.child(div().px(px(12.)).py(px(2.)).text_size(px(12.)).child(
+                                    format!(
+                                        "{} turns · {} in / {} out tokens",
+                                        summary.receipt_count,
+                                        summary.input_tokens,
+                                        summary.output_tokens,
+                                    ),
+                                ));
+                            for provider in dashboard.report.providers.iter().take(3) {
+                                list = list.child(
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(1.))
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                        .child(format!(
+                                            "{} — {} turns · {} tokens",
+                                            provider.provider,
+                                            provider.receipt_count,
+                                            provider.input_tokens + provider.output_tokens,
+                                        )),
+                                );
+                            }
+                            for model in dashboard.report.models.iter().take(3) {
+                                list = list.child(
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(1.))
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                        .child(format!(
+                                            "{}/{} — {} turns",
+                                            model.provider, model.model, model.receipt_count,
+                                        )),
+                                );
+                            }
+                            let days: Vec<u64> = dashboard
+                                .days
+                                .iter()
+                                .rev()
+                                .take(14)
+                                .map(|day| day.summary.input_tokens + day.summary.output_tokens)
+                                .collect();
+                            if !days.is_empty() {
+                                let max = days.iter().copied().max().unwrap_or(1).max(1);
+                                let bars: String = days
+                                    .iter()
+                                    .rev()
+                                    .map(|tokens| {
+                                        let level = (*tokens * 8 / max).min(8) as usize;
+                                        ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+                                            [level.saturating_sub(1).min(7)]
+                                    })
+                                    .collect();
+                                list = list.child(
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(1.))
+                                        .text_size(px(12.))
+                                        .child(format!("daily tokens (14d): {bars}")),
+                                );
+                            }
+                        }
+                        None => {
+                            list = list.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(2.))
+                                    .text_size(px(12.))
+                                    .child("No usage history yet."),
+                            );
+                        }
+                    }
+                }
+                list = list.child(section("Prompt history"));
+                {
+                    let mut row = div().flex().items_center().gap_2().px(px(12.)).py(px(2.));
+                    row = row.child(div().flex_1().child(self.prompt_input.clone()));
+                    row = row.child(action_button(
+                        "project-prompt-search".to_string(),
+                        "Search",
+                        cx,
+                        |this, cx| this.run_prompt_search(cx),
+                    ));
+                    list = list.child(row);
+                    let results = self.prompt_results.borrow().clone();
+                    if results.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .text_size(px(12.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child("Search your past prompts across all sessions."),
+                        );
+                    }
+                    for hit in results.iter().take(10) {
+                        let session_id = hit.session_id;
+                        let mut hit_row = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .child(format!("{} — {}", hit.title, hit.text)),
+                            );
+                        hit_row = hit_row.child(action_button(
+                            format!("project-prompt-open-{session_id}"),
+                            "Open",
+                            cx,
+                            move |_this, cx| cx.emit(Event::OpenSession(session_id)),
+                        ));
+                        list = list.child(hit_row);
+                    }
+                }
+                list = list.child(section("Agent hooks"));
+                {
+                    let root = self.orch_root();
+                    let config = monocode_core::hooks::load_config(&root);
+                    if config.hooks.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .text_size(px(12.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child("No hooks yet. They live in hooks.json in the data folder and run on session_start, prompt_submit and turn_end."),
+                        );
+                        list = list.child(div().px(px(12.)).py(px(1.)).child(action_button(
+                            "project-hooks-example".to_string(),
+                            "Copy example hooks.json",
+                            cx,
+                            |_this, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    monocode_core::hooks::EXAMPLE_CONFIG.to_string(),
+                                ));
+                            },
+                        )));
+                    }
+                    for hook in &config.hooks {
+                        let matcher = hook
+                            .matcher
+                            .as_deref()
+                            .map(|matcher| format!(" when text contains \"{matcher}\""))
+                            .unwrap_or_default();
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .child(format!("[{}] {}{}", hook.event, hook.command, matcher)),
+                        );
+                    }
+                    for run in monocode_core::hooks::recent_runs(&root, 3) {
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child(format!(
+                                    "[{}] {} #{}: {}",
+                                    if run.ok { "ok" } else { "failed" },
+                                    run.event,
+                                    run.session_id,
+                                    run.output_tail,
+                                )),
                         );
                     }
                 }

@@ -374,6 +374,62 @@ fn main() {
         }
         return;
     }
+    if cli_args.first().is_some_and(|a| a == "hooks") {
+        let root = monocode_core::mesh::resolve_root(&data_dir());
+        if let Err(error) = monocode_core::hooks::cli(&cli_args[1..], &root) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.first().is_some_and(|a| a == "prompts") {
+        let root = monocode_core::mesh::resolve_root(&data_dir());
+        let db = root.join("monocode.db");
+        let mut words: Vec<&String> = Vec::new();
+        let mut iter = cli_args[1..].iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--limit" {
+                iter.next();
+            } else if !arg.starts_with("--") {
+                words.push(arg);
+            }
+        }
+        let query = words
+            .iter()
+            .map(|word| word.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if query.trim().is_empty() {
+            eprintln!("usage: monocode prompts <query...> [--limit N]");
+            std::process::exit(1);
+        }
+        let limit = cli_args
+            .iter()
+            .position(|arg| arg == "--limit")
+            .and_then(|ix| cli_args.get(ix + 1))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(20);
+        let run = (|| -> Result<Vec<monocode_core::search::PromptHit>, String> {
+            let store = monocode_core::store::Store::open_monocode(&db)?;
+            match store.search_reader()? {
+                Some(reader) => reader.search_prompts(&query, limit),
+                None => store.search_prompts(&query, limit),
+            }
+        })();
+        match run {
+            Ok(hits) if hits.is_empty() => println!("No past prompts match '{query}'."),
+            Ok(hits) => {
+                for hit in &hits {
+                    println!("[#{}] {} — {}", hit.session_id, hit.title, hit.text);
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if cli_args.first().is_some_and(|a| a == "remote-control") {
         let root = monocode_core::mesh::resolve_root(&data_dir());
         if let Err(error) = monocode_core::remote_control::cli(&cli_args[1..], &root) {

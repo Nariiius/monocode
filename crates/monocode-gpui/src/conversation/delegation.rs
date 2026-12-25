@@ -398,7 +398,7 @@ impl Conversation {
 
     /// Agent-to-agent mesh message: append to the durable mailbox; the
     /// Shell delivery ticker routes it to the target session(s).
-    fn plan_root(&self) -> std::path::PathBuf {
+    pub(super) fn plan_root(&self) -> std::path::PathBuf {
         let root = crate::runtime::locked(&self.store)
             .map(|store| store.discovery_data_dir())
             .unwrap_or_default();

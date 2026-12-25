@@ -68,7 +68,7 @@ impl Shell {
         }
         self.show_app_view(AppView::Browser, window, cx);
     }
-    fn mesh_root(&self) -> std::path::PathBuf {
+    pub(super) fn mesh_root(&self) -> std::path::PathBuf {
         let root = locked(&self.store)
             .map(|store| store.discovery_data_dir())
             .unwrap_or_default();
@@ -1640,7 +1640,8 @@ impl Shell {
 
     pub(super) fn ensure_project_ops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.project.is_none() {
-            let view = cx.new(|cx| project::ProjectView::new(cx));
+            let store = self.store.clone();
+            let view = cx.new(|cx| project::ProjectView::new(store, cx));
             self.app_view_events.push(cx.subscribe_in(
                 &view,
                 window,
@@ -1671,6 +1672,13 @@ impl Shell {
                         if let Some(browser) = &this.browser {
                             browser.update(cx, |browser, cx| browser.open_url(url, true, cx));
                         }
+                    }
+                    project::Event::OpenSession(id) => {
+                        let id = *id;
+                        if let Some(summary) = this.session_summaries.get(&id).cloned() {
+                            this.add(summary, cx);
+                        }
+                        this.open(id, window, cx);
                     }
                 },
             ));

@@ -1766,6 +1766,85 @@ impl Store {
             result
         }
     }
+    /// Prompt-history search (zehn-style): past *user* prompts matching the
+    /// query, newest sessions first. Reuses the session search for gating,
+    /// then extracts only user turns from candidate transcripts.
+    pub(super) fn shared_search_prompts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::search::PromptHit>, String> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hits, _) = self.shared_search(query, cancel)?;
+        let mut ids: Vec<i64> = Vec::new();
+        for hit in &hits {
+            let id = match &hit.target {
+                crate::search::Target::Message { session, .. } => Some(*session),
+                crate::search::Target::Conversation(id) => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = id {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                    if ids.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|token| token.to_lowercase())
+            .collect();
+        let summaries = self.shared_sessions()?;
+        let mut out: Vec<crate::search::PromptHit> = Vec::new();
+        for id in ids {
+            let Some(summary) = summaries.iter().find(|session| session.id == id) else {
+                continue;
+            };
+            let rows = blocks::project(&self.shared_all_blocks(id)?)?;
+            let mut ix = 0;
+            while ix < rows.len() {
+                let from = ix;
+                let role = rows[from].role.clone();
+                let mut text = String::new();
+                loop {
+                    let body = &rows[ix].text;
+                    let end = body
+                        .len()
+                        .min((2 * 1024 * 1024usize).saturating_sub(text.len()));
+                    let mut end = end;
+                    while !body.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.push_str(&body[..end]);
+                    ix += 1;
+                    if ix == rows.len() || rows[ix].first {
+                        break;
+                    }
+                }
+                if role == "user" {
+                    let lower = text.to_lowercase();
+                    if tokens.iter().all(|token| lower.contains(token)) {
+                        out.push(crate::search::PromptHit {
+                            session_id: id,
+                            title: summary.title.clone(),
+                            text: crate::response::limit(text.trim(), 1000).to_string(),
+                            row: from,
+                        });
+                        if out.len() >= limit {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn shared_follow_ups(&self, id: i64) -> Result<crate::follow_up::State, String> {
         let fields = format!(
             "{},{}",

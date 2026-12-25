@@ -75,6 +75,7 @@ pub mod autopilot;
 pub mod capture;
 pub mod cli;
 pub mod connectors;
+pub mod hooks;
 pub mod markup;
 pub mod mcp;
 pub mod memory_sync;

@@ -47,6 +47,14 @@ pub enum Target {
     Project(String),
 }
 #[derive(Clone, Debug)]
+pub struct PromptHit {
+    pub session_id: i64,
+    pub title: String,
+    pub text: String,
+    pub row: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct Hit {
     pub id: String,
     pub target: Target,

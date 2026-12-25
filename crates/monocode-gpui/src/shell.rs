@@ -921,6 +921,7 @@ pub(crate) struct Shell {
     autopilot_last_scan_ms: i64,
     remote_delivering: bool,
     remote_waiting_prev: std::collections::HashMap<i64, String>,
+    hooks_started: std::collections::HashSet<i64>,
     floating_window: Option<gpui::WindowHandle<crate::floating_capture::FloatingButton>>,
     capture_editor_window: Option<gpui::WindowHandle<crate::floating_capture::CaptureEditor>>,
     floating_hotkeys: Vec<crate::floating_capture::HotkeyRegistration>,
@@ -1328,6 +1329,7 @@ impl Shell {
             autopilot_last_scan_ms: 0,
             remote_delivering: false,
             remote_waiting_prev: std::collections::HashMap::new(),
+            hooks_started: std::collections::HashSet::new(),
             floating_window: None,
             capture_editor_window: None,
             floating_hotkeys: Vec::new(),
@@ -1617,6 +1619,23 @@ impl Shell {
             return;
         }
         self.session_summaries.insert(id, summary.clone());
+        if self.hooks_started.insert(id) {
+            let root = self.mesh_root();
+            if monocode_core::hooks::any_for(&root, monocode_core::hooks::HookEvent::SessionStart) {
+                monocode_core::hooks::fire_detached(
+                    root,
+                    monocode_core::hooks::HookPayload {
+                        event: monocode_core::hooks::HookEvent::SessionStart,
+                        session_id: id,
+                        title: summary.title.clone(),
+                        cwd: summary.cwd.clone(),
+                        provider: summary.provider.clone(),
+                        text: String::new(),
+                        ts: monocode_core::time::now_ms() as i64,
+                    },
+                );
+            }
+        }
         self.session_marks
             .insert(id, cx.new(|_| SessionMark::new(summary.provider.clone())));
         self.tab_marks

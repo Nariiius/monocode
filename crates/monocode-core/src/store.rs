@@ -736,6 +736,108 @@ impl Store {
     }
     /// The cursor for the turns before `load`'s rows, when a Mono's history
     /// is paged rather than loaded whole.
+    /// Prompt-history search: past user prompts matching `query`
+    /// (all whitespace-separated tokens must appear), newest sessions
+    /// first, at most `limit` hits.
+    pub fn search_prompts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::search::PromptHit>, String> {
+        if self.shared.is_some() {
+            return self.shared_search_prompts(query, limit);
+        }
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (hits, _) = self.search_sessions(
+            query,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )?;
+        let mut ids: Vec<i64> = Vec::new();
+        for hit in &hits {
+            let id = match &hit.target {
+                crate::search::Target::Message { session, .. } => Some(*session),
+                crate::search::Target::Conversation(id) => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = id {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                    if ids.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|token| token.to_lowercase())
+            .collect();
+        let summaries = self.sessions()?;
+        let mut out: Vec<crate::search::PromptHit> = Vec::new();
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT row_ix, body, first FROM native_rows \
+                 WHERE session_id=?1 AND role='user' ORDER BY row_ix",
+            )
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            let Some(summary) = summaries.iter().find(|session| session.id == id) else {
+                continue;
+            };
+            let mut current: Option<(usize, String)> = None;
+            let mut rows = statement.query([id]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let ix = row.get::<_, i64>(0).map_err(|e| e.to_string())?.max(0) as usize;
+                let body: String = row.get(1).map_err(|e| e.to_string())?;
+                let first: bool = row.get(2).map_err(|e| e.to_string())?;
+                if first || current.is_none() {
+                    if let Some((from, text)) = current.take() {
+                        let lower = text.to_lowercase();
+                        if tokens.iter().all(|token| lower.contains(token)) {
+                            out.push(crate::search::PromptHit {
+                                session_id: id,
+                                title: summary.title.clone(),
+                                text: crate::response::limit(text.trim(), 1000).to_string(),
+                                row: from,
+                            });
+                            if out.len() >= limit {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    current = Some((ix, String::new()));
+                }
+                if let Some((_, text)) = &mut current {
+                    let mut end = body
+                        .len()
+                        .min((2 * 1024 * 1024usize).saturating_sub(text.len()));
+                    while !body.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.push_str(&body[..end]);
+                }
+            }
+            if let Some((from, text)) = current.take() {
+                let lower = text.to_lowercase();
+                if tokens.iter().all(|token| lower.contains(token)) {
+                    out.push(crate::search::PromptHit {
+                        session_id: id,
+                        title: summary.title.clone(),
+                        text: crate::response::limit(text.trim(), 1000).to_string(),
+                        row: from,
+                    });
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn history_before(&self, session: i64) -> Result<Option<i64>, String> {
         if self.shared.is_none() || self.remote_session(session)?.is_some() {
             return Ok(None);
@@ -1396,6 +1498,38 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_prompts_matches_only_user_rows() {
+        let mut store = super::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        store
+            .write_rows(
+                session.id,
+                0,
+                &[
+                    crate::transcript::Row {
+                        role: "user".into(),
+                        text: "please deploy the thing".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                    crate::transcript::Row {
+                        role: "assistant".into(),
+                        text: "deploying the thing now".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                ],
+            )
+            .unwrap();
+        let hits = store.search_prompts("deploy", 10).unwrap();
+        assert_eq!(hits.len(), 1, "only the user prompt matches: {hits:?}");
+        assert_eq!(hits[0].session_id, session.id);
+        assert!(hits[0].text.contains("deploy the thing"));
+        assert_eq!(store.search_prompts("deploy missing", 10).unwrap().len(), 0);
+        assert_eq!(store.search_prompts("unrelated", 10).unwrap().len(), 0);
+    }
+
     #[test]
     fn removed_worktree_keeps_history_and_requires_reattachment() {
         let mut store = super::Store::open(std::path::Path::new(":memory:")).unwrap();

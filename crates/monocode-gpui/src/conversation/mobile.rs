@@ -295,6 +295,30 @@ impl Conversation {
         Ok(described.join("; "))
     }
 
+    /// Remote control + hooks: the text of the latest turn by `role`.
+    pub(crate) fn remote_last_text(&self, cx: &gpui::App, role: &str) -> String {
+        let transcript = self.transcript.read(cx);
+        let rows = transcript.source_rows();
+        let mut start = None;
+        for (ix, row) in rows.iter().enumerate().rev() {
+            if row.role == role && row.first {
+                start = Some(ix);
+                break;
+            }
+        }
+        let Some(start) = start else {
+            return String::new();
+        };
+        let mut text = String::new();
+        for row in &rows[start..] {
+            if row.role != role {
+                break;
+            }
+            text.push_str(&row.text);
+        }
+        monocode_core::response::limit(text.trim(), 1000).to_string()
+    }
+
     /// Remote control: the latest `limit` chat turns as plain text.
     pub(crate) fn remote_transcript(&self, cx: &gpui::App, limit: usize) -> String {
         let transcript = self.transcript.read(cx);
