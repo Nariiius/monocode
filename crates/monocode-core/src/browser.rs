@@ -327,11 +327,16 @@ pub fn append_browser_security_log(root: &std::path::Path, event: &str, detail: 
 }
 
 pub fn annotations_text(notes: &[Annotation], detail: bool) -> String {
-    let mut text = String::from("Page annotations\n");
-    for n in notes {
+    let mut text = String::from("Page annotations (pin numbers match the browser tray):\n");
+    for (ix, n) in notes.iter().enumerate() {
         text.push_str(&format!(
-            "\n{}: {}\nPage: {}\nElement: {}\nText: {}\n",
-            n.intent, n.note, n.url, n.selector, n.text
+            "\n[{}] {}: {}\nPage: {}\nElement: {}\nText: {}\n",
+            ix + 1,
+            n.intent,
+            n.note,
+            n.url,
+            n.selector,
+            n.text
         ));
         if let Some(source) = &n.source {
             text.push_str(&format!("Source: {source}\n"));

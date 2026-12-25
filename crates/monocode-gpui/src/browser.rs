@@ -29,6 +29,16 @@ pub(crate) enum Event {
     /// the session picker anchored at the click position.
     LendRequested { position: gpui::Point<gpui::Pixels> },
 }
+/// Bridge payload placing numbered pins for every annotation, in tray
+/// order (badge numbers match `annotations_text` numbering).
+fn pins_payload(notes: &[Annotation]) -> Value {
+    let pins: Vec<Value> = notes
+        .iter()
+        .map(|note| json!({"selector": note.selector}))
+        .collect();
+    json!({"action": "pins", "pins": pins})
+}
+
 pub(crate) struct Browser {
     cwd: String,
     root: PathBuf,
@@ -584,6 +594,7 @@ impl Browser {
         let agent = profile.user_agent.clone();
         self.user_agent.update(cx, |i, cx| i.set_text(agent, cx));
         self.address_edited = false;
+        self.sync_pins(cx);
     }
     fn ensure_page(&mut self, cx: &mut Context<Self>) {
         let profile = self.profiles[self.profile].clone();
@@ -621,6 +632,15 @@ impl Browser {
         }
         match event {
             page::Event::Picked(capture) => self.add_capture(capture.clone(), cx),
+            page::Event::PinClicked(ix) => {
+                let ix = *ix;
+                if ix < self.notes.len() {
+                    self.selected_note = Some(ix);
+                    self.tray = true;
+                    self.sync_note(cx);
+                    cx.notify();
+                }
+            }
             page::Event::Loaded { url, title } => {
                 for profile in &mut self.profiles {
                     if let Some(tab) = profile.tabs.iter_mut().find(|t| t.id == id) {
@@ -899,6 +919,14 @@ impl Browser {
                         if v["pick"].is_object() {
                             this.add_capture(v["pick"].clone(), cx);
                         }
+                        if let Some(pin) = v["pin"].as_u64() {
+                            let ix = pin as usize;
+                            if ix < this.notes.len() {
+                                this.selected_note = Some(ix);
+                                this.tray = true;
+                                this.sync_note(cx);
+                            }
+                        }
                         this.save(cx);
                         if this.tools {
                             this.refresh_tools(cx);
@@ -909,6 +937,16 @@ impl Browser {
             });
         }
     }
+    /// (Re)place numbered pin badges for every annotation on the current
+    /// page. Pins are document-absolute in the bridge script, so they
+    /// track scrolling; elements that vanished are skipped silently.
+    fn sync_pins(&self, cx: &mut Context<Self>) {
+        let Some(page) = self.current_page() else {
+            return;
+        };
+        page.read(cx).eval(pins_payload(&self.notes), |_| {});
+    }
+
     fn observation_id(&self) -> String {
         if self.remote_page.is_some() {
             "remote".into()
@@ -931,6 +969,7 @@ impl Browser {
         self.tray = true;
         self.sync_note(cx);
         self.save(cx);
+        self.sync_pins(cx);
         if let Some(p) = self.current_page() {
             let app = cx.to_async();
             let weak = cx.entity().downgrade();
@@ -2140,6 +2179,9 @@ impl gpui::Render for Browser {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.tray = !this.tray;
                     this.more_open = false;
+                    if this.tray {
+                        this.sync_pins(cx);
+                    }
                     cx.notify();
                 })),
             )
@@ -2896,6 +2938,7 @@ impl Browser {
                             this.notes.retain(|n| n.id != id);
                             this.selected_note = None;
                             this.save(cx);
+                            this.sync_pins(cx);
                             cx.notify();
                         },
                     )),
@@ -3463,6 +3506,19 @@ mod tests {
             assert!(this.status.as_ref().unwrap().contains("Take control"));
         });
     }
+    #[test]
+    fn pins_payload_numbers_every_annotation_in_order() {
+        let notes = vec![
+            Annotation::new(&json!({"selector": "#pay", "url": "https://x.test/"})),
+            Annotation::new(&json!({"selector": ".total", "url": "https://x.test/"})),
+        ];
+        let payload = pins_payload(&notes);
+        assert_eq!(payload["action"], "pins");
+        assert_eq!(payload["pins"][0]["selector"], "#pay");
+        assert_eq!(payload["pins"][1]["selector"], ".total");
+        assert_eq!(payload["pins"].as_array().unwrap().len(), 2);
+    }
+
     #[gpui::test]
     fn agent_open_refuses_non_http_and_lend_blocks_other_owners(cx: &mut gpui::TestAppContext) {
         let root = std::env::temp_dir().join(format!(

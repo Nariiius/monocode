@@ -19,6 +19,7 @@ use std::{path::PathBuf, process::Child, time::Duration};
 pub(crate) enum Event {
     Close,
     OpenUrl(String),
+    SendPlanNotes(String),
 }
 
 struct ServerState {
@@ -53,6 +54,14 @@ pub(crate) struct ProjectView {
     beads_input: gpui::Entity<Input>,
     autopilot: std::cell::RefCell<Option<monocode_core::autopilot::Settings>>,
     autopilot_log: std::cell::RefCell<Vec<monocode_core::autopilot::Decision>>,
+    plan_input: gpui::Entity<Input>,
+    plan_note_input: gpui::Entity<Input>,
+    plan_file: String,
+    plan_blocks: Vec<monocode_core::markup::PlanBlock>,
+    plan_notes: Vec<monocode_core::markup::PlanNote>,
+    plan_selected: Option<usize>,
+    plan_annotate: bool,
+    plan_missing: bool,
     backlog_provider: String,
 }
 
@@ -85,6 +94,23 @@ impl ProjectView {
             }),
             autopilot: std::cell::RefCell::new(None),
             autopilot_log: std::cell::RefCell::new(Vec::new()),
+            plan_input: cx.new(|cx| {
+                Input::field("Plan file", "docs/PLAN.md", gpui::hsla(0., 0., 0.4, 1.), cx)
+            }),
+            plan_note_input: cx.new(|cx| {
+                Input::field(
+                    "Plan note",
+                    "Note for the selected block…",
+                    gpui::hsla(0., 0., 0.4, 1.),
+                    cx,
+                )
+            }),
+            plan_file: "docs/PLAN.md".to_string(),
+            plan_blocks: Vec::new(),
+            plan_notes: Vec::new(),
+            plan_selected: None,
+            plan_annotate: false,
+            plan_missing: false,
         }
     }
 
@@ -179,6 +205,78 @@ impl ProjectView {
         }
         settings.updated_at = monocode_core::time::now_ms() as i64;
         self.save_autopilot(settings, cx);
+    }
+
+    fn load_plan(&mut self) {
+        let root = PathBuf::from(&self.root);
+        match std::fs::read_to_string(root.join(&self.plan_file)) {
+            Ok(text) => {
+                self.plan_blocks = monocode_core::markup::split_blocks(&text);
+                self.plan_missing = false;
+            }
+            Err(_) => {
+                self.plan_blocks.clear();
+                self.plan_missing = true;
+            }
+        }
+        self.plan_notes = monocode_core::markup::load_notes(&root);
+        if self
+            .plan_selected
+            .is_some_and(|selected| selected >= self.plan_blocks.len())
+        {
+            self.plan_selected = None;
+        }
+    }
+
+    fn reload_plan_file(&mut self, cx: &mut Context<Self>) {
+        let typed = self.plan_input.read(cx).content.trim().to_string();
+        self.plan_file = if typed.is_empty() {
+            "docs/PLAN.md".to_string()
+        } else {
+            typed
+        };
+        self.load_plan();
+        cx.notify();
+    }
+
+    fn add_plan_note(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.plan_selected else {
+            return;
+        };
+        let Some(block) = self.plan_blocks.get(index) else {
+            return;
+        };
+        let note = self.plan_note_input.read(cx).content.trim().to_string();
+        if note.is_empty() {
+            return;
+        }
+        let root = PathBuf::from(&self.root);
+        let excerpt = block.excerpt();
+        if monocode_core::markup::add_note(&root, &self.plan_file, index, &excerpt, &note).is_ok() {
+            self.plan_notes = monocode_core::markup::load_notes(&root);
+            self.plan_note_input
+                .update(cx, |input, cx| input.set_text("".into(), cx));
+        }
+        cx.notify();
+    }
+
+    fn remove_plan_note(&mut self, id: String, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.root);
+        let _ = monocode_core::markup::remove_note(&root, &id);
+        self.plan_notes = monocode_core::markup::load_notes(&root);
+        cx.notify();
+    }
+
+    fn send_plan_notes(&mut self, cx: &mut Context<Self>) {
+        let payload = monocode_core::markup::plan_notes_text(&self.plan_file, &self.plan_notes);
+        if self
+            .plan_notes
+            .iter()
+            .any(|note| note.file == self.plan_file)
+        {
+            cx.emit(Event::SendPlanNotes(payload));
+        }
+        cx.notify();
     }
 
     fn backlog_path(&self) -> PathBuf {
@@ -438,6 +536,7 @@ impl ProjectView {
             self.backlog_provider = provider;
         }
         self.root = root.clone();
+        self.load_plan();
         self.generation += 1;
         let generation = self.generation;
         self.state = State::Loading;
@@ -873,6 +972,165 @@ impl Render for ProjectView {
                             ),
                         ));
                     }
+                }
+                list = list.child(section("Plan review (Markdown)"));
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .child(div().flex_1().child(self.plan_input.clone()))
+                        .child(action_button(
+                            "project-plan-load".into(),
+                            "Load",
+                            cx,
+                            move |this, cx| this.reload_plan_file(cx),
+                        ))
+                        .child(action_button(
+                            "project-plan-annotate".into(),
+                            if self.plan_annotate {
+                                "Annotating: on"
+                            } else {
+                                "Annotate"
+                            },
+                            cx,
+                            move |this, cx| {
+                                this.plan_annotate = !this.plan_annotate;
+                                cx.notify();
+                            },
+                        )),
+                );
+                if self.plan_missing {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .child(format!("No markdown file at {}.", self.plan_file)),
+                    );
+                }
+                for block in self.plan_blocks.iter().take(80) {
+                    let index = block.index;
+                    let note_count = self
+                        .plan_notes
+                        .iter()
+                        .filter(|note| note.file == self.plan_file && note.block_index == index)
+                        .count();
+                    let selected = self.plan_selected == Some(index);
+                    let mut row = div()
+                        .id(format!("project-plan-block-{index}"))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .py(px(2.))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .bg(if selected {
+                            gpui::hsla(0., 0., 0.12, 1.)
+                        } else {
+                            gpui::hsla(0., 0., 0., 0.)
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                .child(format!("{}", index + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .child(block.excerpt()),
+                        );
+                    if note_count > 0 {
+                        row = row.child(
+                            div()
+                                .size(px(18.))
+                                .rounded_full()
+                                .bg(gpui::rgb(0x2563eb))
+                                .text_color(gpui::hsla(0., 0., 1., 1.))
+                                .text_size(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(note_count.to_string()),
+                        );
+                    }
+                    if self.plan_annotate {
+                        row = row.on_click(cx.listener(move |this, _, _, cx| {
+                            this.plan_selected = Some(index);
+                            cx.notify();
+                        }));
+                    }
+                    list = list.child(row);
+                }
+                if self.plan_annotate && self.plan_selected.is_some() {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .child(div().flex_1().child(self.plan_note_input.clone()))
+                            .child(action_button(
+                                "project-plan-add-note".into(),
+                                "Add note",
+                                cx,
+                                move |this, cx| this.add_plan_note(cx),
+                            )),
+                    );
+                }
+                {
+                    let mut mine: Vec<&monocode_core::markup::PlanNote> = self
+                        .plan_notes
+                        .iter()
+                        .filter(|note| note.file == self.plan_file)
+                        .collect();
+                    mine.sort_by(|a, b| {
+                        a.block_index
+                            .cmp(&b.block_index)
+                            .then(a.created_at.cmp(&b.created_at))
+                    });
+                    for (ix, note) in mine.iter().enumerate() {
+                        let note_id = note.id.clone();
+                        list = list.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px(px(12.))
+                                .py(px(1.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .child(format!(
+                                            "{}. [block {}] {}",
+                                            ix + 1,
+                                            note.block_index + 1,
+                                            note.note
+                                        )),
+                                )
+                                .child(action_button(
+                                    format!("project-plan-note-remove-{}", note.id),
+                                    "Remove",
+                                    cx,
+                                    move |this, cx| this.remove_plan_note(note_id.clone(), cx),
+                                )),
+                        );
+                    }
+                    list = list.child(action_button(
+                        "project-plan-send".into(),
+                        &format!("Send to agent ({} notes)", mine.len()),
+                        cx,
+                        move |this, cx| this.send_plan_notes(cx),
+                    ));
                 }
                 list = list.child(section("Beads board (.beads/issues.jsonl)"));
                 list = list.child(

@@ -34,6 +34,7 @@ pub(crate) enum Event {
     Targets(Value),
     Popup(String),
     Picked(Value),
+    PinClicked(usize),
     Download {
         key: usize,
         path: PathBuf,
@@ -131,6 +132,9 @@ impl Page {
                                         }
                                         if status["pick"].is_object() {
                                             cx.emit(Event::Picked(status["pick"].clone()));
+                                        }
+                                        if let Some(pin) = status["pin"].as_u64() {
+                                            cx.emit(Event::PinClicked(pin as usize));
                                         }
                                     }
                                 }

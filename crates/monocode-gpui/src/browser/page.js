@@ -2,7 +2,7 @@
 // exposed here. Native code calls bounded actions and reads JSON results.
 (()=>{
  if(window.__monocodeBrowser)return;
- const state={console:[],network:[],pick:null,picking:false,muted:false};
+ const state={console:[],network:[],pick:null,picking:false,muted:false,pinClicked:null};
  const applyMuted=node=>{if(!state.muted)return;if(node.matches?.("audio,video"))node.muted=true;for(const media of node.querySelectorAll?.("audio,video")||[])media.muted=true;};
  new MutationObserver(records=>{for(const record of records)for(const node of record.addedNodes)applyMuted(node);}).observe(document,{childList:true,subtree:true});
  document.addEventListener("volumechange",event=>{if(state.muted&&event.target.matches?.("audio,video")&&!event.target.muted)event.target.muted=true;},true);
@@ -21,7 +21,7 @@
  document.addEventListener('keydown',event=>{if(event.key==='Escape'){state.picking=false;clear();}},true);
  Object.defineProperty(window,'__monocodeBrowser',{value:{run(input){
    const action=input.action;
-   if(action==='status'){const pick=state.pick;state.pick=null;return{url:location.href,title:document.title,scroll:[scrollX,scrollY],audio:[...document.querySelectorAll('audio,video')].some(e=>!e.paused&&!e.muted),pick};}
+   if(action==='status'){const pick=state.pick;state.pick=null;const pin=state.pinClicked;state.pinClicked=null;return{url:location.href,title:document.title,scroll:[scrollX,scrollY],audio:[...document.querySelectorAll('audio,video')].some(e=>!e.paused&&!e.muted),pick,pin};}
    if(action==='console'||action==='network')return state[action].slice(-200);
    if(action==='snapshot'){return {url:location.href,title:document.title,text:bounded(document.body?.innerText,40000),elements:[...document.querySelectorAll('a,button,input,textarea,select,[role="button"],[contenteditable]')].slice(0,400).map(e=>({selector:selector(e),tag:e.tagName.toLowerCase(),role:e.getAttribute('role'),label:bounded(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||e.getAttribute('name'),200),type:e.getAttribute('type'),disabled:!!e.disabled,visible:!!e.getClientRects().length})),frames:[...document.querySelectorAll('iframe')].map(e=>({src:e.src,title:e.title}))};}
    if(action==='pick'){state.picking=input.enabled!==false;state.pick=null;clear();return {picking:state.picking};}
@@ -29,6 +29,7 @@
    if(action==='find'){return{found:window.find(String(input.text||''),false,!!input.backwards,true)};}
    if(action==='scroll'){window.scrollBy(Number(input.x)||0,Number(input.y)||0);return{scroll:[scrollX,scrollY]};}
    if(action==='restore'){window.scrollTo(Number(input.x)||0,Number(input.y)||0);return true;}
+   if(action==='pins'){document.querySelectorAll('[data-monocode-pin]').forEach(e=>e.remove());const pins=Array.isArray(input.pins)?input.pins:[];let placed=0;pins.forEach((pin,i)=>{let el=null;try{el=document.querySelector(pin.selector);}catch{}if(!el)return;const r=el.getBoundingClientRect();const badge=document.createElement('div');badge.setAttribute('data-monocode-pin',String(i));badge.textContent=String(i+1);Object.assign(badge.style,{position:'absolute',left:(r.x+scrollX-9)+'px',top:(r.y+scrollY-9)+'px',width:'20px',height:'20px',borderRadius:'50%',background:'#2563eb',color:'#fff',font:'600 11px system-ui,sans-serif',display:'flex',alignItems:'center',justifyContent:'center',zIndex:'2147483647',cursor:'pointer',boxShadow:'0 1px 4px rgba(0,0,0,.45)',pointerEvents:'auto'});badge.addEventListener('click',ev=>{ev.preventDefault();ev.stopPropagation();state.pinClicked=i;},true);document.documentElement.append(badge);placed++;});return{pins:placed};}
    const element=document.querySelector(String(input.selector||''));if(!element)throw Error('No element matches the selector');
    if(action==='wait')return{found:true,visible:!!element.getClientRects().length};
    element.scrollIntoView({block:'center',inline:'nearest'});if(['click','type','select'].includes(action))showCursor(element);

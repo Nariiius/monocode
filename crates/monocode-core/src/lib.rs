@@ -73,6 +73,7 @@ pub mod settings_sync;
 
 pub mod autopilot;
 pub mod cli;
+pub mod markup;
 pub mod mcp;
 pub mod memory_sync;
 pub mod mesh;

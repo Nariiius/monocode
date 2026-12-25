@@ -1180,6 +1180,17 @@ impl Shell {
                 window,
                 |this, _, event: &project::Event, window, cx| match event {
                     project::Event::Close => this.close_app_view(window, cx),
+                    project::Event::SendPlanNotes(payload) => {
+                        if let Some(id) = this.workspace.active {
+                            if let Some(view) = this.sessions.get(&id) {
+                                let view = view.clone();
+                                let payload = payload.clone();
+                                view.update(cx, |view, cx| {
+                                    view.enqueue_prompt_from_shell(payload, cx)
+                                });
+                            }
+                        }
+                    }
                     project::Event::OpenUrl(url) => {
                         this.open_browser(window, cx);
                         if let Some(browser) = &this.browser {
