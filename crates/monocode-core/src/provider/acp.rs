@@ -1437,6 +1437,9 @@ impl Protocol {
                     }
                 }
                 presentation["cwd"] = json!(self.request.cwd);
+                if let Some(diff) = find_diff(tool) {
+                    presentation["diff"] = diff;
+                }
                 call.display = Some(presentation);
                 let output = content_text(&tool["content"]);
                 if kind == "tool_call_content_chunk" {
@@ -1847,6 +1850,36 @@ fn usage_events(update: &Value, events: &mut Vec<Event>) {
     }
 }
 
+/// Extract a structured diff ({path, oldText, newText}) from an ACP tool
+/// call: either a `diff` content item or rawInput edit fields.
+fn find_diff(tool: &Value) -> Option<Value> {
+    if let Some(items) = tool["content"].as_array() {
+        for item in items {
+            if item["type"] == "diff" {
+                return Some(json!({
+                    "path": item["path"].as_str().unwrap_or(""),
+                    "oldText": item["oldText"].as_str().unwrap_or(""),
+                    "newText": item["newText"].as_str().unwrap_or(""),
+                }));
+            }
+        }
+    }
+    let raw = tool.get("rawInput").or_else(|| tool.get("raw_input"))?;
+    let path = raw["path"].as_str().or_else(|| raw["filePath"].as_str())?;
+    let old = raw["oldText"]
+        .as_str()
+        .or(raw["old_text"].as_str())
+        .unwrap_or("");
+    let new = raw["newText"]
+        .as_str()
+        .or(raw["new_text"].as_str())
+        .unwrap_or("");
+    if old.is_empty() && new.is_empty() {
+        return None;
+    }
+    Some(json!({"path": path, "oldText": old, "newText": new}))
+}
+
 pub(super) fn content_text(value: &Value) -> String {
     if let Some(s) = value.as_str() {
         return s.into();
@@ -1866,11 +1899,23 @@ pub(super) fn content_text(value: &Value) -> String {
         return content_text(content);
     }
     if value["type"] == "diff" {
-        return format!(
-            "{}\n{}",
-            value["path"].as_str().unwrap_or(""),
-            value["newText"].as_str().unwrap_or("")
-        );
+        // Unified-diff text (old lines -, new lines +) so generic tool
+        // output renders the change instead of just the new content.
+        let path = value["path"].as_str().unwrap_or("");
+        let old = value["oldText"].as_str().unwrap_or("");
+        let new = value["newText"].as_str().unwrap_or("");
+        let mut out = format!("{path}\n");
+        for line in old.lines().take(200) {
+            out.push('-');
+            out.push_str(line);
+            out.push('\n');
+        }
+        for line in new.lines().take(200) {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
     }
     if value.is_null() {
         String::new()
@@ -2112,6 +2157,29 @@ mod tests {
             )),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn acp_diff_content_renders_unified_and_structured() {
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.stage = Stage::Prompt;
+        let events = p
+            .frame(
+                json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"e1","title":"Edit","kind":"edit","content":[{"type":"diff","path":"src/lib.rs","oldText":"let x = 1;","newText":"let x = 2;"}]}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let tool = events.iter().find_map(|event| match event {
+            Event::Tool(call) => Some(call),
+            _ => None,
+        });
+        let tool = tool.expect("tool event");
+        assert!(tool.output.contains("-let x = 1;"), "{}", tool.output);
+        assert!(tool.output.contains("+let x = 2;"), "{}", tool.output);
+        let display = tool.display.clone().expect("presentation");
+        assert_eq!(display["diff"]["path"], "src/lib.rs");
+        assert_eq!(display["diff"]["oldText"], "let x = 1;");
+        assert_eq!(display["diff"]["newText"], "let x = 2;");
     }
 
     #[test]

@@ -807,3 +807,39 @@ fn kiro_real_sessions_parse_when_present() {
     );
     assert!(!chats[0].entries.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn antigravity_acp_list_indexes_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("fake-agy");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1}}' ;;\n    *session/list*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessions\":[{\"sessionId\":\"sess-1\",\"cwd\":\"/work\",\"title\":\"Fix auth\",\"updatedAt\":\"2026-12-01T10:00:00Z\"}]}}' ;;\n  esac\ndone\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let s = source(&script, "antigravity");
+    let flag = AtomicBool::new(false);
+    let mut lib = Library::open(&tmp.path().join("index.sqlite")).unwrap();
+    assert_eq!(lib.refresh(std::slice::from_ref(&s), &flag).indexed, 1);
+    let chats = lib.search("auth harness:antigravity", 10, &flag).unwrap();
+    assert_eq!(chats.len(), 1, "{chats:?}");
+    assert_eq!(chats[0].binding.session_id, "sess-1");
+    assert!(chats[0].resumable);
+}
+
+#[test]
+fn antigravity_real_session_list_when_present() {
+    let Some(binary) = crate::provider::resolve(crate::provider::Kind::Antigravity) else {
+        return;
+    };
+    let s = source(&binary, "antigravity");
+    let flag = AtomicBool::new(false);
+    let chats = crate::session_discovery::readers::acp_list(&s, &flag).unwrap();
+    assert!(!chats.is_empty());
+    assert!(chats
+        .iter()
+        .all(|chat| chat.resumable && !chat.binding.session_id.is_empty()));
+}

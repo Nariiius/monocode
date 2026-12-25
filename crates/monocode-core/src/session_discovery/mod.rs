@@ -296,6 +296,58 @@ impl Library {
             }
             let source_key = source.key();
 
+            if source.harness == "antigravity" {
+                match readers::acp_list(source, cancel) {
+                    Ok(chats) => {
+                        let mut seen = HashSet::new();
+                        let mut complete = !cancel.load(Ordering::Acquire);
+                        for chat in chats {
+                            let key = serde_json::to_string(&(
+                                &source_key,
+                                &format!("acp:{}", chat.binding.session_id),
+                            ))
+                            .unwrap();
+                            seen.insert(key.clone());
+                            let version = format!("{}:{}", chat.updated_at, chat.title);
+                            let old: Option<String> = self
+                                .conn
+                                .query_row(
+                                    "SELECT version FROM sources WHERE key=?1",
+                                    [&key],
+                                    |r| r.get(0),
+                                )
+                                .ok();
+                            if old.as_deref() == Some(&version) {
+                                report.unchanged += 1;
+                                continue;
+                            }
+                            match self.replace(&key, &version, std::slice::from_ref(&chat)) {
+                                Ok(n) => report.indexed += n,
+                                Err(e) => {
+                                    complete = false;
+                                    report.errors.push(format!("{}: {e}", source.label));
+                                }
+                            }
+                        }
+                        if complete {
+                            let keys = self.keys().unwrap_or_default();
+                            let prefix =
+                                format!("[{},", serde_json::to_string(&source_key).unwrap());
+                            for key in keys
+                                .into_iter()
+                                .filter(|k| k.starts_with(&prefix) && !seen.contains(k))
+                            {
+                                if let Err(e) = self.remove(&key) {
+                                    report.errors.push(e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => report.errors.push(format!("{}: {e}", source.label)),
+                }
+                continue;
+            }
+
             match readers::candidates(source, cancel) {
                 Err(e) => report.errors.push(format!("{}: {e}", source.label)),
                 Ok(candidates) => {
@@ -623,6 +675,12 @@ pub fn default_sources(store: &Store) -> Result<Vec<Source>, String> {
         ),
         ("cursor", "CURSOR_CONFIG_DIR", home.join(".cursor")),
         ("kiro", "KIRO_HOME", home.join(".kiro")),
+        (
+            "antigravity",
+            "AGY_BINARY",
+            crate::provider::resolve(crate::provider::Kind::Antigravity)
+                .unwrap_or_else(|| home.join(".local/bin/agy")),
+        ),
     ] {
         sources.push(Source {
             harness: kind.into(),

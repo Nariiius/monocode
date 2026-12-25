@@ -861,6 +861,33 @@ impl ComputerUse {
             ),
             Some(monocode_core::desktop_tools::CUA_INSTALL_COMMAND),
         );
+        if let Some(cua_path) = &tools.cua_driver {
+            let cua_path = cua_path.clone();
+            panel = panel.child(
+                button(
+                    "computer-cua-register",
+                    "Register Cua as MCP backend (Codex + Claude)",
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    #[allow(deprecated)]
+                    let home = std::env::home_dir().unwrap_or_default();
+                    let outcomes = monocode_core::desktop_tools::register_cua_mcp(&home, &cua_path);
+                    this.skills_status = Some(outcomes.join("; "));
+                    cx.notify();
+                })),
+            );
+            panel = panel.child(
+                button("computer-cua-unregister", "Unregister Cua MCP").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        #[allow(deprecated)]
+                        let home = std::env::home_dir().unwrap_or_default();
+                        let outcomes = monocode_core::desktop_tools::unregister_cua_mcp(&home);
+                        this.skills_status = Some(outcomes.join("; "));
+                        cx.notify();
+                    },
+                )),
+            );
+        }
         panel = row(
             panel,
             "SpaceO hidden screen",

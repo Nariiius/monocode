@@ -567,5 +567,12 @@ fn leaving_actor_disables_join_and_restores_primary_recipient() {
     // Persisted, not just in the returned snapshot.
     let reloaded = store.room(session.id).unwrap().unwrap();
     assert_eq!(reloaded.recipient, "primary");
-    assert!(!reloaded.actors.iter().find(|a| a.id == extra).unwrap().joined);
+    assert!(
+        !reloaded
+            .actors
+            .iter()
+            .find(|a| a.id == extra)
+            .unwrap()
+            .joined
+    );
 }

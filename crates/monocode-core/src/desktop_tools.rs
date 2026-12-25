@@ -85,6 +85,141 @@ pub fn detect() -> DesktopTools {
     detect_with(&home, &path_env)
 }
 
+/// Register the installed cua-driver as an MCP server named `cua` in
+/// Codex (`~/.codex/config.toml`, stdio: `cua-driver mcp`) and Claude
+/// (`claude mcp add --transport stdio`). This turns detection+skills
+/// into a usable backend: agents in those harnesses get Cua's tools.
+/// Returns human-readable outcome lines (idempotent).
+pub fn register_cua_mcp(home: &Path, binary: &Path) -> Vec<String> {
+    let mut outcomes = Vec::new();
+    match register_cua_codex(home, binary) {
+        Ok(true) => outcomes.push("Registered Cua (cua-driver mcp) in Codex".to_string()),
+        Ok(false) => outcomes.push("Cua already registered in Codex".to_string()),
+        Err(error) => outcomes.push(format!("Codex registration failed: {error}")),
+    }
+    match register_cua_claude(binary) {
+        Ok(true) => outcomes.push("Registered Cua (cua-driver mcp) in Claude".to_string()),
+        Ok(false) => outcomes.push("Cua already registered in Claude".to_string()),
+        Err(error) => outcomes.push(format!("Claude: {error}")),
+    }
+    outcomes
+}
+
+fn toml_string(value: &Path) -> String {
+    value
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+fn register_cua_codex(home: &Path, binary: &Path) -> Result<bool, String> {
+    let dir = home.join(".codex");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("config.toml");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let marker = "[mcp_servers.cua]";
+    if existing.contains(marker) {
+        return Ok(false);
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        writeln!(file).map_err(|e| e.to_string())?;
+    }
+    writeln!(
+        file,
+        "\n{marker}\ncommand = \"{}\"\nargs = [\"mcp\"]\n",
+        toml_string(binary)
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn register_cua_claude(binary: &Path) -> Result<bool, String> {
+    let claude = crate::provider::resolve(crate::provider::Kind::Claude)
+        .ok_or("Claude CLI not found; Codex registration still applied")?;
+    let get = std::process::Command::new(&claude)
+        .args(["mcp", "get", "cua"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    if get.is_ok_and(|output| output.status.success()) {
+        return Ok(false);
+    }
+    let output = std::process::Command::new(&claude)
+        .args([
+            "mcp",
+            "add",
+            "--transport",
+            "stdio",
+            "cua",
+            "--",
+            &binary.to_string_lossy(),
+            "mcp",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Could not run claude mcp add: {e}"))?;
+    if output.status.success() {
+        Ok(true)
+    } else {
+        Err(format!(
+            "claude mcp add failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// Remove the Cua MCP registration (Codex section + Claude entry).
+pub fn unregister_cua_mcp(home: &Path) -> Vec<String> {
+    let mut outcomes = Vec::new();
+    let path = home.join(".codex").join("config.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text.contains("[mcp_servers.cua]") => {
+            let mut kept: Vec<&str> = Vec::new();
+            let mut skipping = false;
+            for line in text.lines() {
+                if line.trim() == "[mcp_servers.cua]" {
+                    skipping = true;
+                    continue;
+                }
+                if skipping && line.trim_start().starts_with('[') {
+                    skipping = false;
+                }
+                if !skipping {
+                    kept.push(line);
+                }
+            }
+            let joined = format!("{}\n", kept.join("\n"));
+            match std::fs::write(&path, joined) {
+                Ok(()) => outcomes.push("Removed Cua from Codex".to_string()),
+                Err(error) => outcomes.push(format!("Codex removal failed: {error}")),
+            }
+        }
+        _ => outcomes.push("Cua not registered in Codex".to_string()),
+    }
+    match crate::provider::resolve(crate::provider::Kind::Claude) {
+        Some(claude) => {
+            let removed = std::process::Command::new(&claude)
+                .args(["mcp", "remove", "cua"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            outcomes.push(if removed {
+                "Removed Cua from Claude".to_string()
+            } else {
+                "Cua not registered in Claude (or removal failed)".to_string()
+            });
+        }
+        None => outcomes.push("Claude CLI not found; skipped Claude removal".to_string()),
+    }
+    outcomes
+}
+
 /// Skill directories MonoCode agents scan (subset mirrored from
 /// `skills.rs` discovery roots).
 pub fn skill_roots(home: &Path) -> Vec<PathBuf> {
@@ -328,5 +463,30 @@ mod tests {
         let spaceo =
             std::fs::read_to_string(home.path().join(".agents/skills/spaceo/SKILL.md")).unwrap();
         assert!(spaceo.contains("spaceo_session_create"));
+    }
+    #[test]
+    fn cua_codex_registration_is_idempotent_and_removable() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".codex");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "model = \"gpt\"\n").unwrap();
+        let binary = home.path().join("bin/cua-driver");
+        assert!(register_cua_codex(home.path(), &binary).unwrap());
+        assert!(!register_cua_codex(home.path(), &binary).unwrap());
+        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert_eq!(text.matches("[mcp_servers.cua]").count(), 1, "{text}");
+        assert!(text.contains("args = [\"mcp\"]"), "{text}");
+        // Removal via the public unregister keeps other config intact
+        // (Claude side is a no-op line when the CLI is absent).
+        let outcomes = unregister_cua_mcp(home.path());
+        assert!(
+            outcomes
+                .iter()
+                .any(|line| line.contains("Removed Cua from Codex")),
+            "{outcomes:?}"
+        );
+        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert!(!text.contains("[mcp_servers.cua]"), "{text}");
+        assert!(text.contains("model = \"gpt\""), "{text}");
     }
 }

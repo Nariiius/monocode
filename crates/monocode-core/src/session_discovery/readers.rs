@@ -721,6 +721,141 @@ fn kiro(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, 
     .collect())
 }
 
+/// Antigravity sessions live in protobuf blobs (no parseable files), but
+/// `agy acp` answers `session/list`. Chats carry no entries here —
+/// opening one resumes via ACP session/load and the replay renders as
+/// history (see Settings::replay_history). `source.root` is the agy
+/// binary path (or a directory containing it, resolved via PATH).
+pub(super) fn acp_list(source: &Source, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("History scan cancelled".into());
+    }
+    let binary = if source.root.is_file() {
+        source.root.clone()
+    } else {
+        crate::provider::resolve(crate::provider::Kind::Antigravity)
+            .ok_or("agy binary not found")?
+    };
+    acp_list_with_binary(source, &binary, cancel)
+}
+
+fn acp_list_with_binary(
+    source: &Source,
+    binary: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<Chat>, String> {
+    use std::io::{BufRead, Write};
+    let mut child = std::process::Command::new(binary)
+        .arg("acp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("agy acp: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("agy stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("agy stdout unavailable")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let send = |stdin: &mut std::process::ChildStdin, value: serde_json::Value| {
+        let _ = writeln!(stdin, "{value}");
+        let _ = stdin.flush();
+    };
+    send(
+        &mut stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+    );
+    send(
+        &mut stdin,
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+    );
+    send(
+        &mut stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/list","params":{}}),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut sessions: Option<Vec<Value>> = None;
+    let mut retried = false;
+    while std::time::Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            return Err("History scan cancelled".into());
+        }
+        let line = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value["id"] != 1 {
+            continue;
+        }
+        if let Some(list) = value["result"]["sessions"].as_array() {
+            sessions = Some(list.clone());
+            break;
+        }
+        if !retried {
+            // Some builds require an explicit cwd; retry with home.
+            retried = true;
+            let home = std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).display().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            send(
+                &mut stdin,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/list","params":{"cwd":home}}),
+            );
+        }
+    }
+    let _ = child.kill();
+    let Some(sessions) = sessions else {
+        return Err("agy session/list timed out".into());
+    };
+    Ok(sessions
+        .iter()
+        .filter_map(|item| {
+            let session_id = item["sessionId"].as_str()?.to_string();
+            if session_id.is_empty() {
+                return None;
+            }
+            let title = item["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Antigravity session {}",
+                        &session_id[..session_id.len().min(8)]
+                    )
+                });
+            Some(Chat {
+                key: format!("acp:{session_id}"),
+                binding: Binding {
+                    source: source.clone(),
+                    session_id: session_id.clone(),
+                    resume_id: session_id.clone(),
+                    resumable: true,
+                },
+                title,
+                cwd: item["cwd"].as_str().unwrap_or_default().to_string(),
+                model: None,
+                updated_at: at(&item["updatedAt"]),
+                entries: Vec::new(),
+                resumable: true,
+            })
+        })
+        .collect())
+}
+
 fn opencode(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {
     let conn = source_db(path)?;
     let mut q=conn.prepare("SELECT id,title,directory,time_updated FROM session WHERE parent_id IS NULL AND time_archived IS NULL").map_err(err)?;
