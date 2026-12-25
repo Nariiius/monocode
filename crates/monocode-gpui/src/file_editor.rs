@@ -23,6 +23,7 @@ mod media;
 mod parity_tests;
 mod search;
 mod selection;
+mod sqlite;
 pub(crate) mod studio;
 
 actions!(
@@ -160,6 +161,9 @@ pub(crate) struct FileEditor {
     document: Option<TextDocument>,
     image: Option<Arc<Image>>,
     media: Option<Entity<media::MediaPreview>>,
+    sqlite: Option<Entity<sqlite::SqlitePreview>>,
+    archive: Option<(Vec<String>, bool)>,
+    hex_preview: Option<String>,
     media_events: Option<Subscription>,
     /// Each edit renders a fresh sprite; the one it replaces is given back.
     svg_preview: Option<Arc<RenderImage>>,
@@ -308,6 +312,9 @@ impl FileEditor {
             document: None,
             image: None,
             media: None,
+            sqlite: None,
+            archive: None,
+            hex_preview: None,
             media_events: None,
             svg_preview: None,
             svg_failed: false,
@@ -425,6 +432,9 @@ impl FileEditor {
                         this.image = None;
                         this.media = None;
                         this.unsupported = None;
+                        this.sqlite = None;
+                        this.archive = None;
+                        this.hex_preview = None;
                         let first = this.document.is_none();
                         let text = doc.text.clone();
                         this.document = Some(doc);
@@ -493,6 +503,9 @@ impl FileEditor {
                         cx.emit(FileEvent::Dirty);
                         this.document = None;
                         this.unsupported = None;
+                        this.sqlite = None;
+                        this.archive = None;
+                        this.hex_preview = None;
                         this.error = None;
                     }
                     Ok(Document::Video {
@@ -530,6 +543,54 @@ impl FileEditor {
                         this.document = None;
                         this.image = None;
                         this.unsupported = None;
+                        this.sqlite = None;
+                        this.archive = None;
+                        this.hex_preview = None;
+                        this.error = None;
+                        this.dirty = false;
+                        this.disk_changed = false;
+                        cx.emit(FileEvent::Dirty);
+                    }
+                    Ok(Document::Sqlite { path }) => {
+                        if this.dirty && !force {
+                            this.disk_changed = true;
+                            cx.notify();
+                            return;
+                        }
+                        let stamp = std::fs::metadata(&path)
+                            .map(|meta| (meta.len(), meta.modified().ok()))
+                            .unwrap_or_default();
+                        let same = this
+                            .sqlite
+                            .as_ref()
+                            .is_some_and(|view| view.read(cx).stamp() == stamp);
+                        if !same || force {
+                            this.sqlite = Some(cx.new(|cx| sqlite::SqlitePreview::new(path, cx)));
+                        }
+                        this.media = None;
+                        this.archive = None;
+                        this.hex_preview = None;
+                        this.unsupported = None;
+                        this.document = None;
+                        this.image = None;
+                        this.error = None;
+                        this.dirty = false;
+                        this.disk_changed = false;
+                        cx.emit(FileEvent::Dirty);
+                    }
+                    Ok(Document::Archive { entries, truncated }) => {
+                        if this.dirty && !force {
+                            this.disk_changed = true;
+                            cx.notify();
+                            return;
+                        }
+                        this.archive = Some((entries, truncated));
+                        this.sqlite = None;
+                        this.media = None;
+                        this.hex_preview = None;
+                        this.unsupported = None;
+                        this.document = None;
+                        this.image = None;
                         this.error = None;
                         this.dirty = false;
                         this.disk_changed = false;
@@ -543,6 +604,37 @@ impl FileEditor {
                         }
                         this.media = None;
                         this.unsupported = Some(reason);
+                        this.sqlite = None;
+                        this.archive = None;
+                        this.hex_preview = None;
+                        let hex_path = PathBuf::from(&this.path);
+                        cx.spawn(async move |this, cx| {
+                            let work = cx.background_executor().spawn(async move {
+                                use std::io::Read as _;
+                                let read = std::fs::File::open(&hex_path).and_then(|mut file| {
+                                    let mut buffer = vec![0u8; 65536];
+                                    let mut filled = 0usize;
+                                    while filled < buffer.len() {
+                                        match file.read(&mut buffer[filled..]) {
+                                            Ok(0) => break,
+                                            Ok(n) => filled += n,
+                                            Err(error) => return Err(error),
+                                        }
+                                    }
+                                    buffer.truncate(filled);
+                                    Ok(buffer)
+                                });
+                                let buffer = read.ok()?;
+                                Some(monocode_core::files::document::hex_dump(&buffer))
+                            });
+                            if let Some(hex) = work.await {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.hex_preview = Some(hex);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                         this.disk_changed = false;
                         this.document = None;
                         this.image = None;
@@ -1101,6 +1193,63 @@ impl gpui::Render for FileEditor {
             terminal.clone().into_any_element()
         } else if let Some(media) = &self.media {
             media.clone().into_any_element()
+        } else if let Some(sqlite) = &self.sqlite {
+            sqlite.clone().into_any_element()
+        } else if let Some((entries, truncated)) = &self.archive {
+            let entries = entries.clone();
+            let truncated = *truncated;
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(background_base())
+                .text_color(content(0.85))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(content(0.08))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child("Archive"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(content(0.5))
+                                .child(format!(
+                                    "{} entries{}",
+                                    entries.len(),
+                                    if truncated { " (first 500 shown)" } else { "" }
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("archive-entries-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_px()
+                        .children(entries.into_iter().map(|entry| {
+                            div()
+                                .text_size(px(11.))
+                                .font_family("ui-monospace")
+                                .text_color(content(0.8))
+                                .child(entry)
+                                .into_any_element()
+                        })),
+                )
+                .into_any_element()
         } else if let Some(image) = preview_image {
             div()
                 .size_full()
@@ -1227,6 +1376,29 @@ impl gpui::Render for FileEditor {
                                             this.path.clone(),
                                         ))
                                     })),
+                            ),
+                    )
+                })
+                .when_some(self.hex_preview.clone(), |d, hex| {
+                    d.child(
+                        div()
+                            .id("file-hex-preview")
+                            .mt(px(16.))
+                            .max_w(px(760.))
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(content(0.08))
+                            .bg(content(0.03))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_family("ui-monospace")
+                                    .text_color(content(0.55))
+                                    .child(hex),
                             ),
                     )
                 })

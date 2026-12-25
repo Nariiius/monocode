@@ -86,6 +86,7 @@ pub mod mesh;
 pub mod orchestrate;
 pub mod pr_watch;
 pub mod remote_control;
+pub mod sqlite_view;
 pub mod workspaces;
 
 pub mod worktree_cleanup;

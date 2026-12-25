@@ -32,6 +32,16 @@ pub enum Document {
         /// kept alive only while the native player needs their local bytes.
         source: Option<std::sync::Arc<TemporaryMedia>>,
     },
+    /// A SQLite database (`.db`/`.sqlite`/header-sniffed): previewed
+    /// read-only by the structured viewer, never loaded as text/bytes.
+    Sqlite {
+        path: PathBuf,
+    },
+    /// An archive's entry listing (zip/tar family), capped.
+    Archive {
+        entries: Vec<String>,
+        truncated: bool,
+    },
     Unsupported(String),
 }
 
@@ -152,6 +162,15 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
             source: None,
         });
     }
+    if crate::sqlite_view::is_sqlite_file(&path) {
+        return Ok(Document::Sqlite { path });
+    }
+    if let Some(listing) = archive_listing(&path) {
+        return Ok(Document::Archive {
+            entries: listing.0,
+            truncated: listing.1,
+        });
+    }
     if meta.len() > MAX_PREVIEW_BYTES {
         return Ok(Document::Unsupported(
             "File is too large to preview (maximum 32 MB).".into(),
@@ -182,6 +201,73 @@ fn read_remote_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Archive entry listing via the system `unzip`/`tar` (output-capped).
+/// Returns None when the extension is not an archive type we list.
+fn archive_listing(path: &Path) -> Option<(Vec<String>, bool)> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let (tool, args): (&str, Vec<String>) = if ext == "zip" {
+        (
+            "/usr/bin/unzip",
+            vec!["-lZ1".to_string(), path.to_string_lossy().into_owned()],
+        )
+    } else if matches!(ext.as_str(), "tar" | "tgz" | "gz" | "bz2" | "xz")
+        || file_name.ends_with(".tar.gz")
+        || file_name.ends_with(".tar.bz2")
+        || file_name.ends_with(".tar.xz")
+    {
+        (
+            "/usr/bin/tar",
+            vec!["-tf".to_string(), path.to_string_lossy().into_owned()],
+        )
+    } else {
+        return None;
+    };
+    let output = std::process::Command::new(tool)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut entries: Vec<String> = text.lines().take(501).map(str::to_string).collect();
+    let truncated = entries.len() > 500;
+    entries.truncate(500);
+    Some((entries, truncated))
+}
+
+/// Classic hex dump (offset, hex bytes, ASCII) for the binary fallback
+/// preview. Capped at 128 rows (2 KiB) per call by the caller slicing.
+pub fn hex_dump(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        out.push_str(&format!("{:08x}  ", row * 16));
+        for byte in chunk {
+            out.push_str(&format!("{byte:02x} "));
+        }
+        for _ in chunk.len()..16 {
+            out.push_str("   ");
+        }
+        out.push_str(" |");
+        for byte in chunk {
+            out.push(if (0x20..=0x7e).contains(byte) {
+                *byte as char
+            } else {
+                '.'
+            });
+        }
+        out.push_str("|\n");
+    }
+    out
+}
+
 fn document_from_bytes(
     path: &Path,
     bytes: Vec<u8>,
@@ -209,7 +295,17 @@ fn document_from_bytes(
     } else if bytes.starts_with(b"BM") {
         Some("bmp")
     } else {
-        None
+        // TGA/DDS have no reliable magic; try the image crate by extension.
+        match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("tga") => Some("tga"),
+            Some("dds") => Some("dds"),
+            _ => None,
+        }
     };
     if let Some(format) = format {
         let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
