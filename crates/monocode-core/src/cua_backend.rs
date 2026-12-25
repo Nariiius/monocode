@@ -67,6 +67,7 @@ pub fn save_backend(root: &Path, backend: CuBackend) -> Result<(), String> {
 /// Persistent `cua-driver mcp` session (one spawn, many tool calls).
 pub struct CuaClient {
     child: Child,
+    daemon: Option<Child>,
     stdin: ChildStdin,
     lines: Receiver<String>,
     next_id: i64,
@@ -80,9 +81,39 @@ const SESSION_LABEL: &str = "monocode";
 
 impl CuaClient {
     pub fn spawn(binary: &Path) -> Result<Self, String> {
+        // Embedded mode (official cua-driver embedding contract): the
+        // daemon runs as a direct child and stays in MonoCode's TCC
+        // responsibility chain — MonoCode's own Accessibility/Screen
+        // Recording grants answer for it; no second permission prompt.
+        let socket = std::env::temp_dir().join(format!("monocode-cua-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let mut daemon_cmd = Command::new(binary);
+        daemon_cmd
+            .args(["serve", "--embedded", "--socket"])
+            .arg(&socket)
+            .env("CUA_DRIVER_EMBEDDED", "1")
+            .env("CUA_DRIVER_HOST_BUNDLE_ID", host_bundle_id())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::process::isolate(&mut daemon_cmd);
+        let mut daemon = daemon_cmd
+            .spawn()
+            .map_err(|e| format!("cua-driver serve: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            if Instant::now() >= deadline {
+                let _ = daemon.kill();
+                return Err("cua-driver daemon did not open its socket".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let mut command = Command::new(binary);
         command
-            .arg("mcp")
+            .args(["mcp", "--embedded", "--socket"])
+            .arg(&socket)
+            .env("CUA_DRIVER_EMBEDDED", "1")
+            .env("CUA_DRIVER_HOST_BUNDLE_ID", host_bundle_id())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -104,6 +135,7 @@ impl CuaClient {
         });
         let mut client = Self {
             child,
+            daemon: Some(daemon),
             stdin,
             lines: rx,
             next_id: 0,
@@ -196,7 +228,35 @@ impl CuaClient {
 impl Drop for CuaClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        if let Some(mut daemon) = self.daemon.take() {
+            let _ = daemon.kill();
+        }
     }
+}
+
+/// CFBundleIdentifier of the containing app bundle (advisory label the
+/// embedded daemon echoes; trust comes from the responsibility chain).
+fn host_bundle_id() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(plist) = exe
+            .parent()
+            .and_then(|macos| macos.parent())
+            .map(|contents| contents.join("Info.plist"))
+        {
+            if let Ok(text) = std::fs::read_to_string(&plist) {
+                if let Some(ix) = text.find("CFBundleIdentifier") {
+                    let rest = &text[ix..];
+                    if let Some(start) = rest.find("<string>") {
+                        let value = &rest[start + "<string>".len()..];
+                        if let Some(end) = value.find('<') {
+                            return value[..end].trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "dev.usemono.gpui.preview".to_string()
 }
 
 #[cfg(test)]
@@ -211,7 +271,7 @@ mod tests {
         let script = dir.join("fake-cua-driver");
         std::fs::write(
             &script,
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1}}' ;;\n    *\\\"name\\\":\\\"click\\\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"clicked\"}]}}' ;;\n    *\\\"name\\\":\\\"start_session\\\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' ;;\n    *tools/call*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}' ;;\n  esac\ndone\n",
+            "#!/bin/sh\ncase \"$*\" in *serve*) prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--socket\" ]; then : > \"$a\"; fi; prev=\"$a\"; done; cat >/dev/null; exit 0;; esac\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1}}' ;;\n    *\\\"name\\\":\\\"click\\\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"clicked\"}]}}' ;;\n    *\\\"name\\\":\\\"start_session\\\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' ;;\n    *tools/call*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}' ;;\n  esac\ndone\n",
         )
         .unwrap();
         #[cfg(unix)]

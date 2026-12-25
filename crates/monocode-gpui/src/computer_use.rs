@@ -944,7 +944,7 @@ impl ComputerUse {
                                 .text_size(px(11.))
                                 .text_color(content(0.45))
                                 .child(
-                                    "Cua checks its own macOS permissions even when bundled (verified live); until granted, actions use Native. Diagnose with: cua-driver doctor",
+                                    "Embedded Cua runs inside MonoCode's permission chain — no separate grant needed (verified live). If actions ever fall back to Native, run `cua-driver doctor`.",
                                 ),
                         )
                     })
