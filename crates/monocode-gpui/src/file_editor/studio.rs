@@ -500,6 +500,45 @@ impl FileEditor {
                     })
                     .detach();
             }
+            "annotate" => {
+                // Editor "Add note" → shared core notes store, so the
+                // Annotate view and send-to-agent see the same notes.
+                let quote = value["quote"].as_str().unwrap_or_default().to_string();
+                let comment = value["comment"].as_str().unwrap_or_default().to_string();
+                if quote.trim().is_empty() || comment.trim().is_empty() {
+                    return;
+                }
+                let path = PathBuf::from(&self.path);
+                let root = PathBuf::from(&self.cwd);
+                let rel = path
+                    .strip_prefix(&root)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    });
+                let text = if self.studio.loaded_text.is_empty() {
+                    std::fs::read_to_string(&path).unwrap_or_default()
+                } else {
+                    self.studio.loaded_text.clone()
+                };
+                cx.background_executor()
+                    .spawn(async move {
+                        let blocks = monocode_core::markup::split_blocks(&text);
+                        let needle = monocode_core::markup::normalize_block_text(&quote);
+                        if let Some(block) = blocks.iter().find(|block| {
+                            !needle.is_empty()
+                                && monocode_core::markup::normalize_block_text(&block.text)
+                                    .contains(&needle)
+                        }) {
+                            let _ = monocode_core::markup::add_note_for_block(
+                                &root, &rel, block, &comment,
+                            );
+                        }
+                    })
+                    .detach();
+            }
             "copy-file" => {
                 cx.write_to_clipboard(gpui::ClipboardItem {
                     entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
