@@ -886,6 +886,7 @@ impl Shell {
                             workspace::AppView::Browser => "rail-browser",
                             workspace::AppView::Kanban => "rail-kanban",
                             workspace::AppView::Monitor => "rail-monitor",
+                            workspace::AppView::TaskBoard => "rail-task-board",
                         },
                         view.label(),
                         glyph,
@@ -924,6 +925,7 @@ impl Shell {
                                 workspace::AppView::Browser => this.open_browser(w, cx),
                                 workspace::AppView::Kanban => this.open_kanban(w, cx),
                                 workspace::AppView::Monitor => this.open_monitor(w, cx),
+                                workspace::AppView::TaskBoard => this.open_task_board(w, cx),
                             }
                         }
                     }))

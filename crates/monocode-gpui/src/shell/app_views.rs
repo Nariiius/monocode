@@ -1421,6 +1421,7 @@ impl Shell {
             AppView::Browser => self.browser.clone().map(IntoElement::into_any_element),
             AppView::Kanban => self.kanban.clone().map(IntoElement::into_any_element),
             AppView::Monitor => self.monitor.clone().map(IntoElement::into_any_element),
+            AppView::TaskBoard => self.task_board.clone().map(IntoElement::into_any_element),
         }
     }
 
@@ -1463,6 +1464,7 @@ impl Shell {
             Some(AppView::Browser) => self.browser.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Kanban) => self.kanban.as_ref().map(|view| view.focus_handle(cx)),
             Some(AppView::Monitor) => self.monitor.as_ref().map(|view| view.focus_handle(cx)),
+            Some(AppView::TaskBoard) => self.task_board.as_ref().map(|view| view.focus_handle(cx)),
             None => return false,
         };
         if let Some(focus) = focus {
@@ -1603,6 +1605,115 @@ impl Shell {
                 },
             ));
             self.kanban = Some(view);
+        }
+    }
+
+    pub(super) fn open_task_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        self.ensure_task_board(window, cx);
+        if let Some(view) = &self.task_board {
+            view.update(cx, |view, cx| view.reload(cx));
+        }
+        self.show_app_view(AppView::TaskBoard, window, cx);
+    }
+
+    pub(super) fn ensure_task_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.task_board.is_none() {
+            let root = self.mesh_root();
+            let view = cx.new(|cx| task_board::TaskBoard::new(root, cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &task_board::Event, window, cx| match event {
+                    task_board::Event::Close => this.close_app_view(window, cx),
+                    task_board::Event::Mark {
+                        plan_id,
+                        task_id,
+                        success,
+                    } => {
+                        let plan_id = plan_id.clone();
+                        let task_id = task_id.clone();
+                        let success = *success;
+                        this.board_mark_plan_task(&plan_id, &task_id, success, cx);
+                        if let Some(view) = &this.task_board {
+                            view.update(cx, |view, cx| view.reload(cx));
+                        }
+                    }
+                    task_board::Event::Run { plan_id } => {
+                        let plan_id = plan_id.clone();
+                        this.board_dispatch_plan(&plan_id, cx);
+                        if let Some(view) = &this.task_board {
+                            view.update(cx, |view, cx| view.reload(cx));
+                        }
+                    }
+                },
+            ));
+            self.task_board = Some(view);
+        }
+    }
+
+    /// Task Board execution: route through the plan's coordinator session
+    /// when it has one (so the Captain sees progress); standalone plans
+    /// (coordinator 0) only support manual marks.
+    fn board_plan_coordinator(&mut self, plan_id: &str, cx: &mut Context<Self>) -> Option<i64> {
+        let root = self.mesh_root();
+        let plans = monocode_core::orchestrate::load_plans(&root);
+        let plan = plans.iter().find(|plan| plan.id == plan_id)?;
+        let coordinator = plan.coordinator_session;
+        if coordinator == 0 {
+            return None;
+        }
+        if !self.sessions.contains_key(&coordinator) {
+            if let Some(summary) = self.session_summaries.get(&coordinator).cloned() {
+                self.add(summary, cx);
+            }
+        }
+        self.sessions
+            .contains_key(&coordinator)
+            .then_some(coordinator)
+    }
+
+    fn board_mark_plan_task(
+        &mut self,
+        plan_id: &str,
+        task_id: &str,
+        success: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.board_plan_coordinator(plan_id, cx) {
+            Some(coordinator) => {
+                if let Some(view) = self.sessions.get(&coordinator).cloned() {
+                    view.update(cx, |view, cx| {
+                        view.board_mark_plan_task(plan_id, task_id, success, cx)
+                    });
+                }
+            }
+            None => {
+                // No coordinator to dispatch through: mark directly.
+                let root = self.mesh_root();
+                let mut plans = monocode_core::orchestrate::load_plans(&root);
+                if let Some(plan) = plans.iter_mut().find(|plan| plan.id == plan_id) {
+                    plan.complete(
+                        task_id,
+                        success,
+                        Some(if success {
+                            "done from Task Board".to_string()
+                        } else {
+                            "failed from Task Board".to_string()
+                        }),
+                    );
+                    let plan = plan.clone();
+                    let _ = monocode_core::orchestrate::update_plan(&root, &plan);
+                }
+            }
+        }
+    }
+
+    fn board_dispatch_plan(&mut self, plan_id: &str, cx: &mut Context<Self>) {
+        if let Some(coordinator) = self.board_plan_coordinator(plan_id, cx) {
+            if let Some(view) = self.sessions.get(&coordinator).cloned() {
+                view.update(cx, |view, cx| view.board_dispatch_plan(plan_id, cx));
+            }
         }
     }
 

@@ -545,6 +545,38 @@ impl Conversation {
         cx.notify();
     }
 
+    /// Task Board: mark a task from the board, then dispatch what unblocked.
+    pub(crate) fn board_mark_plan_task(
+        &mut self,
+        plan_id: &str,
+        task_id: &str,
+        success: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_plan_task(
+            plan_id,
+            task_id,
+            success,
+            Some(if success {
+                "done from Task Board".to_string()
+            } else {
+                "failed from Task Board".to_string()
+            }),
+            cx,
+        );
+    }
+
+    /// Task Board: dispatch every ready task in the plan now.
+    pub(crate) fn board_dispatch_plan(&mut self, plan_id: &str, cx: &mut Context<Self>) {
+        let root = self.plan_root();
+        let plans = monocode_core::orchestrate::load_plans(&root);
+        if let Some(plan) = plans.iter().find(|plan| plan.id == plan_id) {
+            let plan = plan.clone();
+            self.dispatch_ready_plan(&plan, cx);
+            self.conclude_plan_if_complete(&plan, cx);
+        }
+    }
+
     fn conclude_plan_if_complete(
         &mut self,
         plan: &monocode_core::orchestrate::Plan,
@@ -584,7 +616,10 @@ impl Conversation {
                     let _ = monocode_core::orchestrate::update_plan(&root, &updated);
                     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                     let mode = if mode.trim().is_empty() {
-                        "shared".to_string()
+                        // ETA rule: every plan task runs in its own
+                        // clean worktree workspace unless the plan
+                        // explicitly pins a mode.
+                        "worktree".to_string()
                     } else {
                         mode.clone()
                     };

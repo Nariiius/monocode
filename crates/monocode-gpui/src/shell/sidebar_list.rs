@@ -719,6 +719,7 @@ impl Shell {
                     ("Genome", "eye"),
                     ("Project", "hammer"),
                     ("Kanban", "dashboard"),
+                    ("Task Board", "square-kanban"),
                     ("System Monitor", "gauge"),
                 ]
                 .into_iter()
@@ -820,6 +821,7 @@ impl Shell {
                             "New" => this.new_chat(cx),
                             "Issues" => this.open_inbox(window, cx),
                             "Kanban" => this.open_kanban(window, cx),
+                            "Task Board" => this.open_task_board(window, cx),
                             "System Monitor" => this.open_monitor(window, cx),
                             "Notes" => this.open_notes(window, cx),
                             "Automations" => this.open_automations(window, cx),

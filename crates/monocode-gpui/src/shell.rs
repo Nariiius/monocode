@@ -52,6 +52,7 @@ mod shortcuts;
 mod sidebar_list;
 mod sidebar_peek;
 mod space_reorder;
+mod task_board;
 mod team;
 mod terminal_dock;
 mod terminal_panes;
@@ -151,6 +152,7 @@ actions!(
         OpenCommandPalette,
         OpenInbox,
         OpenKanban,
+        OpenTaskBoard,
         OpenMonitor,
         OpenAttention,
         OpenGenome,
@@ -765,6 +767,7 @@ pub(crate) struct Shell {
     note_count: Option<usize>,
     inbox: Option<Entity<crate::inbox::Inbox>>,
     kanban: Option<Entity<kanban::Kanban>>,
+    task_board: Option<Entity<task_board::TaskBoard>>,
     monitor: Option<Entity<monitor::Monitor>>,
     attention: Option<Entity<attention::AttentionView>>,
     genome: Option<Entity<genome::GenomeView>>,
@@ -1204,6 +1207,7 @@ impl Shell {
             note_count: None,
             inbox: None,
             kanban: None,
+            task_board: None,
             monitor: None,
             attention: None,
             genome: None,
@@ -9854,6 +9858,9 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &OpenInbox, window, cx| this.open_inbox(window, cx)))
             .on_action(cx.listener(|this, _: &OpenKanban, window, cx| this.open_kanban(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenTaskBoard, window, cx| this.open_task_board(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &OpenMonitor, window, cx| this.open_monitor(window, cx)),
             )

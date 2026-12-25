@@ -158,6 +158,62 @@ impl Plan {
             .collect()
     }
     /// Human-readable board snapshot for prompts and panels.
+    /// (done, total) task counts.
+    pub fn progress(&self) -> (usize, usize) {
+        (
+            self.tasks
+                .iter()
+                .filter(|task| task.status == TaskStatus::Done)
+                .count(),
+            self.tasks.len(),
+        )
+    }
+
+    /// Task ids grouped by dependency step (ETA Task Board columns):
+    /// step 0 = no dependencies, step k = depends (transitively) on an
+    /// earlier step. Cycle-safe: a back-edge counts as level 0.
+    pub fn step_levels(&self) -> Vec<Vec<String>> {
+        fn level(
+            task: &PlanTask,
+            by_id: &std::collections::HashMap<&str, &PlanTask>,
+            memo: &mut std::collections::HashMap<String, usize>,
+            visiting: &mut Vec<String>,
+        ) -> usize {
+            if let Some(level) = memo.get(&task.id) {
+                return *level;
+            }
+            if visiting.iter().any(|id| id == &task.id) {
+                return 0;
+            }
+            visiting.push(task.id.clone());
+            let level = task
+                .depends_on
+                .iter()
+                .filter_map(|dep| by_id.get(dep.as_str()))
+                .map(|dep| level(dep, by_id, memo, visiting) + 1)
+                .max()
+                .unwrap_or(0);
+            visiting.pop();
+            memo.insert(task.id.clone(), level);
+            level
+        }
+        let by_id: std::collections::HashMap<&str, &PlanTask> = self
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
+        let mut memo = std::collections::HashMap::new();
+        let mut levels: Vec<Vec<String>> = Vec::new();
+        for task in &self.tasks {
+            let level = level(task, &by_id, &mut memo, &mut Vec::new());
+            if levels.len() <= level {
+                levels.resize(level + 1, Vec::new());
+            }
+            levels[level].push(task.id.clone());
+        }
+        levels
+    }
+
     pub fn summary(&self) -> String {
         let mut text = format!(
             "Plan {} — {} (coordinator session {})\n",
@@ -301,7 +357,9 @@ pub fn coordinator_prompt(
         "Rules: model ids are pinned exactly — never invent a model you are unsure exists; \
          prefer delegates on other providers for parallel work; keep the user updated with \
          short progress notes between dispatches; stop and escalate to the user (plain message) \
-         if a dependency fails in a way that blocks the goal.",
+         if a dependency fails in a way that blocks the goal. Plan delegate tasks default to \
+         mode worktree (each runs in its own clean workspace); use shared only when a task must \
+         edit this checkout directly.",
     );
     prompt
 }
@@ -385,5 +443,49 @@ mod tests {
         assert!(prompt.contains("plan_create"));
         assert!(prompt.contains("session 3: Tests (codex)"));
         assert!(prompt.contains("message_agent back to session 7"));
+    }
+    #[test]
+    fn step_levels_diamond() {
+        let plan = Plan {
+            id: "p".into(),
+            title: "t".into(),
+            goal: "g".into(),
+            coordinator_session: 0,
+            cwd: "/tmp".into(),
+            tasks: vec![
+                task("a", &[]),
+                task("b", &["a"]),
+                task("c", &["a"]),
+                task("d", &["b", "c"]),
+                task("free", &[]),
+            ],
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert_eq!(
+            plan.step_levels(),
+            vec![
+                vec!["a".to_string(), "free".to_string()],
+                vec!["b".to_string(), "c".to_string()],
+                vec!["d".to_string()],
+            ]
+        );
+        assert_eq!(plan.progress(), (0, 5));
+    }
+
+    #[test]
+    fn step_levels_cycle_terminates() {
+        let plan = Plan {
+            id: "p".into(),
+            title: "t".into(),
+            goal: "g".into(),
+            coordinator_session: 0,
+            cwd: "/tmp".into(),
+            tasks: vec![task("a", &["b"]), task("b", &["a"])],
+            created_at: 0,
+            updated_at: 0,
+        };
+        let levels = plan.step_levels();
+        assert_eq!(levels.iter().map(Vec::len).sum::<usize>(), 2);
     }
 }
