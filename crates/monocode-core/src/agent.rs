@@ -140,6 +140,13 @@ pub struct Settings {
     /// instead of an empty transcript. Transport-only, never persisted.
     #[serde(skip)]
     pub replay_history: bool,
+    /// Harness registry disabled MCP servers for this kind (launch-time
+    /// filtering for ACP session/new and Codex `-c` overrides).
+    #[serde(skip)]
+    pub disabled_mcp: Vec<String>,
+    /// Data root the harness registry was loaded from (connector customs).
+    #[serde(skip)]
+    pub harness_root: Option<std::path::PathBuf>,
     /// Transport-only context (for example selected MCP servers). The raw user
     /// message remains the transcript and queue label.
     #[serde(skip)]

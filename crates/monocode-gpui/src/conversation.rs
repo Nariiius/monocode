@@ -1187,6 +1187,23 @@ impl Conversation {
         self.settings.prepared_prompt = prepared;
     }
 
+    /// Skill catalog filtered by the harness registry (per-provider
+    /// skill toggles from the Harness control panel).
+    fn harness_filtered_catalog(&self, cx: &gpui::App) -> monocode_core::skills::Catalog {
+        let mut catalog = crate::settings::skill_catalog(cx, &self.summary.cwd);
+        let kind = Kind::from_id(&self.summary.provider);
+        let state = monocode_core::harness::load(&self.plan_root());
+        let disabled = state.disabled_skills_for(kind.id());
+        if !disabled.is_empty() {
+            for skill in catalog.list_for(&self.summary.cwd, Some(kind)) {
+                if disabled.contains(&skill.name) {
+                    catalog.disabled_paths.push(skill.path);
+                }
+            }
+        }
+        catalog
+    }
+
     fn launch_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         if self.fork_pending {
             self.status = "Wait for session duplication to finish".into();
@@ -1282,7 +1299,7 @@ impl Conversation {
         let mut settings = self.settings.clone();
         self.room_turn_environment(&mut settings);
         self.delegation_turn_environment(&mut settings, cx);
-        settings.skill_catalog = crate::settings::skill_catalog(cx, &self.summary.cwd);
+        settings.skill_catalog = self.harness_filtered_catalog(cx);
         if let Some(model) = self.model_info() {
             for control in &model.controls {
                 settings

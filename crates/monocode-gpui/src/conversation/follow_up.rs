@@ -438,7 +438,7 @@ impl Conversation {
             }
             if let Some(controls) = &self.controls {
                 let mut steered = message.clone();
-                steered.skill_catalog = Some(crate::settings::skill_catalog(cx, &self.summary.cwd));
+                steered.skill_catalog = Some(self.harness_filtered_catalog(cx));
                 if controls
                     .send(Control {
                         id: message.id.clone(),

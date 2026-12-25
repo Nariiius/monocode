@@ -534,5 +534,4 @@ mod tests {
             other => panic!("expected image, got {other:?}"),
         }
     }
-
 }

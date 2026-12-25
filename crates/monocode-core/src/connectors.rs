@@ -166,6 +166,33 @@ pub fn gh_auth_ok() -> bool {
 
 /// Append a remote-MCP entry to Codex's config if absent.
 /// Returns true when the config changed.
+/// Connector MCP servers an ACP session should receive: catalog HTTP
+/// services the user has registered (in Codex or Claude config), plus
+/// custom services, minus harness-disabled ids.
+pub fn acp_servers(root: &Path, home: &Path, disabled: &[String]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for service in CATALOG {
+        let Some(url) = service.url else { continue };
+        if disabled.iter().any(|id| id == service.id) {
+            continue;
+        }
+        if registered_locations(home, service.id, Some(url)).is_empty() {
+            continue;
+        }
+        out.push(serde_json::json!({"name": service.id, "type": "http", "url": url}));
+    }
+    for custom in load_customs(root) {
+        if custom.id.is_empty() || custom.url.is_empty() {
+            continue;
+        }
+        if disabled.iter().any(|id| id == &custom.id) {
+            continue;
+        }
+        out.push(serde_json::json!({"name": custom.id, "type": "http", "url": custom.url}));
+    }
+    out
+}
+
 pub fn register_codex(home: &Path, id: &str, url: &str) -> Result<bool, String> {
     let dir = home.join(".codex");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

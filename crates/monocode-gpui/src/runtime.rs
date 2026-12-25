@@ -790,6 +790,12 @@ fn run_turn_using(
         } else {
             None
         };
+        {
+            let root = locked(&store)?.discovery_data_dir();
+            let harness = monocode_core::harness::load(&root);
+            settings.disabled_mcp = harness.disabled_mcp_for(kind.id());
+            settings.harness_root = Some(root);
+        }
         if kind.is_acp() && provider_id.is_some() && transcript.rows.is_empty() {
             // No locally stored history: let the ACP session/load replay
             // render as the transcript instead of opening empty.

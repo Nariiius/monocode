@@ -77,6 +77,7 @@ pub mod capture;
 pub mod cli;
 pub mod connectors;
 pub mod cua_backend;
+pub mod harness;
 pub mod hooks;
 pub mod markup;
 pub mod mcp;

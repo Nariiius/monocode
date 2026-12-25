@@ -267,6 +267,23 @@ impl Protocol {
         ) {
             list.push(delegate);
         }
+        // User connector MCP servers, harness-filtered (turn 47).
+        if let Some(list) = servers.as_array_mut() {
+            if let (Some(home), Some(root)) = (
+                std::env::var_os("HOME").map(std::path::PathBuf::from),
+                settings.harness_root.as_ref(),
+            ) {
+                // Never offer a server the user switched off for this harness.
+                list.retain(|server| {
+                    server["name"]
+                        .as_str()
+                        .is_none_or(|name| !settings.disabled_mcp.iter().any(|d| d == name))
+                });
+                for server in crate::connectors::acp_servers(root, &home, &settings.disabled_mcp) {
+                    list.push(server);
+                }
+            }
+        }
         servers
     }
     pub(super) fn acp_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {

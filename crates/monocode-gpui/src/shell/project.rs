@@ -72,6 +72,13 @@ struct ConnectorRow {
     action: ConnectorAction,
 }
 
+#[derive(Clone)]
+struct HarnessRow {
+    kind: Kind,
+    mcp: Vec<(String, bool)>,
+    skills: Vec<(String, bool)>,
+}
+
 pub(crate) struct ProjectView {
     state: State,
     focus: FocusHandle,
@@ -108,6 +115,7 @@ pub(crate) struct ProjectView {
     pr_cache: std::cell::RefCell<Option<monocode_core::pr_watch::WatchState>>,
     ws_input: gpui::Entity<Input>,
     ws_cache: std::cell::RefCell<Option<monocode_core::workspaces::Workspaces>>,
+    harness_cache: std::cell::RefCell<Option<Vec<HarnessRow>>>,
     custom_name_input: gpui::Entity<Input>,
     custom_url_input: gpui::Entity<Input>,
     plugin_name_input: gpui::Entity<Input>,
@@ -175,6 +183,7 @@ impl ProjectView {
                 )
             }),
             ws_cache: std::cell::RefCell::new(None),
+            harness_cache: std::cell::RefCell::new(None),
             plan_file: "docs/PLAN.md".to_string(),
             plan_blocks: Vec::new(),
             plan_notes: Vec::new(),
@@ -675,6 +684,94 @@ impl ProjectView {
         monocode_core::pr_watch::dismiss(&mut state, alert_id);
         let _ = monocode_core::pr_watch::save_state(&root, &state);
         self.pr_changed(cx);
+    }
+
+    fn harness_rows(&self, cx: &mut Context<Self>) -> Vec<HarnessRow> {
+        if self.harness_cache.borrow().is_none() {
+            let root = self.orch_root();
+            let state = monocode_core::harness::load(&root);
+            #[allow(deprecated)]
+            let home = std::env::home_dir().unwrap_or_default();
+            let catalog = crate::settings::skill_catalog(cx, &self.root);
+            let mut rows = Vec::new();
+            for kind in [
+                Kind::Codex,
+                Kind::Claude,
+                Kind::Cursor,
+                Kind::OpenCode,
+                Kind::Antigravity,
+                Kind::Kiro,
+                Kind::Pi,
+                Kind::Omp,
+            ] {
+                let mcp_ids: Vec<String> = match kind {
+                    Kind::Codex => monocode_core::harness::codex_mcp_ids(&home),
+                    Kind::Claude => monocode_core::harness::claude_mcp_ids(&home),
+                    _ => {
+                        let mut ids: Vec<String> = monocode_core::connectors::CATALOG
+                            .iter()
+                            .filter(|service| service.url.is_some())
+                            .map(|service| service.id.to_string())
+                            .collect();
+                        ids.extend(
+                            monocode_core::connectors::load_customs(&root)
+                                .into_iter()
+                                .map(|custom| custom.id),
+                        );
+                        ids
+                    }
+                };
+                let mcp = mcp_ids
+                    .iter()
+                    .take(14)
+                    .map(|id| (id.clone(), state.mcp_enabled(kind.id(), id)))
+                    .collect();
+                let mut seen_names = std::collections::HashSet::new();
+                let skills = catalog
+                    .list_for(&self.root, Some(kind))
+                    .into_iter()
+                    .filter(|skill| seen_names.insert(skill.name.clone()))
+                    .take(12)
+                    .map(|skill| {
+                        (
+                            skill.name.clone(),
+                            state.skill_enabled(kind.id(), &skill.name),
+                        )
+                    })
+                    .collect();
+                rows.push(HarnessRow { kind, mcp, skills });
+            }
+            *self.harness_cache.borrow_mut() = Some(rows);
+        }
+        self.harness_cache.borrow().clone().unwrap_or_default()
+    }
+
+    fn toggle_harness_mcp(&mut self, kind_id: &str, server: &str, cx: &mut Context<Self>) {
+        let root = self.orch_root();
+        let mut state = monocode_core::harness::load(&root);
+        let enabled = !state.mcp_enabled(kind_id, server);
+        state.set_mcp(kind_id, server, enabled);
+        let _ = monocode_core::harness::save(&root, &state);
+        if kind_id == Kind::Claude.id() {
+            #[allow(deprecated)]
+            let home = std::env::home_dir().unwrap_or_default();
+            let _ = monocode_core::harness::set_claude_disabled(
+                &home,
+                &state.disabled_mcp_for(Kind::Claude.id()),
+            );
+        }
+        *self.harness_cache.borrow_mut() = None;
+        cx.notify();
+    }
+
+    fn toggle_harness_skill(&mut self, kind_id: &str, skill: &str, cx: &mut Context<Self>) {
+        let root = self.orch_root();
+        let mut state = monocode_core::harness::load(&root);
+        let enabled = !state.skill_enabled(kind_id, skill);
+        state.set_skill(kind_id, skill, enabled);
+        let _ = monocode_core::harness::save(&root, &state);
+        *self.harness_cache.borrow_mut() = None;
+        cx.notify();
     }
 
     fn backlog_path(&self) -> PathBuf {
@@ -1962,6 +2059,81 @@ impl Render for ProjectView {
                             move |_this, cx| cx.emit(Event::DeleteWorkspace(delete_name.clone())),
                         ));
                         list = list.child(ws_row);
+                    }
+                }
+                list = list.child(section("Harness control"));
+                {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .text_size(px(12.))
+                            .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                            .child(
+                                "MCP servers and skills per harness. Codex disables apply at launch, Claude writes disabledMcpServers, ACP agents only receive enabled servers.",
+                            ),
+                    );
+                    for row in self.harness_rows(cx) {
+                        let kind_id = row.kind.id().to_string();
+                        list = list.child(
+                            div()
+                                .px(px(12.))
+                                .pt(px(6.))
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child(row.kind.label().to_string()),
+                        );
+                        if row.mcp.is_empty() {
+                            list = list.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(1.))
+                                    .text_size(px(12.))
+                                    .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                    .child("No MCP servers configured (see Connectors)"),
+                            );
+                        } else {
+                            let mut chips = div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .px(px(12.))
+                                .py(px(1.));
+                            for (server, enabled) in &row.mcp {
+                                let server = server.clone();
+                                let kind_id = kind_id.clone();
+                                let marker = if *enabled { "●" } else { "○" };
+                                chips = chips.child(action_button(
+                                    format!("project-harness-mcp-{kind_id}-{server}"),
+                                    &format!("{marker} {server}"),
+                                    cx,
+                                    move |this, cx| this.toggle_harness_mcp(&kind_id, &server, cx),
+                                ));
+                            }
+                            list = list.child(chips);
+                        }
+                        if !row.skills.is_empty() {
+                            let mut chips = div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .px(px(12.))
+                                .py(px(1.));
+                            for (skill, enabled) in &row.skills {
+                                let skill = skill.clone();
+                                let kind_id = kind_id.clone();
+                                let marker = if *enabled { "●" } else { "○" };
+                                chips = chips.child(action_button(
+                                    format!("project-harness-skill-{kind_id}-{skill}"),
+                                    &format!("{marker} {skill}"),
+                                    cx,
+                                    move |this, cx| this.toggle_harness_skill(&kind_id, &skill, cx),
+                                ));
+                            }
+                            list = list.child(chips);
+                        }
                     }
                 }
                 list = list.child(section("Orchestration plans"));

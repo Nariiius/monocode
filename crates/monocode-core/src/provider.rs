@@ -1811,6 +1811,9 @@ fn run_attempt(
                 request.settings.mono.as_ref(),
                 &request.settings.environment,
             );
+            for id in &request.settings.disabled_mcp {
+                command.args(["-c", &format!("mcp_servers.{id}.enabled=false")]);
+            }
             if let Some(mono) = &request.settings.mono {
                 if let Some(home) =
                     crate::mono::codex_home(&mono.root, &request.settings.account.id)?
