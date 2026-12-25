@@ -10,7 +10,7 @@
 use super::*;
 use monocode_core::{
     delegation::{self, Mode},
-    provider::{self, Event},
+    provider,
 };
 use serde_json::json;
 use std::{collections::HashMap, time::Duration};
@@ -52,7 +52,7 @@ pub(super) fn parse_delegate_args(args: &str, review: bool) -> Result<serde_json
     let usage = if review {
         "Usage: /review <provider> <model> [request] or /review @preset [model] [request]"
     } else {
-        "Usage: /delegate <provider> <model> <task> or /delegate @preset [model] <task>"
+        "Usage: /delegate <provider> <model> [shared|worktree|read_only] <task> or /delegate @preset [model] [mode] <task>"
     };
     if tokens.is_empty() {
         return Err(usage.into());
@@ -79,6 +79,25 @@ pub(super) fn parse_delegate_args(args: &str, review: bool) -> Result<serde_json
         model = Some(tokens[1].to_string());
         idx = 2;
     }
+    // Optional mode token after the model (delegate only): the picker
+    // inserts it; typed commands may too. Default is Shared so a plain
+    // /delegate actually does the work in the lead's checkout.
+    let mut mode_token: Option<&str> = None;
+    if !review {
+        if let Some(token) = tokens.get(idx) {
+            let lowered = token.to_ascii_lowercase();
+            let mode = match lowered.as_str() {
+                "shared" => Some("shared"),
+                "worktree" => Some("worktree"),
+                "read_only" | "readonly" | "read-only" => Some("read_only"),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                mode_token = Some(mode);
+                idx += 1;
+            }
+        }
+    }
     let task = tokens[idx..].join(" ");
     let mut input = json!({
         "provider": provider,
@@ -97,6 +116,7 @@ pub(super) fn parse_delegate_args(args: &str, review: bool) -> Result<serde_json
             return Err(usage.into());
         }
         input["task"] = json!(task);
+        input["mode"] = json!(mode_token.unwrap_or("shared"));
     }
     Ok(input)
 }
@@ -202,17 +222,20 @@ impl Conversation {
         match v.mode {
             Mode::ReadOnly => {
                 settings.access = AccessMode::ReadOnly;
-                settings.text_only = can_text;
+                settings.text_only = false;
                 settings.plan = !can_text;
             }
             Mode::Shared | Mode::Worktree => {
                 if self.settings.plan || self.settings.access == AccessMode::ReadOnly {
                     settings.access = AccessMode::ReadOnly;
-                    settings.text_only = can_text;
+                    settings.text_only = false;
                     settings.plan = !can_text;
                 } else {
-                    settings.access = self.settings.access;
-                    settings.plan = self.settings.plan;
+                    // Autonomous by design: delegation cannot answer
+                    // approval prompts mid-run (Supervised deadlocks).
+                    settings.access = AccessMode::AutoAcceptEdits;
+                    settings.text_only = false;
+                    settings.plan = false;
                 }
             }
         }
@@ -239,6 +262,15 @@ impl Conversation {
                 return;
             }
         };
+        let who = match (
+            input.get("preset").and_then(|v| v.as_str()),
+            input.get("provider").and_then(|v| v.as_str()),
+            input.get("model").and_then(|v| v.as_str()),
+        ) {
+            (Some(preset), _, _) => format!("Delegating via @{preset}…"),
+            (_, Some(provider), Some(model)) => format!("Delegating to {provider} ({model})…"),
+            _ => "Delegating…".to_string(),
+        };
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let call = delegation::bridge::Call {
             actor: "command".into(),
@@ -254,9 +286,65 @@ impl Conversation {
         let waiting = cx
             .background_executor()
             .spawn(async move { reply_rx.recv() });
+        // Visible start row in the transcript (the outcome row follows).
+        {
+            let at = self.transcript.read(cx).source_rows().len();
+            self.transcript.update(cx, |view, cx| {
+                view.patch(
+                    at,
+                    vec![monocode_core::transcript::Row {
+                        role: "assistant".into(),
+                        text: who,
+                        first: true,
+                        sent_at: Some(monocode_core::time::now_ms()),
+                    }],
+                    cx,
+                )
+            });
+        }
         cx.spawn(async move |this, cx| {
             let result = waiting.await;
             let _ = this.update(cx, |this, cx| {
+                // Permanent result row: the full answer lands in the
+                // transcript, not just a status-line preview.
+                let result_row = match &result {
+                    Ok(Ok(value)) => {
+                        let answer = value["answer"].as_str().unwrap_or("");
+                        let provider = value["provider"].as_str().unwrap_or_default();
+                        let model = value["model"].as_str().unwrap_or_default();
+                        let text = match value.get("verdict").and_then(|v| v.as_str()) {
+                            Some(verdict) => format!(
+                                "Review by {provider} ({model}) — {verdict}\n\n{}",
+                                value
+                                    .get("summary")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or(answer)
+                            ),
+                            None => format!(
+                                "Delegated to {provider} ({model}) · {}\n\n{answer}",
+                                value["mode"].as_str().unwrap_or_default()
+                            ),
+                        };
+                        Some(monocode_core::transcript::Row {
+                            role: "assistant".into(),
+                            text,
+                            first: true,
+                            sent_at: Some(monocode_core::time::now_ms()),
+                        })
+                    }
+                    Ok(Err(error)) => Some(monocode_core::transcript::Row {
+                        role: "error".into(),
+                        text: format!("Delegation failed: {error}"),
+                        first: true,
+                        sent_at: Some(monocode_core::time::now_ms()),
+                    }),
+                    Err(_) => None,
+                };
+                if let Some(row) = result_row {
+                    let at = this.transcript.read(cx).source_rows().len();
+                    this.transcript
+                        .update(cx, |view, cx| view.patch(at, vec![row], cx));
+                }
                 this.status = match result {
                     Ok(Ok(value)) => {
                         let verdict = value.get("verdict").and_then(|v| v.as_str());
@@ -912,9 +1000,9 @@ impl Conversation {
     }
 }
 
-/// Background worker: runs the provider, collects its answer, attaches the
-/// deterministic receipt, and (for reviews) folds the verdict. Runs entirely
-/// off the UI thread; `call.reply` unblocks the lead's MCP tool call.
+/// Background worker (adapter): the shared core engine
+/// (`delegation::execute_delegate`) does the run; this feeds its deltas
+/// into the GPUI progress channel and transcript capture.
 #[allow(clippy::too_many_arguments)]
 fn run_delegation(
     v: &delegation::Validated,
@@ -926,202 +1014,41 @@ fn run_delegation(
     progress: Option<async_channel::Sender<DelegateUpdate>>,
     call: &delegation::bridge::Call,
 ) -> Result<serde_json::Value, String> {
-    let mut run_cwd = cwd.clone();
-    let mut worktree_path: Option<std::path::PathBuf> = None;
-    if v.mode == Mode::Worktree && !review {
-        let dir = cwd.join(".monocode").join("delegations").join(&call.id);
-        let out = std::process::Command::new("git")
-            .args([
-                "-C",
-                &cwd.to_string_lossy(),
-                "worktree",
-                "add",
-                "--detach",
-                &dir.to_string_lossy(),
-                "HEAD",
-            ])
-            .output()
-            .map_err(|e| format!("Could not create delegation worktree: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "Could not create delegation worktree: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        worktree_path = Some(dir.clone());
-        run_cwd = dir;
-    }
-
-    // Deterministic verification first for reviews (errors force FAIL);
-    // for delegate tasks it runs after the worker and attaches as a receipt.
-    let pre_receipt = if review && !v.verify_commands.is_empty() {
-        Some(delegation::run_verifier(
-            &cwd,
-            &v.verify_commands,
-            v.timeout,
-        ))
-    } else {
-        None
-    };
-
-    let request = match request {
-        Some(mut r) => {
-            r.cwd = run_cwd.clone();
-            if review {
-                let diff = git_diff(&cwd)?;
-                let mut prompt = delegation::reviewer_prompt(&v.task, &diff, pre_receipt.as_ref());
-                prompt.push_str("\nAnswer directly; do not call tools or edit files.");
-                r.prompt = prompt;
-                r.settings.access = AccessMode::ReadOnly;
-                r.settings.text_only = monocode_core::room::can_answer(r.kind.id());
-                r.settings.plan = !r.settings.text_only;
-            }
-            r
-        }
-        None => unreachable!("delegate_run always builds a request"),
-    };
-    let _ = &request;
-
+    let request = request.ok_or("delegate_run always builds a request")?;
     let mut answer = String::new();
-    let mut tools_seen = 0u64;
-    let result = provider::run_with_controls(request, cancel.clone(), controls, |events| {
-        for event in events {
-            match event {
-                Event::Text(text) => {
-                    if answer.len() + text.len() > 256 * 1024 {
-                        return Err("Delegated worker reply exceeded its size limit".into());
-                    }
-                    answer.push_str(&text);
-                    if let Some(progress) = &progress {
-                        let tail: String = answer
-                            .chars()
-                            .rev()
-                            .take(100)
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect();
-                        let _ = progress.try_send(DelegateUpdate::Progress {
-                            id: call.id.clone(),
-                            status: format!(
-                                "{} ({})… {}",
-                                v.kind.label(),
-                                v.model,
-                                tail.replace('\n', " ")
-                            ),
-                            delta: text.clone(),
-                        });
-                    }
-                }
-                Event::Tool(_) => {
-                    tools_seen += 1;
-                }
-                Event::Approval(_) | Event::Question(_) => {
-                    return Err(
-                        "The delegated worker asked for approval or input, which delegation cannot answer. Run it as its own turn instead."
-                            .into(),
-                    );
-                }
-                _ => {}
-            }
+    let mut progress_cb = |delta: &str| {
+        answer.push_str(delta);
+        if let Some(progress) = &progress {
+            let tail: String = answer
+                .chars()
+                .rev()
+                .take(100)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let _ = progress.try_send(DelegateUpdate::Progress {
+                id: call.id.clone(),
+                status: format!(
+                    "{} ({})… {}",
+                    v.kind.label(),
+                    v.model,
+                    tail.replace('\n', " ")
+                ),
+                delta: delta.to_string(),
+            });
         }
-        Ok(())
-    });
-    if let Err(e) = result {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Delegation stopped".into());
-        }
-        return Err(e);
-    }
-
-    let receipt = if review {
-        pre_receipt
-    } else if !v.verify_commands.is_empty() {
-        Some(delegation::run_verifier(
-            &run_cwd,
-            &v.verify_commands,
-            v.timeout,
-        ))
-    } else {
-        None
     };
-
-    let mut out = json!({
-        "outcome": "completed",
-        "provider": v.kind.id(),
-        "model": v.model,
-        "account": v.account,
-        "mode": v.mode.id(),
-        "tools_seen": tools_seen,
-        "answer": answer,
-    });
-    if let Some(receipt) = &receipt {
-        out["verify_receipt"] = serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null);
-        out["verify_verdict"] = serde_json::json!(receipt.verdict().id());
-    }
-    if let Some(path) = &worktree_path {
-        out["worktree"] = json!(path.to_string_lossy());
-        out["instruction"] = json!(
-            "The worker edited this isolated worktree. Review its diff there and merge or discard it from the lead session."
-        );
-    }
-    if review {
-        let mut review = delegation::parse_verdict(&answer);
-        if has_untracked(&cwd) {
-            review
-                .could_not_check
-                .push("untracked files are not included in the captured tracked diff".into());
-            if review.verdict == delegation::Verdict::Pass {
-                review.verdict = delegation::Verdict::Partial;
-                review
-                    .summary
-                    .push_str(" (untracked files were not reviewed)");
-            }
-        }
-        let review = delegation::combine_verdict(review, receipt.as_ref());
-        out["verdict"] = json!(review.verdict.id());
-        out["summary"] = json!(review.summary);
-        out["findings"] = serde_json::to_value(&review.findings).unwrap_or(json!([]));
-        out["could_not_check"] = json!(review.could_not_check);
-    }
-    Ok(out)
-}
-
-fn git_diff(cwd: &std::path::Path) -> Result<String, String> {
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "--no-pager",
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "HEAD",
-            "--",
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!(
-            "Could not capture tracked Git changes for review: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn has_untracked(cwd: &std::path::Path) -> bool {
-    std::process::Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
+    delegation::execute_delegate(
+        v,
+        review,
+        request,
+        &cwd,
+        cancel,
+        controls,
+        &mut progress_cb,
+        &call.id,
+    )
 }
 
 #[cfg(test)]
@@ -1138,6 +1065,7 @@ mod tests {
         let v = parse_delegate_args("@worker-cursor muse-ember-1.1 fix the typo", false).unwrap();
         assert_eq!(v["preset"], "worker-cursor");
         assert_eq!(v["model"], "muse-ember-1.1");
+
         assert_eq!(v["task"], "fix the typo");
 
         let v = parse_delegate_args("@worker-cursor fix the typo please", false).unwrap();
@@ -1164,6 +1092,22 @@ mod tests {
         let home = profile.directory(Kind::Codex).unwrap().unwrap();
         assert!(home.ends_with("work"));
         assert!(profile.directory(Kind::Cursor).is_err());
+        // Mode token after the model; default is shared for /delegate.
+        let v = parse_delegate_args("codex gpt-6-luna shared fix it", false).unwrap();
+        assert_eq!(v["mode"], "shared");
+        assert_eq!(v["task"], "fix it");
+        let v = parse_delegate_args("codex gpt-6-luna worktree fix it", false).unwrap();
+        assert_eq!(v["mode"], "worktree");
+        let v = parse_delegate_args("codex gpt-6-luna fix shared_ptr crash", false).unwrap();
+        assert_eq!(v["mode"], "shared", "default mode");
+        assert_eq!(v["task"], "fix shared_ptr crash");
+        let v = parse_delegate_args("@worker-codex read_only look around", false).unwrap();
+        assert_eq!(v["mode"], "read_only");
+        assert_eq!(v["task"], "look around");
+        // Review ignores mode words (always read-only) and keeps them as request text.
+        let v = parse_delegate_args("codex gpt-6-luna shared notes", true).unwrap();
+        assert_eq!(v["mode"], "read_only");
+        assert_eq!(v["request"], "shared notes");
     }
 
     #[test]

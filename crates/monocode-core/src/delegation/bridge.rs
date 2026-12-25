@@ -149,8 +149,12 @@ pub const HELP: &str = "Monocode delegation tools\nUsage: monocode-gpui delegate
 steer_task {call_id?,text}  (send a follow-up message to a running delegate worker; call_id from its delegate_task result context, or omit when exactly one is running)\nNever print the inherited delegation credentials.\n";
 
 fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
-    let endpoint = std::env::var("MONOCODE_DELEGATE_ENDPOINT")
-        .map_err(|_| "No delegation capability for this turn")?;
+    // Standalone CLI (no GPUI turn capability in env): execute locally
+    // through the shared core engine instead of dead-ending.
+    let endpoint = match std::env::var("MONOCODE_DELEGATE_ENDPOINT") {
+        Ok(endpoint) => endpoint,
+        Err(_) => return execute_local(action, input, id),
+    };
     let address: std::net::SocketAddr = endpoint
         .parse()
         .map_err(|_| "Invalid delegation endpoint")?;
@@ -172,6 +176,76 @@ fn request(action: &str, input: Value, id: &str) -> Result<Value, String> {
         .read_line(&mut raw)
         .map_err(|e| e.to_string())?;
     serde_json::from_str(&raw).map_err(|_| "Invalid delegation reply".into())
+}
+
+/// Local execution for the standalone `delegate` CLI: same validation,
+/// presets, worker engine, and reply shape as the in-turn bridge path.
+fn execute_local(action: &str, input: Value, id: &str) -> Result<Value, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    if action == "verify_changes" {
+        let commands: Vec<crate::delegation::CommandSpec> =
+            serde_json::from_value(input.get("commands").cloned().unwrap_or_else(|| json!([])))
+                .map_err(|e| format!("Invalid verify_commands: {e}"))?;
+        let probe = crate::delegation::DelegateRequest {
+            provider: "codex".into(),
+            model: Some("verify".into()),
+            task: "verify".into(),
+            verify_commands: commands.clone(),
+            timeout_secs: input.get("timeout_secs").and_then(|v| v.as_u64()),
+            ..Default::default()
+        };
+        let validated = crate::delegation::validate_delegate(&probe)?;
+        let receipt = crate::delegation::run_verifier(&cwd, &commands, validated.timeout);
+        return Ok(json!({
+            "ok": true,
+            "result": {"outcome": receipt.verdict().id(), "receipt": receipt},
+        }));
+    }
+    let review = action == "review_changes";
+    let presets = crate::presets::load(&cwd);
+    let validated = if review {
+        let mut req: crate::delegation::ReviewRequest = serde_json::from_value(input)
+            .map_err(|e| format!("Invalid review_changes input: {e}"))?;
+        crate::presets::resolve_review(&mut req, &presets)?;
+        crate::delegation::validate_review(&req)?
+    } else {
+        let mut req: crate::delegation::DelegateRequest = serde_json::from_value(input)
+            .map_err(|e| format!("Invalid delegate_task input: {e}"))?;
+        crate::presets::resolve(&mut req, &presets)?;
+        crate::delegation::validate_delegate(&req)?
+    };
+    // Standalone timeout: cancel the worker when the budget elapses.
+    let timer_cancel = cancel.clone();
+    let budget = validated.timeout;
+    std::thread::spawn(move || {
+        std::thread::sleep(budget);
+        timer_cancel.store(true, Ordering::Relaxed);
+    });
+    let settings = crate::delegation::worker_settings(&validated);
+    let binary = crate::provider::resolve(validated.kind)
+        .ok_or_else(|| validated.kind.unavailable_hint())?;
+    let prompt = if review {
+        String::new()
+    } else {
+        crate::delegation::delegate_prompt(&validated, None)
+    };
+    let request = crate::provider::Request {
+        kind: validated.kind,
+        binary,
+        cwd: cwd.clone(),
+        prompt,
+        provider_id: None,
+        model: Some(validated.model.clone()),
+        settings,
+    };
+    let mut sink = |_: &str| {};
+    match crate::delegation::execute_delegate(
+        &validated, review, request, &cwd, cancel, None, &mut sink, id,
+    ) {
+        Ok(value) => Ok(json!({"ok": true, "result": value})),
+        Err(error) => Ok(json!({"ok": false, "error": error})),
+    }
 }
 
 pub fn client(args: &[String]) -> Result<Value, String> {

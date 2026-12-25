@@ -905,6 +905,213 @@ pub fn context_packet(
     packet
 }
 
+/// Settings for a delegated worker derived purely from the validated
+/// request. The GPUI overlays lead-session settings on top of these; the
+/// standalone CLI uses them as-is.
+pub fn worker_settings(v: &Validated) -> crate::agent::Settings {
+    let mut settings = crate::agent::Settings::default();
+    settings.model = Some(v.model.clone());
+    settings.effort = v.effort.clone();
+    let can_text = crate::room::can_answer(v.kind.id());
+    match v.mode {
+        // Read-only workers keep their inspection tools; the harness
+        // access mode (not text_only) is what denies edits. text_only
+        // would blind the worker entirely (live-verified failure).
+        Mode::ReadOnly => {
+            settings.access = crate::agent::AccessMode::ReadOnly;
+            settings.text_only = false;
+            settings.plan = !can_text;
+        }
+        // Editing workers are autonomous by design: approvals cannot be
+        // answered mid-delegation, so Supervised deadlocks on first edit.
+        Mode::Shared | Mode::Worktree => {
+            settings.access = crate::agent::AccessMode::AutoAcceptEdits;
+        }
+    }
+    settings
+}
+
+fn git_diff(cwd: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &cwd.to_string_lossy(),
+            "--no-pager",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD",
+            "--",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "Could not capture tracked Git changes for review: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn has_untracked(cwd: &Path) -> bool {
+    Command::new("git")
+        .args([
+            "-C",
+            &cwd.to_string_lossy(),
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+/// The one delegation engine: worktree setup, (review) diff capture and
+/// deterministic pre-verification, the provider run with progress deltas,
+/// post-run verification receipts, and verdict folding. Used by the GPUI
+/// command path, the in-turn bridge handler, and the standalone CLI.
+/// `progress` receives each text delta as it streams.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_delegate(
+    v: &Validated,
+    review: bool,
+    mut request: crate::provider::Request,
+    cwd: &Path,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    controls: Option<std::sync::mpsc::Receiver<crate::agent::Control>>,
+    progress: &mut dyn FnMut(&str),
+    call_id: &str,
+) -> Result<serde_json::Value, String> {
+    use std::sync::atomic::Ordering;
+    let mut run_cwd = cwd.to_path_buf();
+    let mut worktree_path: Option<std::path::PathBuf> = None;
+    if v.mode == Mode::Worktree && !review {
+        let dir = cwd.join(".monocode").join("delegations").join(call_id);
+        let out = Command::new("git")
+            .args([
+                "-C",
+                &cwd.to_string_lossy(),
+                "worktree",
+                "add",
+                "--detach",
+                &dir.to_string_lossy(),
+                "HEAD",
+            ])
+            .output()
+            .map_err(|e| format!("Could not create delegation worktree: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Could not create delegation worktree: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        worktree_path = Some(dir.clone());
+        run_cwd = dir;
+    }
+
+    // Deterministic verification first for reviews (errors force FAIL);
+    // for delegate tasks it runs after the worker and attaches as a receipt.
+    let pre_receipt = if review && !v.verify_commands.is_empty() {
+        Some(run_verifier(cwd, &v.verify_commands, v.timeout))
+    } else {
+        None
+    };
+
+    request.cwd = run_cwd.clone();
+    if review {
+        let diff = git_diff(cwd)?;
+        let mut prompt = reviewer_prompt(&v.task, &diff, pre_receipt.as_ref());
+        prompt.push_str("\nAnswer directly with your verdict; inspection is read-only.");
+        request.prompt = prompt;
+        request.settings.access = crate::agent::AccessMode::ReadOnly;
+        request.settings.text_only = false;
+        request.settings.plan = !crate::room::can_answer(request.kind.id());
+    }
+
+    let mut answer = String::new();
+    let mut tools_seen = 0u64;
+    let result = crate::provider::run_with_controls(request, cancel.clone(), controls, |events| {
+        for event in events {
+            match event {
+                crate::provider::Event::Text(text) => {
+                    if answer.len() + text.len() > 256 * 1024 {
+                        return Err("Delegated worker reply exceeded its size limit".into());
+                    }
+                    answer.push_str(&text);
+                    progress(&text);
+                }
+                crate::provider::Event::Tool(_) => {
+                    tools_seen += 1;
+                }
+                crate::provider::Event::Approval(_) | crate::provider::Event::Question(_) => {
+                    return Err(
+                            "The delegated worker asked for approval or input, which delegation cannot answer. Run it as its own turn instead."
+                                .into(),
+                        );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Delegation stopped".into());
+        }
+        return Err(e);
+    }
+
+    let receipt = if review {
+        pre_receipt
+    } else if !v.verify_commands.is_empty() {
+        Some(run_verifier(&run_cwd, &v.verify_commands, v.timeout))
+    } else {
+        None
+    };
+
+    let mut out = serde_json::json!({
+        "outcome": "completed",
+        "provider": v.kind.id(),
+        "model": v.model,
+        "account": v.account,
+        "mode": v.mode.id(),
+        "tools_seen": tools_seen,
+        "answer": answer,
+    });
+    if let Some(receipt) = &receipt {
+        out["verify_receipt"] = serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null);
+        out["verify_verdict"] = serde_json::json!(receipt.verdict().id());
+    }
+    if let Some(path) = &worktree_path {
+        out["worktree"] = serde_json::json!(path.to_string_lossy());
+        out["instruction"] = serde_json::json!(
+            "The worker edited this isolated worktree. Review its diff there and merge or discard it from the lead session."
+        );
+    }
+    if review {
+        let mut review = parse_verdict(&answer);
+        if has_untracked(cwd) {
+            review
+                .could_not_check
+                .push("untracked files are not included in the captured tracked diff".into());
+            if review.verdict == Verdict::Pass {
+                review.verdict = Verdict::Partial;
+                review
+                    .summary
+                    .push_str(" (untracked files were not reviewed)");
+            }
+        }
+        let review = combine_verdict(review, receipt.as_ref());
+        out["verdict"] = serde_json::json!(review.verdict.id());
+        out["summary"] = serde_json::json!(review.summary);
+        out["findings"] = serde_json::to_value(&review.findings).unwrap_or(serde_json::json!([]));
+        out["could_not_check"] = serde_json::json!(review.could_not_check);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +1125,31 @@ mod tests {
             files: vec!["src/ui.rs".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn worker_settings_map_modes_to_access() {
+        let base = DelegateRequest {
+            provider: "codex".into(),
+            model: Some("gpt-test".into()),
+            task: "do it".into(),
+            ..Default::default()
+        };
+        let read_only = validate_delegate(&base).unwrap();
+        let settings = worker_settings(&read_only);
+        assert_eq!(settings.access, crate::agent::AccessMode::ReadOnly);
+        assert!(
+            !settings.text_only,
+            "read-only workers keep inspection tools"
+        );
+        assert!(!settings.plan);
+        assert_eq!(settings.model.as_deref(), Some("gpt-test"));
+        let mut shared_req = base.clone();
+        shared_req.mode = Mode::Shared;
+        let shared = validate_delegate(&shared_req).unwrap();
+        let settings = worker_settings(&shared);
+        assert_eq!(settings.access, crate::agent::AccessMode::AutoAcceptEdits);
+        assert!(!settings.text_only);
     }
 
     #[test]

@@ -43,14 +43,24 @@ pub(crate) struct ModePicked(pub &'static str);
 enum DelegateStageKind {
     Provider,
     Model,
+    Mode,
 }
+
+/// Mode words the picker offers (and the grammar accepts) for /delegate.
+const DELEGATE_MODES: [(&str, &str, &str); 3] = [
+    ("shared", "Shared — edit in place", "mode · shared"),
+    ("worktree", "Worktree — isolated copy", "mode · worktree"),
+    ("read_only", "Read only — answer only", "mode · read_only"),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DelegateStage {
     /// Canonical "/delegate" or "/review".
     command: String,
-    /// Provider id or @preset as typed (Model stage only).
+    /// Provider id or @preset as typed (Model/Mode stages).
     first_arg: Option<String>,
+    /// Model as typed (Mode stage only).
+    model_arg: Option<String>,
     kind: DelegateStageKind,
     token: Token,
 }
@@ -86,12 +96,12 @@ fn delegate_stage_for(content: &str, end: usize) -> Option<DelegateStage> {
         spans.push((span_start, rest.len()));
     }
     let caret_rest = end.saturating_sub(rest_base);
-    let (kind, first_arg, query) = if spans.is_empty() || caret_rest <= spans[0].1 {
+    let (kind, first_arg, model_arg, query) = if spans.is_empty() || caret_rest <= spans[0].1 {
         let query = spans
             .first()
             .map(|(span_start, _)| rest[*span_start..caret_rest.min(rest.len())].to_string())
             .unwrap_or_default();
-        (DelegateStageKind::Provider, None, query)
+        (DelegateStageKind::Provider, None, None, query)
     } else if caret_rest <= spans.get(1).map(|span| span.1).unwrap_or(usize::MAX) {
         let query = if spans.len() > 1 && caret_rest > spans[1].0 {
             rest[spans[1].0..caret_rest.min(rest.len())].to_string()
@@ -101,14 +111,38 @@ fn delegate_stage_for(content: &str, end: usize) -> Option<DelegateStage> {
         (
             DelegateStageKind::Model,
             Some(rest[spans[0].0..spans[0].1].to_string()),
+            None,
             query,
         )
+    } else if command == "/delegate" && spans.len() >= 2 {
+        // Past the model: offer the mode step only while the next word
+        // still looks like a mode prefix; anything else is task text.
+        let partial = spans
+            .get(2)
+            .filter(|span| caret_rest >= span.0)
+            .map(|span| rest[span.0..caret_rest.min(rest.len())].to_string())
+            .unwrap_or_default();
+        let lowered = partial.to_ascii_lowercase();
+        if DELEGATE_MODES
+            .iter()
+            .any(|(mode, _, _)| mode.starts_with(&lowered))
+        {
+            (
+                DelegateStageKind::Mode,
+                Some(rest[spans[0].0..spans[0].1].to_string()),
+                Some(rest[spans[1].0..spans[1].1].to_string()),
+                partial,
+            )
+        } else {
+            return None; // free-text task stage
+        }
     } else {
         return None; // caret is in the free-text task/request stage
     };
     Some(DelegateStage {
         command: command.to_string(),
         first_arg,
+        model_arg,
         kind,
         token: Token {
             trigger: Trigger::Skill,
@@ -740,6 +774,20 @@ impl Completion {
                                 format!("{} {} {}", stage.command, first, model.id),
                             );
                         }
+                    }
+                }
+            }
+            DelegateStageKind::Mode => {
+                let (Some(first), Some(model)) = (&stage.first_arg, &stage.model_arg) else {
+                    return out;
+                };
+                for (mode, label, detail) in DELEGATE_MODES {
+                    if query.is_empty() || mode.starts_with(&query) {
+                        push(
+                            label.to_string(),
+                            detail.to_string(),
+                            format!("{} {} {} {}", stage.command, first, model, mode),
+                        );
                     }
                 }
             }
@@ -1434,9 +1482,19 @@ mod tests {
         assert_eq!(stage.kind, DelegateStageKind::Model);
         assert_eq!(stage.first_arg.as_deref(), Some("@review-kiro"));
         assert_eq!(stage.token.query, "gp");
-        // Caret in the free-text task: no stage.
+        // Past the model, /delegate offers the mode step while the next
+        // word still looks like a mode prefix...
+        let stage = delegate_stage_for("/delegate codex gpt-5 ", 22).expect("mode stage");
+        assert_eq!(stage.kind, DelegateStageKind::Mode);
+        assert_eq!(stage.model_arg.as_deref(), Some("gpt-5"));
+        let stage = delegate_stage_for("/delegate codex gpt-5 sha", 25).expect("mode typing");
+        assert_eq!(stage.kind, DelegateStageKind::Mode);
+        assert_eq!(stage.token.query, "sha");
+        // ...and the free-text task once the word is not a mode prefix.
         assert!(delegate_stage_for("/delegate codex gpt-5 do it", 27).is_none());
-        assert!(delegate_stage_for("/delegate codex gpt-5 ", 22).is_none());
+        assert!(delegate_stage_for("/delegate codex gpt-5 shared do it", 31).is_none());
+        // /review skips the mode step entirely.
+        assert!(delegate_stage_for("/review codex gpt-5 ", 20).is_none());
         // Not delegate/review commands.
         assert!(delegate_stage_for("/del", 4).is_none());
         assert!(delegate_stage_for("/other x", 8).is_none());
@@ -1505,6 +1563,23 @@ mod tests {
                     .expect("model choice");
                 view.pick(model, window, cx);
                 assert_eq!(view.input.read(cx).content, "/delegate codex gpt-test ");
+                // Mode step: choices appear, picking Shared completes the prefix.
+                view.sync(cx);
+                assert_eq!(
+                    view.delegate_stage.as_ref().map(|stage| stage.kind.clone()),
+                    Some(DelegateStageKind::Mode)
+                );
+                let shared = view
+                    .choices
+                    .iter()
+                    .position(|choice| choice.insertion == "/delegate codex gpt-test shared")
+                    .expect("shared mode choice");
+                view.pick(shared, window, cx);
+                assert_eq!(
+                    view.input.read(cx).content,
+                    "/delegate codex gpt-test shared "
+                );
+                assert!(view.delegate_stage.is_none(), "task stage has no picker");
             })
             .unwrap();
     }
