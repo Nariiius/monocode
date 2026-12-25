@@ -31,6 +31,7 @@ pub(crate) enum Event {
     Close,
     OpenSession(i64),
     StartSession { item: Box<Item>, prompt: String },
+    LinkCurrent(Box<Item>),
     ItemsChanged(Vec<Item>),
 }
 
@@ -39,6 +40,56 @@ enum Tab {
     Summary,
     Code,
     Checks,
+}
+
+/// A local bead as a tracker-shaped Item, so beads flow through the
+/// same list/detail/start machinery as GitHub/Linear/Jira work.
+fn bead_item(project: &std::path::Path, bead: &monocode_core::beads::Bead) -> Item {
+    let stamp = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    };
+    Item {
+        provider: "beads".to_string(),
+        kind: "bead".to_string(),
+        id: bead.id.clone(),
+        identifier: bead.id.clone(),
+        number: 0,
+        title: bead.title.clone(),
+        url: String::new(),
+        state: bead.status.id().to_string(),
+        state_type: String::new(),
+        state_reason: String::new(),
+        created_at: stamp(bead.created_at),
+        updated_at: stamp(bead.updated_at),
+        labels: bead
+            .labels
+            .iter()
+            .map(|name| model::Label {
+                name: name.clone(),
+                color: String::new(),
+            })
+            .collect(),
+        assignees: bead
+            .assignee
+            .as_ref()
+            .map(|login| {
+                vec![model::Person {
+                    login: login.clone(),
+                    avatar_url: String::new(),
+                }]
+            })
+            .unwrap_or_default(),
+        draft: false,
+        repo: String::new(),
+        team_id: String::new(),
+        team_name: String::new(),
+        project_id: String::new(),
+        project_name: String::new(),
+        project_path: project.to_string_lossy().into_owned(),
+        attention_reason: String::new(),
+    }
 }
 
 pub(crate) struct Inbox {
@@ -60,6 +111,8 @@ pub(crate) struct Inbox {
     summary_rows: std::cell::RefCell<ui::SummaryRows>,
     focus_comment: bool,
     selected: Option<String>,
+    beads: Vec<(PathBuf, monocode_core::beads::Bead)>,
+    group_by: u8,
     /// The address last copied and the press that copied it, until the tick fades.
     copied_link: Option<(String, u64)>,
     details: Option<Details>,
@@ -263,6 +316,8 @@ impl Inbox {
             activity: vec![],
             activity_revision: 0,
             summary_rows: Default::default(),
+            beads: Vec::new(),
+            group_by: 0,
             focus_comment: false,
             selected: None,
             copied_link: None,
@@ -422,6 +477,7 @@ impl Inbox {
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_beads();
         if self.loading {
             self.refresh_queued = true;
             return;
@@ -529,7 +585,65 @@ impl Inbox {
             self.error = Some(error);
         }
     }
+    fn load_beads(&mut self) {
+        let mut beads = Vec::new();
+        for project in self.projects.iter().take(16) {
+            for bead in monocode_core::beads::list(project) {
+                beads.push((project.clone(), bead));
+            }
+        }
+        beads.truncate(1000);
+        self.beads = beads;
+    }
+
+    fn bead_for(&self, item: &Item) -> Option<(PathBuf, monocode_core::beads::Bead)> {
+        if item.provider != "beads" {
+            return None;
+        }
+        self.beads
+            .iter()
+            .find(|(_, bead)| bead.id == item.id)
+            .cloned()
+    }
+
+    fn set_bead_status(
+        &mut self,
+        project: &std::path::Path,
+        id: &str,
+        status: monocode_core::beads::BeadStatus,
+        cx: &mut Context<Self>,
+    ) {
+        match monocode_core::beads::set_status(project, id, status) {
+            Ok(_) => self.load_beads(),
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
     fn visible_items(&self, cx: &App) -> Vec<Item> {
+        if self.state.source == "beads" {
+            let search = self.search.read(cx).content.trim().to_lowercase();
+            let show_done = self.state.filters.status.closed;
+            let mut items: Vec<Item> = self
+                .beads
+                .iter()
+                .filter(|(_, bead)| {
+                    bead.status != monocode_core::beads::BeadStatus::Done || show_done
+                })
+                .filter(|(_, bead)| {
+                    search.is_empty()
+                        || bead.title.to_lowercase().contains(&search)
+                        || bead.id.contains(&search)
+                        || bead
+                            .labels
+                            .iter()
+                            .any(|label| label.to_lowercase().contains(&search))
+                })
+                .map(|(project, bead)| bead_item(project, bead))
+                .collect();
+            items.sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
+            return items;
+        }
         let search = self.search.read(cx).content.as_ref();
         self.snapshot
             .items
@@ -542,11 +656,21 @@ impl Inbox {
             .collect()
     }
     fn item(&self) -> Option<Item> {
-        self.snapshot
+        if let Some(item) = self
+            .snapshot
             .items
             .iter()
             .find(|item| Some(item.key()) == self.selected)
             .cloned()
+        {
+            return Some(item);
+        }
+        self.selected.as_ref().and_then(|key| {
+            self.beads
+                .iter()
+                .find(|(_, bead)| key == &format!("beads:{}", bead.id))
+                .map(|(project, bead)| bead_item(project, bead))
+        })
     }
     fn select(&mut self, key: String, cx: &mut Context<Self>) {
         if self.selected.as_ref() == Some(&key) {
@@ -623,6 +747,25 @@ impl Inbox {
         let Some(item) = self.item() else {
             return;
         };
+        if item.provider == "beads" {
+            self.detail_generation += 1;
+            self.detail_loading = false;
+            self.detail_error = None;
+            self.thread_error = None;
+            self.document = None;
+            self.comments.clear();
+            self.thread = None;
+            self.checks = None;
+            self.diff = None;
+            self.details = Some(Details {
+                body: self
+                    .bead_for(&item)
+                    .map(|(_, bead)| bead.body.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
+            return;
+        }
         self.detail_generation += 1;
         let generation = self.detail_generation;
         self.detail_loading = true;

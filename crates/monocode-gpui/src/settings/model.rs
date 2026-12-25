@@ -88,7 +88,7 @@ impl Section {
             Section::Mcp => "MCP",
             Section::Skills => "Skills",
             Section::Monos => "Monos",
-            Section::Inbox => "Inbox",
+            Section::Inbox => "Issues",
             Section::Archive => "Archive",
             Section::Worktrees => "Worktrees",
         }

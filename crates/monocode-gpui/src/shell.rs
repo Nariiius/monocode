@@ -13082,7 +13082,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        assert_eq!(root.read_with(cx, |s, _| s.sidebar_hover), Some("Inbox"));
+        assert_eq!(root.read_with(cx, |s, _| s.sidebar_hover), Some("Issues"));
         cx.update_window(window.into(), |_, w, cx| {
             w.simulate_mouse_move(gpui::point(px(40.), px(166.)), cx)
         })

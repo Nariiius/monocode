@@ -22,6 +22,7 @@ use std::{
 pub const PROVIDERS: [&str; 5] = ["github", "linear", "jira", "gitlab", "azuredevops"];
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
+        "beads" => "Beads",
         "linear" => "Linear",
         "jira" => "Jira",
         "gitlab" => "GitLab",
@@ -73,6 +74,14 @@ pub struct Item {
 }
 impl Item {
     pub fn key(&self) -> String {
+        if self.provider == "beads" {
+            let id = self.id.trim();
+            return if id.is_empty() {
+                format!("beads:{}", self.number)
+            } else {
+                format!("beads:{id}")
+            };
+        }
         let identity = if self.provider == "linear" {
             let id = if self.identifier.trim().is_empty() {
                 self.id.trim()
@@ -135,6 +144,16 @@ impl Item {
         }
     }
     pub fn work_item(&self) -> WorkItem {
+        if self.provider == "beads" {
+            // Local beads link by id in `url` (number/repo carry the
+            // project), so related-session matching stays exact per bead.
+            return WorkItem {
+                kind: "bead".to_string(),
+                repo: self.project_path.clone(),
+                number: 0,
+                url: self.id.clone(),
+            };
+        }
         WorkItem {
             kind: self.kind.clone(),
             repo: self.repo.clone(),

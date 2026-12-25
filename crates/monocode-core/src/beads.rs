@@ -47,6 +47,10 @@ pub struct Bead {
     pub priority: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -61,6 +65,8 @@ impl Default for Bead {
             status: BeadStatus::Open,
             priority: 2,
             labels: Vec::new(),
+            body: String::new(),
+            assignee: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -111,6 +117,52 @@ fn new_id(title: &str, now_ms: i64) -> String {
     format!("bead-{}", &format!("{digest:x}")[..6])
 }
 
+/// Editable bead fields for `update` (None = leave unchanged; assignee
+/// is double-optional so it can also be cleared).
+#[derive(Clone, Debug, Default)]
+pub struct BeadEdit {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub status: Option<BeadStatus>,
+    pub priority: Option<i32>,
+    pub labels: Option<Vec<String>>,
+    pub assignee: Option<Option<String>>,
+}
+
+/// Apply an edit to one bead and persist the board.
+pub fn update(root: &Path, id: &str, edit: &BeadEdit) -> Result<Bead, String> {
+    let mut beads = list(root);
+    let now = crate::time::now_ms() as i64;
+    let Some(bead) = beads.iter_mut().find(|b| b.id == id) else {
+        return Err(format!("No bead with id '{id}'"));
+    };
+    if let Some(title) = &edit.title {
+        if title.trim().is_empty() {
+            return Err("Bead title is empty".into());
+        }
+        bead.title = title.trim().to_string();
+    }
+    if let Some(body) = &edit.body {
+        bead.body = body.clone();
+    }
+    if let Some(status) = edit.status {
+        bead.status = status;
+    }
+    if let Some(priority) = edit.priority {
+        bead.priority = priority.clamp(0, 4);
+    }
+    if let Some(labels) = &edit.labels {
+        bead.labels = labels.clone();
+    }
+    if let Some(assignee) = &edit.assignee {
+        bead.assignee = assignee.clone();
+    }
+    bead.updated_at = now;
+    let updated = bead.clone();
+    save(root, &beads)?;
+    Ok(updated)
+}
+
 /// Add a bead and persist the board.
 pub fn add(root: &Path, title: &str, priority: i32, labels: &[String]) -> Result<Bead, String> {
     let title = title.trim();
@@ -124,6 +176,8 @@ pub fn add(root: &Path, title: &str, priority: i32, labels: &[String]) -> Result
         status: BeadStatus::Open,
         priority: priority.clamp(0, 4),
         labels: labels.to_vec(),
+        body: String::new(),
+        assignee: None,
         created_at: now,
         updated_at: now,
     };
@@ -248,6 +302,53 @@ pub fn cli(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn update_edits_fields_and_old_lines_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        // Legacy line without body/assignee fields.
+        std::fs::create_dir_all(dir.path().join(".beads")).unwrap();
+        std::fs::write(
+            beads_path(dir.path()),
+            "{\"id\":\"bead-old\",\"title\":\"Legacy\",\"status\":\"open\",\"priority\":1,\"labels\":[\"x\"],\"created_at\":10,\"updated_at\":10}\n",
+        )
+        .unwrap();
+        let loaded = list(dir.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].body, "");
+        assert_eq!(loaded[0].assignee, None);
+        let updated = update(
+            dir.path(),
+            "bead-old",
+            &BeadEdit {
+                body: Some("details here".into()),
+                assignee: Some(Some("sai".into())),
+                priority: Some(0),
+                status: Some(BeadStatus::InProgress),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.body, "details here");
+        assert_eq!(updated.assignee.as_deref(), Some("sai"));
+        assert_eq!(updated.priority, 0);
+        assert_eq!(updated.status, BeadStatus::InProgress);
+        assert!(updated.updated_at >= updated.created_at);
+        let reloaded = list(dir.path());
+        assert_eq!(reloaded[0].body, "details here");
+        // Clearing assignee via double-None inner.
+        let cleared = update(
+            dir.path(),
+            "bead-old",
+            &BeadEdit {
+                assignee: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.assignee, None);
+        assert!(update(dir.path(), "nope", &BeadEdit::default()).is_err());
+    }
 
     #[test]
     fn add_list_close_round_trip() {

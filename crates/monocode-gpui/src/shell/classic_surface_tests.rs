@@ -53,7 +53,7 @@ impl Surface {
 
     fn app_selector(self) -> Option<&'static str> {
         match self {
-            Self::Inbox => Some("app-title-tab-Inbox"),
+            Self::Inbox => Some("app-title-tab-Issues"),
             Self::Notes => Some("app-title-tab-Notes"),
             Self::Automations => Some("app-title-tab-Automations"),
             _ => None,
@@ -127,7 +127,7 @@ fn classic_rail_lists_needs_you_genome_and_project(cx: &mut TestAppContext) {
     // Rail buttons live in the expanded rail's navigation header; when the
     // harness materializes that header, the buttons must be findable. The
     // entry-point methods themselves are asserted unconditionally below.
-    if visual.debug_bounds("rail-inbox").is_some() {
+    if visual.debug_bounds("rail-issues").is_some() {
         for id in ["rail-attention", "rail-genome", "rail-project"] {
             assert!(
                 visual.debug_bounds(id).is_some(),
@@ -1013,7 +1013,7 @@ fn new_layout_app_tabs_survive_frame_changes_and_close_like_session_tabs(cx: &mu
         // Close an inactive tab through its button, then the selected tabs
         // through Cmd-W, preserving the underlying conversation.
         visual.refresh().unwrap();
-        let close = visual.debug_bounds("close-app-tab-Inbox").unwrap();
+        let close = visual.debug_bounds("close-app-tab-Issues").unwrap();
         visual.simulate_click(close.center(), Default::default());
         visual.run_until_parked();
         for _ in 0..2 {

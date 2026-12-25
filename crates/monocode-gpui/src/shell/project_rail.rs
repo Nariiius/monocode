@@ -616,7 +616,7 @@ impl Shell {
             })
             .children(
                 [
-                    ("Inbox", "inbox"),
+                    ("Issues", "circle-dot"),
                     ("Notes", "file"),
                     ("Automations", "zap"),
                     ("Usage", "chart-square"),
@@ -625,7 +625,7 @@ impl Shell {
                 ]
                 .into_iter()
                 .filter(|(label, _)| match *label {
-                    "Inbox" => self.workspace.sidebar_inbox_visible,
+                    "Issues" => self.workspace.sidebar_inbox_visible,
                     "Notes" => {
                         self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
                     }
@@ -634,7 +634,7 @@ impl Shell {
                 })
                 .map(|(label, glyph)| {
                     let selected = self.app_view_label() == Some(label);
-                    let unread = label == "Inbox"
+                    let unread = label == "Issues"
                         && self
                             .inbox
                             .as_ref()
@@ -643,7 +643,7 @@ impl Shell {
                         .id(label)
                         .debug_selector(move || format!("sidebar-navigation-{label}"))
                         .role(Role::Button)
-                        .aria_label(if unread { "Inbox, new items" } else { label })
+                        .aria_label(if unread { "Issues, new items" } else { label })
                         .aria_selected(selected)
                         .cursor_pointer()
                         .h(px(32.))
@@ -667,7 +667,7 @@ impl Shell {
                             d.child(div().size(px(8.)).rounded_full().bg(accent_color()))
                         })
                         .on_click(cx.listener(move |this, _, w, cx| match label {
-                            "Inbox" => this.open_inbox(w, cx),
+                            "Issues" => this.open_inbox(w, cx),
                             "Notes" => this.open_notes(w, cx),
                             "Automations" => this.open_automations(w, cx),
                             "Usage" => this.open_usage(w, cx),
@@ -2144,7 +2144,7 @@ mod tests {
             assert_eq!(tabs.read_with(visual, |v, _| v.renders), before[2]);
             let before = transcript.read_with(visual, |v, _| v.render_passes);
             if !compact {
-                let inbox = visual.debug_bounds("sidebar-navigation-Inbox").unwrap();
+                let inbox = visual.debug_bounds("sidebar-navigation-Issues").unwrap();
                 visual.simulate_mouse_move(inbox.center(), None, Default::default());
                 visual.run_until_parked();
                 let notes = visual.debug_bounds("sidebar-navigation-Notes").unwrap();

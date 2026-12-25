@@ -276,19 +276,7 @@ impl Shell {
     }
 
     pub(super) fn app_view_label(&self) -> Option<&'static str> {
-        self.active_app_view.map(|view| match view {
-            AppView::Project => "Project",
-            AppView::Genome => "Genome",
-            AppView::Attention => "Needs You",
-            AppView::Inbox => "Inbox",
-            AppView::Notes => "Notes",
-            AppView::Automations => "Automations",
-            AppView::Usage => "Usage",
-            AppView::Limits => "Limits",
-            AppView::ProviderLimits => "Provider limits",
-            AppView::ComputerUse => "Computer Use",
-            AppView::Browser => "Browser",
-        })
+        self.active_app_view.map(|view| view.label())
     }
 
     pub(super) fn app_title_tab(
@@ -1035,6 +1023,13 @@ impl Shell {
                     }
                     inbox::Event::ItemsChanged(items) => {
                         this.inbox_automation_events(items.clone(), cx)
+                    }
+                    inbox::Event::LinkCurrent(item) => {
+                        if let Some(id) = this.workspace.active {
+                            let work_item = item.work_item();
+                            let _ = locked(&this.store)
+                                .map(|store| store.set_work_item(id, Some(&work_item)));
+                        }
                     }
                 },
             ));

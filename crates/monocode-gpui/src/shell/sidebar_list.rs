@@ -576,8 +576,8 @@ impl Shell {
                 .icon("zap")
                 .toggle(self.workspace.sidebar_automations_visible)
                 .into(),
-            MenuAction::new("sidebar-inbox", "Inbox")
-                .icon("inbox")
+            MenuAction::new("sidebar-inbox", "Issues")
+                .icon("circle-dot")
                 .toggle(self.workspace.sidebar_inbox_visible)
                 .into(),
             MenuAction::new("sidebar-monos", "Monos")
@@ -712,7 +712,7 @@ impl Shell {
             .children(
                 [
                     ("New", "square-plus"),
-                    ("Inbox", "inbox"),
+                    ("Issues", "circle-dot"),
                     ("Notes", "note"),
                     ("Automations", "zap"),
                     ("Needs You", "alert-circle"),
@@ -727,7 +727,7 @@ impl Shell {
                         self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
                     }
                     "Automations" => self.workspace.sidebar_automations_visible,
-                    "Inbox" => self.workspace.sidebar_inbox_visible,
+                    "Issues" => self.workspace.sidebar_inbox_visible,
                     _ => true,
                 })
                 .map(|(label, glyph)| {
@@ -741,7 +741,7 @@ impl Shell {
                     } else {
                         self.app_view_label() == Some(label)
                     };
-                    let unread = label == "Inbox"
+                    let unread = label == "Issues"
                         && self
                             .inbox
                             .as_ref()
@@ -750,7 +750,7 @@ impl Shell {
                         .id(label)
                         .debug_selector(move || format!("sidebar-navigation-{label}"))
                         .role(Role::Button)
-                        .aria_label(if unread { "Inbox, new items" } else { label })
+                        .aria_label(if unread { "Issues, new items" } else { label })
                         .aria_selected(selected)
                         .cursor_pointer()
                         .group("rail-action")
@@ -781,7 +781,7 @@ impl Shell {
                                 "Notes" => self
                                     .note_count
                                     .map(|count| count.to_string().into_any_element()),
-                                "Inbox" if unread => Some(
+                                "Issues" if unread => Some(
                                     div()
                                         .flex_shrink_0()
                                         .size(px(if self.workspace.classic_layout {
@@ -816,7 +816,7 @@ impl Shell {
                         )
                         .on_click(cx.listener(move |this, _, window, cx| match label {
                             "New" => this.new_chat(cx),
-                            "Inbox" => this.open_inbox(window, cx),
+                            "Issues" => this.open_inbox(window, cx),
                             "Notes" => this.open_notes(window, cx),
                             "Automations" => this.open_automations(window, cx),
                             "Needs You" => this.open_attention(window, cx),
@@ -963,7 +963,7 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         let new = visual.debug_bounds("sidebar-navigation-New").unwrap();
-        let inbox = visual.debug_bounds("sidebar-navigation-Inbox").unwrap();
+        let inbox = visual.debug_bounds("sidebar-navigation-Issues").unwrap();
         assert!(new.bottom() <= inbox.top());
         let selected = |visual: &mut gpui::VisualTestContext| {
             window
@@ -1136,7 +1136,7 @@ mod tests {
                 "menu-action-sidebar-automations",
                 "sidebar-navigation-Automations",
             ),
-            ("menu-action-sidebar-inbox", "sidebar-navigation-Inbox"),
+            ("menu-action-sidebar-inbox", "sidebar-navigation-Issues"),
             ("menu-action-sidebar-monos", "new-mono"),
         ] {
             assert!(visual.debug_bounds(navigation).is_some());
@@ -1185,7 +1185,7 @@ mod tests {
                 "menu-action-sidebar-automations",
                 "sidebar-navigation-Automations",
             ),
-            ("menu-action-sidebar-inbox", "sidebar-navigation-Inbox"),
+            ("menu-action-sidebar-inbox", "sidebar-navigation-Issues"),
             ("menu-action-sidebar-monos", "new-mono"),
         ] {
             let row = visual.debug_bounds(action).unwrap();

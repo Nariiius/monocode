@@ -117,7 +117,7 @@ pub(crate) fn install(prefs: &crate::settings::Preferences, cx: &mut App) {
             MenuItem::action("Needs You", OpenAttention),
             MenuItem::action("Genome", OpenGenome),
             MenuItem::action("Project", OpenProjectOps),
-            MenuItem::action("Inbox", OpenInbox),
+            MenuItem::action("Issues", OpenInbox),
             MenuItem::action("Notes", OpenNotes),
             MenuItem::action("Emergency Stop Automation", EmergencyStopAutomation),
             MenuItem::action("Toggle Terminal", ToggleTerminal),

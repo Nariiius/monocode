@@ -236,6 +236,7 @@ fn provider_mark(provider: &str) -> gpui::Svg {
         "jira" => ("inbox-jira", rgb(0x2684ff).into()),
         "gitlab" => ("inbox-gitlab", rgb(0xfc6d26).into()),
         "azuredevops" => ("inbox-azuredevops", content(0.8)),
+        "beads" => ("inbox", content(0.8)),
         _ => ("inbox-github", content(0.8)),
     };
     icon(path, 14.).text_color(color)
@@ -350,7 +351,7 @@ impl Inbox {
     }
 
     fn list_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let connected = model::PROVIDERS
+        let mut connected = model::PROVIDERS
             .into_iter()
             .filter(|provider| {
                 self.snapshot
@@ -359,6 +360,9 @@ impl Inbox {
                     .is_some_and(|s| s.connected)
             })
             .collect::<Vec<_>>();
+        if !self.projects.is_empty() && !connected.contains(&"beads") {
+            connected.push("beads");
+        }
         let items = self.visible_items(cx);
         let sources = div()
             .h(px(36.))
@@ -467,6 +471,28 @@ impl Inbox {
                     })),
             )
             .child(
+                div()
+                    .id("inbox-group-by")
+                    .role(Role::Button)
+                    .aria_label("Group issues")
+                    .h(px(24.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .text_size(px(11.))
+                    .text_color(content(0.6))
+                    .hover(|s| s.bg(content(0.05)))
+                    .child(format!(
+                        "Group: {}",
+                        ["Off", "Status", "Project"][self.group_by as usize]
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.group_by = (this.group_by + 1) % 3;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 icon_button("inbox-read-all", "Mark all as read", "check-2").on_click(cx.listener(
                     |this, _, _, cx| {
                         for item in &this.snapshot.items {
@@ -505,10 +531,41 @@ impl Inbox {
         } else {
             "No matching issues or pull requests".into()
         };
-        let rows = items
-            .into_iter()
-            .map(|item| {
-                let key = item.key();
+        let mut items = items;
+        if self.group_by > 0 {
+            let group_key = |item: &Item| -> String {
+                if self.group_by == 1 {
+                    item.status().to_string()
+                } else if !item.repo.is_empty() {
+                    item.repo.clone()
+                } else {
+                    self.project_label(&item.project_path)
+                }
+            };
+            items.sort_by(|a, b| {
+                group_key(a)
+                    .cmp(&group_key(b))
+                    .then(b.updated_ms().cmp(&a.updated_ms()))
+            });
+        }
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last_group = String::new();
+        for item in items {
+            if self.group_by > 0 {
+                let group = if self.group_by == 1 {
+                    item.status().to_string()
+                } else if !item.repo.is_empty() {
+                    item.repo.clone()
+                } else {
+                    self.project_label(&item.project_path)
+                };
+                if group != last_group {
+                    rows.push(caption(group.clone()).into_any_element());
+                    last_group = group;
+                }
+            }
+            let key = item.key();
+            let row = {
                 let active = self.selected.as_ref() == Some(&key);
                 let unread = self.state.seen.unseen(&item);
                 let sessions = self.related_sessions(&item).len();
@@ -561,18 +618,19 @@ impl Inbox {
                                 }
                             )))
                             .when(sessions > 0, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(2.))
-                                        .text_color(accent_color())
-                                        .child(
-                                            icon("message-multiple", 12.)
-                                                .text_color(accent_color()),
-                                        )
-                                        .child(sessions.to_string()),
-                                )
+                                d.child(div().size(px(6.)).rounded_full().bg(rgb(0x4ade80)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .text_color(accent_color())
+                                            .child(
+                                                icon("message-multiple", 12.)
+                                                    .text_color(accent_color()),
+                                            )
+                                            .child(sessions.to_string()),
+                                    )
                             })
                             .child(
                                 div()
@@ -621,8 +679,9 @@ impl Inbox {
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.select(key.clone(), cx)))
-            })
-            .collect::<Vec<_>>();
+            };
+            rows.push(row.into_any_element());
+        }
         div()
             .relative()
             .w(px(self.state.list_width.clamp(240., 420.)))
@@ -673,6 +732,19 @@ impl Inbox {
     }
 
     fn related_sessions(&self, item: &Item) -> Vec<Session> {
+        if item.provider == "beads" {
+            return self
+                .sessions
+                .iter()
+                .filter(|session| {
+                    session
+                        .work_item
+                        .as_ref()
+                        .is_some_and(|work| work.kind == "bead" && work.url == item.id)
+                })
+                .cloned()
+                .collect();
+        }
         let work_item = item.work_item();
         self.sessions
             .iter()
@@ -688,6 +760,152 @@ impl Inbox {
             .collect()
     }
 
+    fn bead_detail_view(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let Some((project, bead)) = self.bead_for(item) else {
+            return message("Bead no longer exists").into_any_element();
+        };
+        let body = self
+            .details
+            .as_ref()
+            .map(|details| details.body.clone())
+            .filter(|body| !body.trim().is_empty())
+            .unwrap_or_else(|| bead.body.clone());
+        let mut status_row = div().flex().items_center().gap(px(6.));
+        for (status, label) in [
+            (monocode_core::beads::BeadStatus::Open, "Open"),
+            (monocode_core::beads::BeadStatus::InProgress, "In progress"),
+            (monocode_core::beads::BeadStatus::Blocked, "Blocked"),
+            (monocode_core::beads::BeadStatus::Done, "Done"),
+        ] {
+            let active = bead.status == status;
+            let project = project.clone();
+            let id = bead.id.clone();
+            status_row = status_row.child(
+                action(format!("bead-status-{}", status.id()), label)
+                    .when(active, |d| d.bg(content(0.15)).text_color(content(1.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_bead_status(&project, &id, status, cx);
+                    })),
+            );
+        }
+        let related = self.related_sessions(item);
+        let mut column = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(20.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(content(0.5))
+                    .child(format!("Bead · {}", bead.id)),
+            )
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .line_height(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(content(1.))
+                    .child(bead.title.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .text_color(content(0.5))
+                    .child(self.project_label(&project.to_string_lossy()))
+                    .child("·")
+                    .child(format!("P{}", bead.priority))
+                    .child("·")
+                    .child(format!("updated {}", relative_time(&item.updated_at)))
+                    .when(bead.assignee.is_some(), |d| {
+                        d.child("·").child(format!(
+                            "assigned to {}",
+                            bead.assignee.as_deref().unwrap_or_default()
+                        ))
+                    }),
+            )
+            .when(!bead.labels.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .children(bead.labels.iter().map(|name| {
+                            label_badge(
+                                &model::Label {
+                                    name: name.clone(),
+                                    color: String::new(),
+                                },
+                                false,
+                            )
+                        })),
+                )
+            })
+            .child(status_row)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        action("bead-start-chat", "Open in new session")
+                            .px(px(12.))
+                            .bg(content(1.))
+                            .text_color(shell_fill())
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                    )
+                    .child(
+                        action("bead-link-current", "Link to current session").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(item) = this.item() {
+                                    cx.emit(Event::LinkCurrent(Box::new(item)));
+                                }
+                            }),
+                        ),
+                    ),
+            )
+            .child(caption("Description"))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .text_color(content(0.85))
+                    .child(if body.trim().is_empty() {
+                        "No description".to_string()
+                    } else if body.chars().count() > 4000 {
+                        format!("{}…", body.chars().take(4000).collect::<String>())
+                    } else {
+                        body.clone()
+                    }),
+            );
+        if !related.is_empty() {
+            column = column.child(caption("Related threads")).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(related.into_iter().map(|session| {
+                        action(
+                            format!("bead-session-{}", session.id),
+                            session.title.clone(),
+                        )
+                        .h(px(24.))
+                        .bg(content(0.05))
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(Event::OpenSession(session.id))),
+                        )
+                    })),
+            );
+        }
+        column.into_any_element()
+    }
+
     fn detail_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.item() else {
             return div()
@@ -701,6 +919,9 @@ impl Inbox {
                 .child(message("Select an inbox item").text_size(px(13.)))
                 .into_any_element();
         };
+        if item.provider == "beads" {
+            return self.bead_detail_view(&item, cx);
+        }
         let is_pr = item.kind == "pr";
         let details = self.details.clone().unwrap_or_default();
         let assignees = item
@@ -2828,7 +3049,7 @@ impl gpui::Render for Inbox {
         div()
             .id("inbox-view")
             .role(Role::Group)
-            .aria_label("Inbox")
+            .aria_label("Issues")
             .track_focus(&self.focus)
             .relative()
             .size_full()
@@ -3046,6 +3267,45 @@ mod tests {
             })
             .unwrap();
     }
+    #[gpui::test]
+    fn beads_appear_in_issues_source_with_detail_and_status(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-issues-test-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bead =
+            monocode_core::beads::add(&dir, "Fix the thing", 1, &["bug".to_string()]).unwrap();
+        let window = fixture(cx);
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.inbox.update(cx, |inbox, cx| {
+                    inbox.projects = vec![dir.clone()];
+                    inbox.load_beads();
+                    inbox.state.source = "beads".to_string();
+                    let items = inbox.visible_items(cx);
+                    assert_eq!(items.len(), 1, "{items:?}");
+                    assert_eq!(items[0].key(), format!("beads:{}", bead.id));
+                    assert_eq!(items[0].title, "Fix the thing");
+                    inbox.select(items[0].key(), cx);
+                    let item = inbox.item().expect("bead item");
+                    assert_eq!(item.provider, "beads");
+                    assert!(inbox.details.is_some(), "bead detail synthesized");
+                    inbox.set_bead_status(
+                        &dir,
+                        &bead.id,
+                        monocode_core::beads::BeadStatus::Done,
+                        cx,
+                    );
+                    assert!(
+                        inbox.visible_items(cx).is_empty(),
+                        "done beads hidden unless closed filter is on"
+                    );
+                })
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn long_discussion_materializes_only_viewport_comments_and_reply_focus_reaches_composer(
         cx: &mut TestAppContext,
