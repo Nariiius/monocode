@@ -34,6 +34,8 @@ pub(crate) struct FloatTask {
 
 pub(crate) enum Event {
     Close,
+    AddTask(String),
+    DelegateAll,
     Delegate(FloatTask),
     Assign { session_id: i64, task: FloatTask },
     MarkDone(FloatTask),
@@ -55,6 +57,7 @@ pub(crate) struct ProjectFloat {
     tasks: Vec<FloatTask>,
     sessions: Vec<(i64, String)>,
     selected: Option<usize>,
+    task_input: gpui::Entity<crate::input::Input>,
     layout: FloatLayout,
     drag: Option<Drag>,
     hovered: bool,
@@ -71,7 +74,7 @@ fn group_name(group: u8) -> &'static str {
     }
 }
 
-fn load_tasks(project: &Path, plans_root: &Path) -> Vec<FloatTask> {
+pub(crate) fn load_tasks(project: &Path, plans_root: &Path) -> Vec<FloatTask> {
     let mut tasks: Vec<FloatTask> = Vec::new();
     for bead in monocode_core::beads::list(project) {
         let group = match bead.status {
@@ -192,6 +195,14 @@ impl ProjectFloat {
             tasks: Vec::new(),
             sessions: Vec::new(),
             selected: None,
+            task_input: cx.new(|cx| {
+                crate::input::Input::field(
+                    "New task",
+                    "New task title…",
+                    gpui::hsla(0., 0., 0.4, 1.),
+                    cx,
+                )
+            }),
             layout: FloatLayout::Floating,
             drag: None,
             hovered: false,
@@ -587,6 +598,29 @@ impl Render for ProjectFloat {
                 |_this, cx| cx.emit(Event::Close),
             ));
         ui = ui.child(header);
+        // Atomic intake: type a task, hit Add — it lands on the board.
+        // (/add-tasks in the composer does whole pasted lists.)
+        let mut add_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(content(0.08));
+        add_row = add_row.child(div().flex_1().child(self.task_input.clone()));
+        add_row = add_row.child(mini_button(
+            cx,
+            "project-float-add".to_string(),
+            "Add task".to_string(),
+            |this, cx| {
+                let title = this.task_input.read(cx).content.trim().to_string();
+                if !title.is_empty() {
+                    cx.emit(Event::AddTask(title));
+                }
+            },
+        ));
+        ui = ui.child(add_row);
         let mut body = div()
             .id("project-float-scroll")
             .flex_1()
@@ -669,6 +703,12 @@ impl Render for ProjectFloat {
             .py(px(10.))
             .border_t_1()
             .border_color(content(0.08));
+        bar = bar.child(mini_button(
+            cx,
+            "project-float-delegate-all".to_string(),
+            "Delegate all open".to_string(),
+            |_this, cx| cx.emit(Event::DelegateAll),
+        ));
         bar = bar.child(mini_button(
             cx,
             "project-float-delegate".to_string(),

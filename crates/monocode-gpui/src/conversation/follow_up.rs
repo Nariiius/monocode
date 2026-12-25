@@ -549,6 +549,105 @@ impl Conversation {
         }
         cx.notify();
     }
+    /// `/add-tasks`: turn the (possibly multi-line) draft into project
+    /// beads in one atomic batch — the intake side of "type it all out,
+    /// spawn agents for these".
+    pub(super) fn add_tasks_command(&mut self, text: &str, cx: &mut Context<Self>) {
+        let titles = monocode_core::beads::parse_task_lines(text);
+        if titles.is_empty() {
+            self.status =
+                "Usage: /add-tasks — one task per line; they become project beads instantly".into();
+            cx.notify();
+            return;
+        }
+        let root = std::path::PathBuf::from(self.execution_cwd());
+        match monocode_core::beads::add_many(&root, &titles) {
+            Ok(beads) => {
+                self.status = format!(
+                    "Added {} project tasks{} — open the Project window to delegate them.",
+                    beads.len(),
+                    if beads.len() == 1 { "" } else { "" }
+                );
+            }
+            Err(error) => self.status = error,
+        }
+        cx.notify();
+    }
+
+    /// Turn every queued follow-up into a project bead (clearing the
+    /// queue), and optionally spawn a worker per task — the atomic
+    /// "type it all, do it all" path instead of serial queued turns.
+    pub(super) fn promote_queue_command(&mut self, delegate: bool, cx: &mut Context<Self>) {
+        let sending = self.follow_ups.sending.clone();
+        let queued: Vec<String> = self
+            .follow_ups
+            .state
+            .messages
+            .iter()
+            .filter(|message| Some(&message.id) != sending.as_ref())
+            .map(|message| message.text.clone())
+            .collect();
+        if queued.is_empty() {
+            self.status = "Queue is empty — nothing to promote.".into();
+            cx.notify();
+            return;
+        }
+        let root = std::path::PathBuf::from(self.execution_cwd());
+        let mut created: Vec<monocode_core::beads::Bead> = Vec::new();
+        for text in &queued {
+            let title: String =
+                monocode_core::response::limit(text.lines().next().unwrap_or("").trim(), 200)
+                    .to_string();
+            if title.is_empty() {
+                continue;
+            }
+            if let Ok(bead) = monocode_core::beads::add(&root, &title, 2, &[]) {
+                let body = text.trim();
+                if body != title {
+                    let _ = monocode_core::beads::update(
+                        &root,
+                        &bead.id,
+                        &monocode_core::beads::BeadEdit {
+                            title: None,
+                            body: Some(body.to_string()),
+                            status: None,
+                            priority: None,
+                            labels: None,
+                            assignee: None,
+                        },
+                    );
+                }
+                created.push(bead);
+            }
+        }
+        self.follow_ups
+            .state
+            .messages
+            .retain(|message| Some(&message.id) == sending.as_ref());
+        self.save_follow_ups(cx);
+        if delegate {
+            for bead in &created {
+                self.float_delegate_task(bead.title.clone(), cx);
+                let _ = monocode_core::beads::set_status(
+                    &root,
+                    &bead.id,
+                    monocode_core::beads::BeadStatus::InProgress,
+                );
+            }
+        }
+        self.status = format!(
+            "Promoted {} queued message{} to project tasks{}.",
+            created.len(),
+            if created.len() == 1 { "" } else { "s" },
+            if delegate {
+                " and spawned a worker for each"
+            } else {
+                ""
+            }
+        );
+        cx.notify();
+    }
+
     fn pause_queue(&mut self, cx: &mut Context<Self>) {
         self.follow_ups.state.paused = true;
         self.follow_ups.state.user_paused = true;
@@ -696,6 +795,7 @@ impl Conversation {
             .child(div().h(px(28.)).flex().items_center().gap_2()
                 .child(div().flex_1().child(format!("{} queued · {}", self.follow_ups.state.messages.len(),
                     if self.follow_ups.sending.is_some() { "Sending" } else if self.follow_ups.state.paused { "Paused" } else { "Runs after the current turn" })))
+                .child(queue_button("queue-promote", "Turn queued messages into project tasks and spawn a worker for each", "queue-steer").w_auto().px_2().gap_1().child("To tasks + spawn").on_click(cx.listener(|this, _, _, cx| this.promote_queue_command(true, cx))))
                 .when(!self.follow_ups.state.paused, |d| d.child(queue_button("queue-pause", "Pause pending messages", "queue-pause").w_auto().px_2().gap_1().child("Pause").on_click(cx.listener(|this, _, _, cx| this.pause_queue(cx))))))
             .when(self.follow_ups.state.paused && !self.follow_ups.resuming, |d| d.child(
                 div().h(px(28.)).flex().items_center().gap_2().border_b_1().border_color(content(0.1))

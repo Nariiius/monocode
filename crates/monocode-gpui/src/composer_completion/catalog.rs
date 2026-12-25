@@ -308,6 +308,16 @@ fn complete_commands(
             "Fresh read-only review by another provider: /review <provider> <model> [request]",
         ),
         (
+            "add-tasks",
+            "Add project tasks",
+            "Turn lines into project beads instantly: /add-tasks then one task per line",
+        ),
+        (
+            "promote-queue",
+            "Promote queue to tasks",
+            "Convert all queued messages into project tasks: /promote-queue [--delegate] spawns a worker per task",
+        ),
+        (
             "captain",
             "Captain orchestrator",
             "Start a coordinator session for a goal: /captain <goal> — it plans tasks and dispatches specialist agents",

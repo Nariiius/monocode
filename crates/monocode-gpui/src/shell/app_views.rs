@@ -1813,6 +1813,16 @@ impl Shell {
                             let _ = handle.update(cx, |_, window, _| window.remove_window());
                         }
                     }
+                    project_float::Event::AddTask(title) => {
+                        let title = title.clone();
+                        let root = std::path::PathBuf::from(this.workspace.project.clone());
+                        let _ = monocode_core::beads::add(&root, &title, 2, &[]);
+                        this.float_seed(cx);
+                    }
+                    project_float::Event::DelegateAll => {
+                        this.float_delegate_all(cx);
+                        this.float_seed(cx);
+                    }
                     project_float::Event::Delegate(task) => {
                         let task = task.clone();
                         this.float_delegate(task, cx);
@@ -1950,6 +1960,20 @@ impl Shell {
                 self.float_move_todo(*lane, *line, false)
             }
             project_float::TaskRef::Plan { .. } => {}
+        }
+    }
+
+    /// Delegate every open task in this project at once: beads/TODO go
+    /// to fresh workers from the active session; plan tasks dispatch
+    /// through their coordinator.
+    fn float_delegate_all(&mut self, cx: &mut Context<Self>) {
+        let root = std::path::PathBuf::from(self.workspace.project.clone());
+        let plans_root = self.mesh_root();
+        let tasks = project_float::load_tasks(&root, &plans_root);
+        for task in tasks {
+            if task.group == 1 {
+                self.float_delegate(task, cx);
+            }
         }
     }
 

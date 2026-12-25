@@ -187,6 +187,45 @@ pub fn add(root: &Path, title: &str, priority: i32, labels: &[String]) -> Result
     Ok(bead)
 }
 
+/// Parse a pasted/typed task list into titles: one task per line, with
+/// common list markers (`-`, `*`, `•`, `1.`, `- [ ]`) stripped. Caps at
+/// 200 lines / 300 chars per title so a paste can't flood the board.
+pub fn parse_task_lines(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut title = line.trim();
+        for marker in ["- [ ] ", "- [x] ", "- [X] ", "* ", "- ", "• "] {
+            if let Some(rest) = title.strip_prefix(marker) {
+                title = rest.trim();
+                break;
+            }
+        }
+        let digits = title.chars().take_while(|ch| ch.is_ascii_digit()).count();
+        if digits > 0 && digits < title.len() {
+            let rest = &title[digits..];
+            if let Some(numbered) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+                title = numbered.trim();
+            }
+        }
+        if !title.is_empty() {
+            out.push(crate::response::limit(title, 300).to_string());
+            if out.len() >= 200 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Add many beads at default priority (atomic batch intake).
+pub fn add_many(root: &Path, titles: &[String]) -> Result<Vec<Bead>, String> {
+    let mut out = Vec::with_capacity(titles.len());
+    for title in titles {
+        out.push(add(root, title, 2, &[])?);
+    }
+    Ok(out)
+}
+
 /// Change a bead's status and persist.
 pub fn set_status(root: &Path, id: &str, status: BeadStatus) -> Result<Bead, String> {
     let mut beads = list(root);
@@ -216,11 +255,12 @@ pub fn open_beads(root: &Path) -> Vec<Bead> {
     open
 }
 
-pub const HELP: &str = "Monocode beads board\nUsage: monocode-gpui beads [path] [--add \"title\"] [--priority 0-4] [--close <id>] [--status open|in_progress|blocked|done]\nLists .beads/issues.jsonl in priority order. --add creates a bead; --close/--status change one by id. Nothing runs without flags (list-only).\n";
+pub const HELP: &str = "Monocode beads board\nUsage: monocode-gpui beads [path] [--add \"title\"] [--add-many] [--priority 0-4] [--close <id>] [--status open|in_progress|blocked|done]\nLists .beads/issues.jsonl in priority order. --add creates a bead; --add-many reads task lines from stdin (one per line) and creates them all; --close/--status change one by id. Nothing runs without flags (list-only).\n";
 
 pub fn cli(args: &[String]) -> Result<(), String> {
     let mut root = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut add_title: Option<String> = None;
+    let mut add_many_flag = false;
     let mut priority: i32 = 2;
     let mut close_id: Option<String> = None;
     let mut status: Option<String> = None;
@@ -234,6 +274,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--add" => {
                 i += 1;
                 add_title = Some(args.get(i).ok_or("--add needs a title")?.clone());
+            }
+            "--add-many" => {
+                add_many_flag = true;
             }
             "--priority" => {
                 i += 1;
@@ -257,6 +300,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             other => root = PathBuf::from(other),
         }
         i += 1;
+    }
+    if add_many_flag {
+        use std::io::Read;
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let titles = parse_task_lines(&input);
+        let beads = add_many(&root, &titles)?;
+        for bead in &beads {
+            println!("added {}: {}", bead.id, bead.title);
+        }
+        println!("added {} tasks", beads.len());
+        return Ok(());
     }
     if let Some(title) = add_title {
         let bead = add(&root, &title, priority, &[])?;
@@ -387,4 +444,28 @@ mod tests {
         let clamped = add(root, "Urgent", 99, &[]).unwrap();
         assert_eq!(clamped.priority, 4);
     }
+    #[test]
+    fn parse_task_lines_strips_markers_and_add_many_creates() {
+        let parsed = parse_task_lines(
+            "- first task\n* second task\n3. third task\n- [ ] fourth\n\n  plain fifth topic  \n2) sixth task",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "first task",
+                "second task",
+                "third task",
+                "fourth",
+                "plain fifth topic",
+                "sixth task"
+            ]
+        );
+        let dir = std::env::temp_dir().join(format!("monocode-beads-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let created = add_many(&dir, &parsed).unwrap();
+        assert_eq!(created.len(), 6);
+        assert_eq!(list(&dir).len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

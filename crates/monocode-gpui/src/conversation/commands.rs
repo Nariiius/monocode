@@ -17,6 +17,8 @@ pub(super) enum LocalCommand<'a> {
     Delegate(&'a str),
     Review(&'a str),
     Captain(&'a str),
+    AddTasks(&'a str),
+    PromoteQueue { delegate: bool },
     SendAt(&'a str),
     SendList,
     SendCancel(&'a str),
@@ -70,6 +72,14 @@ impl Conversation {
             .or_else(|| monocode_core::composer::consume_command(text, "orchestrate"))
         {
             return Some(LocalCommand::Captain(goal));
+        }
+        if let Some(args) = monocode_core::composer::consume_command(text, "add-tasks") {
+            return Some(LocalCommand::AddTasks(args));
+        }
+        if let Some(args) = monocode_core::composer::consume_command(text, "promote-queue") {
+            return Some(LocalCommand::PromoteQueue {
+                delegate: args.split_whitespace().any(|arg| arg == "--delegate"),
+            });
         }
         if let Some(args) = monocode_core::composer::consume_command(text, "send-at") {
             return Some(LocalCommand::SendAt(args));
@@ -156,6 +166,15 @@ impl Conversation {
                         cwd: self.execution_cwd().to_string(),
                     });
                 }
+            }
+            LocalCommand::AddTasks(text) => {
+                let text = text.to_owned();
+                if !self.input.read(cx).is_composing() {
+                    self.add_tasks_command(&text, cx);
+                }
+            }
+            LocalCommand::PromoteQueue { delegate } => {
+                self.promote_queue_command(delegate, cx);
             }
             LocalCommand::SendAt(args) => {
                 let args = args.to_owned();

@@ -764,7 +764,12 @@ fn kiro_sessions_are_discovered_with_entries() {
         .iter()
         .map(|entry| entry.role.as_str())
         .collect();
-    assert_eq!(roles, vec!["user", "tool", "assistant"], "{:?}", chats[0].entries);
+    assert_eq!(
+        roles,
+        vec!["user", "tool", "assistant"],
+        "{:?}",
+        chats[0].entries
+    );
 }
 
 #[test]
@@ -772,18 +777,20 @@ fn kiro_real_sessions_parse_when_present() {
     // Live check against the developer's real Kiro store when present
     // (skips cleanly elsewhere): every discovered chat must carry the
     // sess_ id its directory names and at least one entry.
-    let Some(home) = std::env::var_os("HOME") else { return };
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
     let root = PathBuf::from(home).join(".kiro");
     let Some(file) = std::fs::read_dir(root.join("sessions"))
         .ok()
         .and_then(|entries| {
             entries.flatten().find_map(|entry| {
-                std::fs::read_dir(entry.path())
-                    .ok()
-                    .and_then(|subs| subs.flatten().find_map(|sub| {
+                std::fs::read_dir(entry.path()).ok().and_then(|subs| {
+                    subs.flatten().find_map(|sub| {
                         let candidate = sub.path().join("messages.jsonl");
                         candidate.exists().then_some(candidate)
-                    }))
+                    })
+                })
             })
         })
     else {
@@ -793,6 +800,10 @@ fn kiro_real_sessions_parse_when_present() {
     let flag = AtomicBool::new(false);
     let chats = crate::session_discovery::readers::read(&s, &file, &flag).unwrap();
     assert_eq!(chats.len(), 1, "one chat from {file:?}");
-    assert!(chats[0].binding.session_id.starts_with("sess_"), "{:?}", chats[0].binding.session_id);
+    assert!(
+        chats[0].binding.session_id.starts_with("sess_"),
+        "{:?}",
+        chats[0].binding.session_id
+    );
     assert!(!chats[0].entries.is_empty());
 }

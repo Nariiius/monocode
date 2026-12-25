@@ -72,7 +72,9 @@ fn primary_jsonl(source: &Source, path: &Path) -> bool {
             return false;
         };
         return relative.components().count() == 3
-            && path.file_name().is_some_and(|name| name == "messages.jsonl");
+            && path
+                .file_name()
+                .is_some_and(|name| name == "messages.jsonl");
     }
     if matches!(source.harness.as_str(), "omp" | "pi") {
         // OMP/Pi list sessions/<project>/<session>.jsonl. A session's sibling
