@@ -560,6 +560,24 @@ impl Shell {
 /// padding, on the same axis as the section headers' 24px icon buttons.
 const TRAILING_SLOT: f32 = 14.;
 
+/// Hover pop-out label for an icon-only navigation tile.
+struct NavigationTip(gpui::SharedString);
+
+impl gpui::Render for NavigationTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(background_base())
+            .border_1()
+            .border_color(content(0.12))
+            .text_size(px(12.))
+            .text_color(content(0.85))
+            .child(self.0.clone())
+    }
+}
+
 impl Shell {
     pub(super) fn sidebar_options_menu_items(&self) -> Vec<MenuItem> {
         vec![
@@ -751,6 +769,23 @@ impl Shell {
                                 .inbox
                                 .as_ref()
                                 .is_some_and(|inbox| inbox.read(cx).unread_count() > 0);
+                        let hot = selected || self.sidebar_hover == Some(label);
+                        let icon_alpha = if focused {
+                            if hot { 0.95 } else { 0.55 }
+                        } else if selected {
+                            0.7
+                        } else {
+                            0.35
+                        };
+                        let tip: gpui::SharedString = match label {
+                            "New" => format!("New  {MOD}T").into(),
+                            "Notes" => match self.note_count {
+                                Some(count) => format!("Notes \u{00b7} {count}").into(),
+                                None => "Notes".into(),
+                            },
+                            "Issues" if unread => "Issues \u{00b7} new items".into(),
+                            _ => label.into(),
+                        };
                         div()
                             .id(label)
                             .debug_selector(move || format!("sidebar-navigation-{label}"))
@@ -759,70 +794,117 @@ impl Shell {
                             .aria_selected(selected)
                             .cursor_pointer()
                             .group("rail-action")
-                            .h(px(32.))
-                            .when(label == "New", |d| d.w_full())
-                            .when(label != "New", |d| {
-                                d.flex_basis(px(0.)).flex_grow(1.).min_w(px(108.))
+                            .when(focused, |d| {
+                                d.tooltip(move |_, cx| {
+                                    cx.new(|_| NavigationTip(tip.clone())).into()
+                                })
                             })
-                            .px_2()
+                            .relative()
+                            .when(focused, |d| {
+                                d.size(px(36.)).flex_shrink_0().justify_center()
+                            })
+                            .when(!focused, |d| {
+                                d.h(px(32.))
+                                    .when(label == "New", |d| d.w_full())
+                                    .when(label != "New", |d| {
+                                        d.flex_basis(px(0.)).flex_grow(1.).min_w(px(108.))
+                                    })
+                                    .px_2()
+                            })
                             .rounded_md()
                             .flex()
                             .items_center()
                             .gap_2()
                             .text_size(px(14.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(content(if selected || self.sidebar_hover == Some(label) {
-                                1.
-                            } else {
-                                0.5
-                            }))
+                            .text_color(content(if hot { 1. } else { 0.5 }))
                             .when(selected, |d| d.bg(content(0.1)))
                             .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
-                            .child(icon(glyph, 16.).text_color(content(if selected {
-                                0.7
-                            } else {
-                                0.35
-                            })))
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .when_some(
-                                match label {
-                                    "New" => Some(format!("{MOD}T").into_any_element()),
-                                    "Notes" => self
-                                        .note_count
-                                        .map(|count| count.to_string().into_any_element()),
-                                    "Issues" if unread => Some(
+                            .child(
+                                icon(glyph, if focused { 18. } else { 16. })
+                                    .text_color(content(icon_alpha)),
+                            )
+                            .when(!focused, |d| {
+                                d.child(div().flex_1().min_w_0().truncate().child(label))
+                            })
+                            .when(!focused, |d| {
+                                d.when_some(
+                                    match label {
+                                        "New" => Some(format!("{MOD}T").into_any_element()),
+                                        "Notes" => self
+                                            .note_count
+                                            .map(|count| count.to_string().into_any_element()),
+                                        "Issues" if unread => Some(
+                                            div()
+                                                .flex_shrink_0()
+                                                .size(px(if self.workspace.classic_layout {
+                                                    8.
+                                                } else {
+                                                    6.
+                                                }))
+                                                .rounded_full()
+                                                .bg(accent_color())
+                                                .into_any_element(),
+                                        ),
+                                        _ => None,
+                                    },
+                                    // One column for hints, counts and the unread dot,
+                                    // centred under the section buttons' icons below.
+                                    |row, trailing| {
+                                        row.child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("sidebar-navigation-trailing-{label}")
+                                                })
+                                                .w(px(TRAILING_SLOT))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_center()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(content(0.35))
+                                                .child(trailing),
+                                        )
+                                    },
+                                )
+                            })
+                            .when(focused, |d| match label {
+                                "Notes" => match self.note_count {
+                                    Some(count) => d.child(
                                         div()
-                                            .flex_shrink_0()
-                                            .size(px(if self.workspace.classic_layout {
-                                                8.
-                                            } else {
-                                                6.
-                                            }))
+                                            .debug_selector(|| {
+                                                "sidebar-navigation-badge-Notes".into()
+                                            })
+                                            .absolute()
+                                            .top(px(2.))
+                                            .right(px(2.))
+                                            .min_w(px(15.))
+                                            .h(px(15.))
+                                            .px(px(4.))
                                             .rounded_full()
                                             .bg(accent_color())
-                                            .into_any_element(),
-                                    ),
-                                    _ => None,
-                                },
-                                // One column for hints, counts and the unread dot,
-                                // centred under the section buttons' icons below.
-                                |row, trailing| {
-                                    row.child(
-                                        div()
-                                            .debug_selector(move || {
-                                                format!("sidebar-navigation-trailing-{label}")
-                                            })
-                                            .w(px(TRAILING_SLOT))
-                                            .flex_shrink_0()
                                             .flex()
+                                            .items_center()
                                             .justify_center()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::NORMAL)
-                                            .text_color(content(0.35))
-                                            .child(trailing),
-                                    )
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(content(1.))
+                                            .child(count.to_string()),
+                                    ),
+                                    None => d,
                                 },
-                            )
+                                "Issues" if unread => d.child(
+                                    div()
+                                        .debug_selector(|| "sidebar-navigation-badge-Issues".into())
+                                        .absolute()
+                                        .top(px(4.))
+                                        .right(px(4.))
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(accent_color()),
+                                ),
+                                _ => d,
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| match label {
                                 "New" => this.new_chat(cx),
                                 "Issues" => this.open_inbox(window, cx),
@@ -929,7 +1011,7 @@ mod tests {
     use gpui::TestAppContext;
 
     #[gpui::test]
-    fn focused_navigation_trailing_items_share_the_filter_axis(cx: &mut TestAppContext) {
+    fn focused_navigation_entries_are_icon_tiles_with_badges(cx: &mut TestAppContext) {
         let (window, _, _) = super::super::tests::window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         for count in [0, 128] {
@@ -940,20 +1022,32 @@ mod tests {
                 })
                 .unwrap();
             visual.run_until_parked();
-            let axis = visual
-                .debug_bounds("sidebar-filter-button")
-                .unwrap()
-                .center()
-                .x;
-            for selector in [
-                "sidebar-navigation-trailing-New",
-                "sidebar-navigation-trailing-Notes",
-            ] {
-                let trailing = visual.debug_bounds(selector).unwrap();
-                assert_eq!(trailing.center().x, axis, "{selector} with {count} notes");
+            // Focused tiles are square icon buttons; labels live in hover pop-outs.
+            let new = visual.debug_bounds("sidebar-navigation-New").unwrap();
+            let issues = visual.debug_bounds("sidebar-navigation-Issues").unwrap();
+            assert_eq!(new.size.width, px(36.));
+            assert_eq!(new.size.height, px(36.));
+            assert!(new.center().x < issues.center().x);
+            assert!((new.center().y - issues.center().y).abs() <= px(1.));
+            for label in ["Graphify", "Task Board", "Annotate", "System Monitor"] {
+                let selector: &'static str =
+                    Box::leak(format!("sidebar-navigation-{label}").into_boxed_str());
+                assert!(visual.debug_bounds(selector).is_some(), "{label} tile");
             }
+            assert!(
+                visual
+                    .debug_bounds("sidebar-navigation-badge-Notes")
+                    .is_some(),
+                "{count} notes badge"
+            );
+            assert!(
+                visual
+                    .debug_bounds("sidebar-navigation-trailing-Notes")
+                    .is_none()
+            );
         }
     }
+
     #[gpui::test]
     fn focused_search_sits_beside_sidebar_options(cx: &mut TestAppContext) {
         let (window, _, _) = super::super::tests::window(cx);
@@ -978,7 +1072,11 @@ mod tests {
         visual.run_until_parked();
         let new = visual.debug_bounds("sidebar-navigation-New").unwrap();
         let inbox = visual.debug_bounds("sidebar-navigation-Issues").unwrap();
-        assert!(new.bottom() <= inbox.top());
+        assert!(
+            new.center().x < inbox.center().x
+                && (new.center().y - inbox.center().y).abs() <= px(1.),
+            "New leads the focused tile row"
+        );
         let selected = |visual: &mut gpui::VisualTestContext| {
             window
                 .update(visual, |shell, _, cx| shell.active_session_is_blank(cx))

@@ -13219,18 +13219,27 @@ mod tests {
         let transcript =
             root.read_with(cx, |s, cx| s.sessions[&active].read(cx).transcript.clone());
         let before = transcript.read_with(cx, |t, _| t.render_passes);
-        // Entries now lay out as a two-column tile grid under the
-        // full-width New row: Issues (left) and Notes (right) share row 1.
-        cx.update_window(window.into(), |_, w, cx| {
-            w.simulate_mouse_move(gpui::point(px(40.), px(130.)), cx)
-        })
-        .unwrap();
+        // Entries are icon tiles now: hover each tile's own centre.
+        let (issues, notes) = {
+            let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.run_until_parked();
+            (
+                visual
+                    .debug_bounds("sidebar-navigation-Issues")
+                    .unwrap()
+                    .center(),
+                visual
+                    .debug_bounds("sidebar-navigation-Notes")
+                    .unwrap()
+                    .center(),
+            )
+        };
+        cx.update_window(window.into(), |_, w, cx| w.simulate_mouse_move(issues, cx))
+            .unwrap();
         cx.run_until_parked();
         assert_eq!(root.read_with(cx, |s, _| s.sidebar_hover), Some("Issues"));
-        cx.update_window(window.into(), |_, w, cx| {
-            w.simulate_mouse_move(gpui::point(px(200.), px(130.)), cx)
-        })
-        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| w.simulate_mouse_move(notes, cx))
+            .unwrap();
         cx.run_until_parked();
         assert_eq!(root.read_with(cx, |s, _| s.sidebar_hover), Some("Notes"));
         assert_eq!(transcript.read_with(cx, |t, _| t.render_passes), before);

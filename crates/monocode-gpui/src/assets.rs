@@ -35,6 +35,9 @@ impl AssetSource for Assets {
    "mono-arrow-up"=>include_bytes!("../assets/hugeicons/mono-arrow-up.svg"),
    "mono-attach"=>include_bytes!("../assets/hugeicons/mono-attach.svg"),
    "gauge"=>include_bytes!("../assets/hugeicons/gauge.svg"),
+   "network"=>include_bytes!("../assets/hugeicons/network.svg"),
+   "square-kanban"=>include_bytes!("../assets/hugeicons/square-kanban.svg"),
+   "pen-line"=>include_bytes!("../assets/hugeicons/pen-line.svg"),
    "chatting"=>include_bytes!("../assets/hugeicons/chatting.svg"),
    "check-circle"=>include_bytes!("../assets/hugeicons/check-circle.svg"),
    // The title tab's done check, at the React tab's 2 stroke.
