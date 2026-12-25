@@ -357,6 +357,15 @@ fn main() {
         }
         return;
     }
+    if cli_args.first().is_some_and(|a| a == "connectors") {
+        #[allow(deprecated)]
+        let home = std::env::home_dir().unwrap_or_default();
+        if let Err(error) = monocode_core::connectors::cli(&cli_args[1..], &home, &data_dir()) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cli_args.first().is_some_and(|a| a == "capture") {
         let root = data_dir();
         if let Err(error) = monocode_core::capture::cli(&cli_args[1..], &root) {

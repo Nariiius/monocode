@@ -20,6 +20,7 @@ pub(crate) enum Event {
     Close,
     OpenUrl(String),
     SendPlanNotes(String),
+    OpenLazygit,
 }
 
 struct ServerState {
@@ -43,6 +44,21 @@ enum State {
     Failed(String),
 }
 
+#[derive(Clone)]
+enum ConnectorAction {
+    Connect(&'static monocode_core::connectors::Service),
+    CopySlug(String),
+    RecheckGh,
+    CustomRemove(String),
+}
+
+#[derive(Clone)]
+struct ConnectorRow {
+    name: String,
+    state: String,
+    action: ConnectorAction,
+}
+
 pub(crate) struct ProjectView {
     state: State,
     focus: FocusHandle,
@@ -62,6 +78,11 @@ pub(crate) struct ProjectView {
     plan_selected: Option<usize>,
     plan_annotate: bool,
     plan_missing: bool,
+    connectors: std::cell::RefCell<Option<Vec<ConnectorRow>>>,
+    connector_feedback: std::cell::RefCell<Option<String>>,
+    custom_name_input: gpui::Entity<Input>,
+    custom_url_input: gpui::Entity<Input>,
+    plugin_name_input: gpui::Entity<Input>,
     backlog_provider: String,
 }
 
@@ -111,6 +132,27 @@ impl ProjectView {
             plan_selected: None,
             plan_annotate: false,
             plan_missing: false,
+            connectors: std::cell::RefCell::new(None),
+            connector_feedback: std::cell::RefCell::new(None),
+            custom_name_input: cx.new(|cx| {
+                Input::field(
+                    "Custom MCP name",
+                    "My service",
+                    gpui::hsla(0., 0., 0.4, 1.),
+                    cx,
+                )
+            }),
+            plugin_name_input: cx.new(|cx| {
+                Input::field("Plugin name", "my-plugin", gpui::hsla(0., 0., 0.4, 1.), cx)
+            }),
+            custom_url_input: cx.new(|cx| {
+                Input::field(
+                    "Custom MCP URL",
+                    "https://example.com/mcp",
+                    gpui::hsla(0., 0., 0.4, 1.),
+                    cx,
+                )
+            }),
         }
     }
 
@@ -276,6 +318,160 @@ impl ProjectView {
         {
             cx.emit(Event::SendPlanNotes(payload));
         }
+        cx.notify();
+    }
+
+    fn connector_home(&self) -> PathBuf {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    }
+
+    fn connectors_rows(&self) -> Vec<ConnectorRow> {
+        if self.connectors.borrow().is_none() {
+            let home = self.connector_home();
+            let root = crate::data_dir();
+            let mut rows: Vec<ConnectorRow> = monocode_core::connectors::CATALOG
+                .iter()
+                .map(|service| {
+                    let status = monocode_core::connectors::detect(&home, service);
+                    let (state, action) = match service.path {
+                        monocode_core::connectors::PathKind::Gh => (
+                            if status.gh_signed_in {
+                                "gh signed in".to_string()
+                            } else {
+                                "gh not signed in".to_string()
+                            },
+                            ConnectorAction::RecheckGh,
+                        ),
+                        monocode_core::connectors::PathKind::Server => (
+                            if status.registered_in.is_empty() {
+                                "not registered".to_string()
+                            } else {
+                                format!("registered in {}", status.registered_in.join(", "))
+                            },
+                            ConnectorAction::Connect(service),
+                        ),
+                        monocode_core::connectors::PathKind::Composio => (
+                            "via Composio".to_string(),
+                            ConnectorAction::CopySlug(
+                                service.composio_app.unwrap_or(service.id).to_string(),
+                            ),
+                        ),
+                        monocode_core::connectors::PathKind::Slack => (
+                            "per-agent or Composio".to_string(),
+                            ConnectorAction::CopySlug("slack".to_string()),
+                        ),
+                        monocode_core::connectors::PathKind::Custom => (
+                            "custom".to_string(),
+                            ConnectorAction::CopySlug(service.id.to_string()),
+                        ),
+                    };
+                    ConnectorRow {
+                        name: service.name.to_string(),
+                        state,
+                        action,
+                    }
+                })
+                .collect();
+            for custom in monocode_core::connectors::load_customs(&root) {
+                let locations = monocode_core::connectors::registered_locations(
+                    &home,
+                    &custom.id,
+                    Some(&custom.url),
+                );
+                rows.push(ConnectorRow {
+                    name: custom.name.clone(),
+                    state: if locations.is_empty() {
+                        format!("custom · {}", custom.url)
+                    } else {
+                        format!("registered in {}", locations.join(", "))
+                    },
+                    action: ConnectorAction::CustomRemove(custom.id.clone()),
+                });
+            }
+            *self.connectors.borrow_mut() = Some(rows);
+        }
+        self.connectors.borrow().clone().unwrap_or_default()
+    }
+
+    fn reload_connectors(&self) {
+        *self.connectors.borrow_mut() = None;
+    }
+
+    fn connect_service(
+        &self,
+        service: &'static monocode_core::connectors::Service,
+        cx: &mut Context<Self>,
+    ) {
+        let home = self.connector_home();
+        let outcomes = monocode_core::connectors::register(&home, service);
+        *self.connector_feedback.borrow_mut() = Some(outcomes.join(" · "));
+        self.reload_connectors();
+        cx.notify();
+    }
+
+    fn add_custom_connector(&mut self, cx: &mut Context<Self>) {
+        let name = self.custom_name_input.read(cx).content.trim().to_string();
+        let url = self.custom_url_input.read(cx).content.trim().to_string();
+        if name.is_empty() || !url.contains("://") {
+            *self.connector_feedback.borrow_mut() =
+                Some("Custom connector needs a name and a URL with a scheme".into());
+            cx.notify();
+            return;
+        }
+        let root = crate::data_dir();
+        let id = format!(
+            "custom-{}",
+            name.to_lowercase()
+                .replace(|c: char| !c.is_alphanumeric(), "-")
+        );
+        let mut customs = monocode_core::connectors::load_customs(&root);
+        customs.retain(|existing| existing.id != id);
+        customs.push(monocode_core::connectors::CustomService {
+            id: id.clone(),
+            name,
+            url: url.clone(),
+        });
+        let outcome = monocode_core::connectors::save_customs(&root, &customs)
+            .and_then(|_| {
+                monocode_core::connectors::register_codex(&self.connector_home(), &id, &url)
+            })
+            .map(|_| format!("Added custom connector {id}"));
+        *self.connector_feedback.borrow_mut() = Some(match outcome {
+            Ok(message) => message,
+            Err(error) => error,
+        });
+        self.reload_connectors();
+        cx.notify();
+    }
+
+    fn remove_custom_connector(&mut self, id: String, cx: &mut Context<Self>) {
+        let root = crate::data_dir();
+        let mut customs = monocode_core::connectors::load_customs(&root);
+        customs.retain(|existing| existing.id != id);
+        let _ = monocode_core::connectors::save_customs(&root, &customs);
+        self.reload_connectors();
+        cx.notify();
+    }
+
+    fn scaffold_plugin(&mut self, cx: &mut Context<Self>) {
+        let name = self.plugin_name_input.read(cx).content.trim().to_string();
+        let root = crate::data_dir();
+        let outcome = if name.is_empty() {
+            Err("Name your plugin first".to_string())
+        } else {
+            monocode_core::connectors::scaffold_plugin(&root, &name).map(|dir| {
+                format!(
+                    "Scaffolded {} — edit its SKILL.md and plugin.json",
+                    dir.display()
+                )
+            })
+        };
+        *self.connector_feedback.borrow_mut() = Some(match outcome {
+            Ok(message) => message,
+            Err(error) => error,
+        });
         cx.notify();
     }
 
@@ -855,6 +1051,12 @@ impl Render for ProjectView {
                     ));
                     list = list.child(row);
                 }
+                list = list.child(action_button(
+                    "project-lazygit".into(),
+                    "Open Lazygit in terminal",
+                    cx,
+                    move |_, cx| cx.emit(Event::OpenLazygit),
+                ));
                 list = list.child(section("Project memory (.monocode/memory.md)"));
                 for (path, label, action) in memory {
                     list = list.child(
@@ -973,6 +1175,118 @@ impl Render for ProjectView {
                         ));
                     }
                 }
+                list = list.child(section("Connectors (MCP services)"));
+                for row in self.connectors_rows() {
+                    let action = row.action.clone();
+                    let label = match &action {
+                        ConnectorAction::Connect(_) => "Connect",
+                        ConnectorAction::CopySlug(_) => "Copy app",
+                        ConnectorAction::RecheckGh => "Re-check gh",
+                        ConnectorAction::CustomRemove(_) => "Remove",
+                    };
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .child(format!("{} — {}", row.name, row.state)),
+                            )
+                            .child(action_button(
+                                format!("project-connector-{}", row.name).into(),
+                                label,
+                                cx,
+                                move |this, cx| match &action {
+                                    ConnectorAction::Connect(service) => {
+                                        this.connect_service(service, cx)
+                                    }
+                                    ConnectorAction::CopySlug(slug) => {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            slug.clone(),
+                                        ));
+                                    }
+                                    ConnectorAction::RecheckGh => {
+                                        this.reload_connectors();
+                                        cx.notify();
+                                    }
+                                    ConnectorAction::CustomRemove(id) => {
+                                        this.remove_custom_connector(id.clone(), cx)
+                                    }
+                                },
+                            )),
+                    );
+                }
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .child(div().flex_1().child(self.custom_name_input.clone()))
+                        .child(div().flex_1().child(self.custom_url_input.clone()))
+                        .child(action_button(
+                            "project-connector-add-custom".into(),
+                            "Add custom MCP",
+                            cx,
+                            move |this, cx| this.add_custom_connector(cx),
+                        )),
+                );
+                if let Some(feedback) = self.connector_feedback.borrow().clone() {
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .text_size(px(11.))
+                            .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                            .child(feedback),
+                    );
+                }
+                list = list.child(section("Your plugins"));
+                for plugin in monocode_core::connectors::list_plugins(&crate::data_dir()) {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(1.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .child(format!("{} — {}", plugin.name, plugin.description)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(gpui::hsla(0., 0., 0.45, 1.))
+                                    .child(plugin.path.to_string_lossy().into_owned()),
+                            ),
+                    );
+                }
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(12.))
+                        .child(div().flex_1().child(self.plugin_name_input.clone()))
+                        .child(action_button(
+                            "project-plugin-scaffold".into(),
+                            "Build your own",
+                            cx,
+                            move |this, cx| this.scaffold_plugin(cx),
+                        )),
+                );
                 list = list.child(section("Plan review (Markdown)"));
                 list = list.child(
                     div()

@@ -35,8 +35,18 @@ impl Default for Recipe {
     }
 }
 
-const DEV_SCRIPTS: [&str; 6] = ["dev", "start", "serve", "preview", "develop", "watch"];
-const DEFAULT_PORTS: [(&str, u16); 9] = [
+const DEV_SCRIPTS: [&str; 8] = [
+    "dev",
+    "start",
+    "serve",
+    "preview",
+    "develop",
+    "watch",
+    "storybook",
+    "build-storybook",
+];
+const DEFAULT_PORTS: [(&str, u16); 10] = [
+    ("storybook", 6006),
     ("vite preview", 4173),
     ("preview", 4173),
     ("vite", 5173),

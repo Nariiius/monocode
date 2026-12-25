@@ -510,6 +510,10 @@ impl Terminal {
         }
     }
     /// Typing returns a scrolled-back view to the prompt.
+    pub(crate) fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.input(text.as_bytes().to_vec(), cx);
+    }
+
     fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.stop_selection();
         {

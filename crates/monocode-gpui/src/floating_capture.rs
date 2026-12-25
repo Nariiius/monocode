@@ -3,9 +3,9 @@
 //! editor (markup rects/arrows/text over a screenshot + prompt box).
 use gpui::Role;
 use gpui::{
-    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point,
     prelude::*, px, rgb,
 };
 use monocode_core::capture::Stroke;

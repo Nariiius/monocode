@@ -1236,6 +1236,15 @@ impl Shell {
                 window,
                 |this, _, event: &project::Event, window, cx| match event {
                     project::Event::Close => this.close_app_view(window, cx),
+                    project::Event::OpenLazygit => {
+                        this.new_title_terminal(window, cx);
+                        if let Some((_, view)) =
+                            this.terminal_pane_views.iter().max_by_key(|(id, _)| **id)
+                        {
+                            let view = view.clone();
+                            view.update(cx, |terminal, cx| terminal.type_text("lazygit\n", cx));
+                        }
+                    }
                     project::Event::SendPlanNotes(payload) => {
                         if let Some(id) = this.workspace.active {
                             if let Some(view) = this.sessions.get(&id) {
