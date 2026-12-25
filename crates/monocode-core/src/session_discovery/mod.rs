@@ -622,6 +622,7 @@ pub fn default_sources(store: &Store) -> Result<Vec<Source>, String> {
                 .join("opencode"),
         ),
         ("cursor", "CURSOR_CONFIG_DIR", home.join(".cursor")),
+        ("kiro", "KIRO_HOME", home.join(".kiro")),
     ] {
         sources.push(Source {
             harness: kind.into(),

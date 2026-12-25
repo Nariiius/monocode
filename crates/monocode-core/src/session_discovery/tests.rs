@@ -725,3 +725,74 @@ fn folder_filter_boundaries_and_sparse_folder_ahead_of_top100() {
     assert!(folders.contains(&other_cwd.to_string()));
     assert!(folders.contains(&sparse_cwd.to_string()));
 }
+
+#[test]
+fn kiro_sessions_are_discovered_with_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".kiro");
+    let dir = root.join("sessions/abc123/sess_11111111-2222-3333-4444-555555555555");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("messages.jsonl"),
+        concat!(
+            "{\"id\":\"1\",\"payload\":{\"type\":\"user\",\"content\":\"deploy the quartz thing\"}}\n",
+            "{\"id\":\"2\",\"payload\":{\"type\":\"tool_call\",\"toolName\":\"execute_bash\",\"args\":{\"command\":\"ls\"}}}\n",
+            "{\"id\":\"3\",\"payload\":{\"type\":\"assistant\",\"content\":\"deployed\"}}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("cli")).unwrap();
+    std::fs::write(
+        root.join("cli/11111111-2222-3333-4444-555555555555.json"),
+        "{\"cwd\":\"/work/proj\",\"title\":\"Quartz deploy\"}",
+    )
+    .unwrap();
+    let s = source(&root, "kiro");
+    let flag = AtomicBool::new(false);
+    let mut lib = Library::open(&tmp.path().join("index.sqlite")).unwrap();
+    assert_eq!(lib.refresh(std::slice::from_ref(&s), &flag).indexed, 1);
+    let chats = lib.search("quartz harness:kiro", 10, &flag).unwrap();
+    assert_eq!(chats.len(), 1, "{chats:?}");
+    assert_eq!(
+        chats[0].binding.session_id,
+        "sess_11111111-2222-3333-4444-555555555555"
+    );
+    assert!(chats[0].resumable);
+    assert_eq!(chats[0].cwd, "/work/proj");
+    let roles: Vec<&str> = chats[0]
+        .entries
+        .iter()
+        .map(|entry| entry.role.as_str())
+        .collect();
+    assert_eq!(roles, vec!["user", "tool", "assistant"], "{:?}", chats[0].entries);
+}
+
+#[test]
+fn kiro_real_sessions_parse_when_present() {
+    // Live check against the developer's real Kiro store when present
+    // (skips cleanly elsewhere): every discovered chat must carry the
+    // sess_ id its directory names and at least one entry.
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let root = PathBuf::from(home).join(".kiro");
+    let Some(file) = std::fs::read_dir(root.join("sessions"))
+        .ok()
+        .and_then(|entries| {
+            entries.flatten().find_map(|entry| {
+                std::fs::read_dir(entry.path())
+                    .ok()
+                    .and_then(|subs| subs.flatten().find_map(|sub| {
+                        let candidate = sub.path().join("messages.jsonl");
+                        candidate.exists().then_some(candidate)
+                    }))
+            })
+        })
+    else {
+        return;
+    };
+    let s = source(&root, "kiro");
+    let flag = AtomicBool::new(false);
+    let chats = crate::session_discovery::readers::read(&s, &file, &flag).unwrap();
+    assert_eq!(chats.len(), 1, "one chat from {file:?}");
+    assert!(chats[0].binding.session_id.starts_with("sess_"), "{:?}", chats[0].binding.session_id);
+    assert!(!chats[0].entries.is_empty());
+}

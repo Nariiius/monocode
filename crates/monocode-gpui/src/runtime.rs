@@ -790,6 +790,11 @@ fn run_turn_using(
         } else {
             None
         };
+        if kind.is_acp() && provider_id.is_some() && transcript.rows.is_empty() {
+            // No locally stored history: let the ACP session/load replay
+            // render as the transcript instead of opening empty.
+            settings.replay_history = true;
+        }
         let operator_enabled = settings.operator_enabled;
         if kind == Kind::Kiro && !is_native_command {
             kiro_usage_prompt = Some(usage_history::KiroPrompt {
@@ -949,6 +954,14 @@ fn run_turn_using(
                             let at = transcript.append(&text);
                             start = start.min(at);
                             pending.changed(at);
+                        }
+                        Event::UserText(text) => {
+                            if !text.is_empty() {
+                                let at = transcript.begin("user");
+                                start = start.min(at);
+                                transcript.append(&text);
+                                pending.changed(at);
+                            }
                         }
                         Event::Reasoning(text) => {
                             if !text.is_empty()

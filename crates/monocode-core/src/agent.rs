@@ -134,6 +134,12 @@ pub struct Settings {
     /// Isolated background text jobs; never persisted as conversation settings.
     #[serde(skip)]
     pub text_only: bool,
+    /// ACP session/load replay should render as history. Set by the UI
+    /// when reopening a provider session that has no locally stored rows
+    /// (e.g. created in the provider's own CLI), so its history shows
+    /// instead of an empty transcript. Transport-only, never persisted.
+    #[serde(skip)]
+    pub replay_history: bool,
     /// Transport-only context (for example selected MCP servers). The raw user
     /// message remains the transcript and queue label.
     #[serde(skip)]

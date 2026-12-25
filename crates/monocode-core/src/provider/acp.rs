@@ -1078,9 +1078,12 @@ impl Protocol {
             } else if matches!(
                 method,
                 "session/update" | "_x.ai/session_notification" | "x.ai/session_notification"
-            ) && matches!(self.acp.stage, Stage::Prompt | Stage::Background)
+            ) && (matches!(self.acp.stage, Stage::Prompt | Stage::Background)
+                || (self.acp.stage == Stage::Load && self.request.settings.replay_history))
             {
-                // session/load may replay the entire history. Only live prompt updates render.
+                // session/load may replay the entire history. Only live
+                // prompt updates render, unless the UI asked for the replay
+                // to become the transcript (no locally stored rows).
                 if v["params"]["sessionId"]
                     .as_str()
                     .is_some_and(|id| id != self.acp.session)
@@ -1462,6 +1465,41 @@ impl Protocol {
                 events.push(Event::Tool(call.clone()));
                 if is_new {
                     self.acp.message += 1;
+                }
+            }
+            "user_message" => {
+                let text = content_text(&update["content"]);
+                if !text.trim().is_empty() {
+                    events.push(Event::UserText(text));
+                }
+            }
+            "available_commands_update" => {
+                let commands: Vec<NativeCommand> = update["availableCommands"]
+                    .as_array()
+                    .map(|commands| {
+                        commands
+                            .iter()
+                            .filter_map(|command| {
+                                let name = command["name"].as_str()?;
+                                Some(NativeCommand {
+                                    invocation: native_invocation(self.request.kind, name),
+                                    name: name.to_string(),
+                                    description: command["description"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    source: self.request.kind,
+                                    origin: Some("acp".into()),
+                                    aliases: Vec::new(),
+                                    input_hint: None,
+                                    subcommands: Vec::new(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !commands.is_empty() {
+                    events.push(Event::Commands(commands));
                 }
             }
             "session_info_update" if self.request.kind == Kind::Kiro => {
@@ -2023,6 +2061,57 @@ mod tests {
             used: Some(149),
             window: Some(200000)
         }));
+    }
+
+    #[test]
+    fn load_replay_renders_only_when_requested() {
+        let mut p = protocol(Kind::Kiro);
+        p.acp.stage = Stage::Load;
+        let update = json!({"method":"session/update","params":{"update":{"sessionUpdate":"user_message","content":{"type":"text","text":"old ask"}}}});
+        let events = p.frame(update.clone(), &mut Vec::new()).unwrap();
+        assert!(events.is_empty(), "replay normally dropped: {events:?}");
+        p.request.settings.replay_history = true;
+        let events = p.frame(update, &mut Vec::new()).unwrap();
+        assert!(
+            events.contains(&Event::UserText("old ask".into())),
+            "{events:?}"
+        );
+        let events = p
+            .frame(
+                json!({"method":"session/update","params":{"update":{"sessionUpdate":"agent_message","content":{"type":"text","text":"old answer"}}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Text(text) if text == "old answer")),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn acp_available_commands_become_native_commands() {
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.stage = Stage::Prompt;
+        let events = p
+            .frame(
+                json!({"method":"session/update","params":{"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"goal","description":"Run until done"},{"name":"compact","description":"Summarize history"}]}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Commands(commands)
+                    if commands.len() == 2
+                        && commands[0].name == "goal"
+                        && commands[0].invocation == "goal"
+                        && commands[0].source == Kind::Antigravity
+                        && commands[0].origin.as_deref() == Some("acp")
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]

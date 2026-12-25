@@ -65,6 +65,15 @@ pub(crate) fn version(p: &Path) -> Result<String, String> {
 }
 
 fn primary_jsonl(source: &Source, path: &Path) -> bool {
+    if source.harness == "kiro" {
+        // Kiro CLI sessions: sessions/<hash>/<session>/messages.jsonl only;
+        // sibling files (tasks, advisors, state) are not conversations.
+        let Ok(relative) = path.strip_prefix(source.root.join("sessions")) else {
+            return false;
+        };
+        return relative.components().count() == 3
+            && path.file_name().is_some_and(|name| name == "messages.jsonl");
+    }
     if matches!(source.harness.as_str(), "omp" | "pi") {
         // OMP/Pi list sessions/<project>/<session>.jsonl. A session's sibling
         // directory contains tasks, advisors, side histories and nested agents,
@@ -162,6 +171,9 @@ pub(crate) fn candidates(
             if p.is_file() {
                 files.push(p);
             }
+        }
+        "kiro" => {
+            walk(&source.root.join("sessions"), 4, &mut files, cancel)?;
         }
         _ => return Err("Unsupported history harness".into()),
     }
@@ -399,6 +411,7 @@ pub(super) fn read(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<
     match source.harness.as_str() {
         "opencode" => opencode(source, path, cancel),
         "cursor" => cursor(source, path, cancel),
+        "kiro" => kiro(source, path, cancel),
         _ => jsonl(source, path, cancel, false).map(|s| s.into_iter().collect()),
     }
 }
@@ -566,6 +579,146 @@ fn jsonl(
         !auxiliary && (kind == "codex" || path.extension().is_some_and(|e| e == "jsonl")),
     ))
 }
+fn kiro_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|part| {
+                part["text"]
+                    .as_str()
+                    .or_else(|| part["content"].as_str())
+                    .unwrap_or_default()
+            })
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Kiro CLI histories: `sessions/<hash>/<sess_id>/messages.jsonl` records
+/// shaped `{id, timestamp, payload:{type, content|args|toolName}}`, with
+/// cwd/title in the sibling `cli/<uuid>.json` metadata file.
+fn kiro(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("History scan cancelled".into());
+    }
+    let Some(session_dir) = path.parent() else {
+        return Ok(Vec::new());
+    };
+    let session_id = session_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if session_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let uuid = session_id.strip_prefix("sess_").unwrap_or(&session_id);
+    let mut cwd = String::new();
+    let mut title = String::new();
+    if let Ok(text) = fs::read_to_string(source.root.join("cli").join(format!("{uuid}.json"))) {
+        if let Ok(meta) = serde_json::from_str::<Value>(&text) {
+            cwd = meta["cwd"].as_str().unwrap_or_default().to_string();
+            title = meta["title"].as_str().unwrap_or_default().to_string();
+        }
+    }
+    let file = fs::File::open(path).map_err(err)?;
+    let reader = BufReader::new(file);
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut model: Option<String> = None;
+    for line in reader.split(b'\n') {
+        if cancel.load(Ordering::Acquire) {
+            return Err("History scan cancelled".into());
+        }
+        let line = line.map_err(err)?;
+        if line.len() > 16 * 1024 * 1024 {
+            return Err("History contains a record over 16 MiB".into());
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let payload = &v["payload"];
+        let entry_id = v["id"].as_str().map(str::to_owned);
+        match payload["type"].as_str().unwrap_or("") {
+            "user" => entries.push(Entry {
+                id: entry_id,
+                role: "user".into(),
+                text: kiro_text(&payload["content"]),
+            }),
+            "assistant" => entries.push(Entry {
+                id: entry_id,
+                role: "assistant".into(),
+                text: kiro_text(&payload["content"]),
+            }),
+            "tool_call" => {
+                let args = serde_json::to_string(&payload["args"]).unwrap_or_default();
+                entries.push(Entry {
+                    id: entry_id,
+                    role: "tool".into(),
+                    text: format!(
+                        "{} {}",
+                        payload["toolName"].as_str().unwrap_or("tool"),
+                        crate::response::limit(&args, 300)
+                    ),
+                });
+            }
+            "tool_result" => entries.push(Entry {
+                id: entry_id,
+                role: "tool".into(),
+                text: kiro_text(&payload["content"]),
+            }),
+            "agent_note" => {
+                if model.is_none() {
+                    if let Some(found) = kiro_text(&payload["content"])
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("The current model is "))
+                    {
+                        model = Some(found.trim().trim_end_matches('.').to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entries.retain(|entry| !entry.text.trim().is_empty());
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if title.is_empty() {
+        if let Some(first_user) = entries.iter().find(|entry| entry.role == "user") {
+            title = first_user
+                .text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(80)
+                .collect();
+        }
+    }
+    let updated = fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(make(
+        source,
+        session_id.clone(),
+        session_id,
+        Metadata {
+            title,
+            cwd,
+            model,
+            updated_at: updated,
+        },
+        entries,
+        true,
+    )
+    .into_iter()
+    .collect())
+}
+
 fn opencode(source: &Source, path: &Path, cancel: &AtomicBool) -> Result<Vec<Chat>, String> {
     let conn = source_db(path)?;
     let mut q=conn.prepare("SELECT id,title,directory,time_updated FROM session WHERE parent_id IS NULL AND time_archived IS NULL").map_err(err)?;

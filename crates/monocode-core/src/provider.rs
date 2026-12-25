@@ -143,6 +143,9 @@ pub enum Event {
     QuestionResolved(String),
     BeginAssistant,
     Text(String),
+    /// A user turn arriving from history replay (ACP session/load), not a
+    /// live follow-up: render it as a user row without queue machinery.
+    UserText(String),
     Reasoning(String),
     Tool(ToolCall),
     Status(String),
